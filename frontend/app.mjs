@@ -1,0 +1,1710 @@
+import { createTour } from './tour.mjs';
+import { pendingTour, tours } from './tours.mjs';
+
+const byId = id => document.getElementById(id);
+const views = {
+  operations: ['Thao tác', 'Quét Zalo, Gmail và sao chép thông báo ưu đãi trong ngày.'],
+  offers: ['Ưu đãi phòng', 'Ưu đãi còn hiệu lực từ Zalo và email.'],
+  rates: ['Giá TA', 'Bảng giá đối tác, chính sách và đối chiếu giá.'],
+  messages: ['Tin đã quét', 'Tin Zalo và email nhà cung cấp đã lưu.'],
+  expired: ['Hết hạn', 'Ưu đãi Zalo và email đã hết hạn.'],
+  groups: ['Nhóm và lượt quét', 'Phạm vi quét Zalo, Gmail và nhóm theo dõi.'],
+  report: ['Báo cáo', 'Kết quả và độ phủ dữ liệu theo kỳ.'],
+};
+const content = byId('content');
+const notice = byId('notice');
+const dialog = byId('confirm-dialog');
+const scanDialog = byId('scan-groups-dialog');
+const scanForm = byId('scan-groups-form');
+const mailCustomDialog = byId('mail-custom-scan-dialog');
+const mailCustomForm = byId('mail-custom-scan-form');
+const mailCustomUnit = byId('mail-custom-unit');
+const mailCustomValue = byId('mail-custom-value');
+const mailCustomWarning = byId('mail-custom-warning');
+const mailCustomAckWrap = byId('mail-custom-ack-wrap');
+const mailCustomAck = byId('mail-custom-ack');
+const mailCustomSubmit = byId('mail-custom-submit');
+const nav = [...byId('navigation').querySelectorAll('button')];
+const launch = new URLSearchParams(location.hash.slice(1));
+const fragment = launch.get('session');
+const launchPreflight = launch.get('preflight') === '1';
+if (fragment && /^[0-9a-f]{64}$/.test(fragment)) {
+  sessionStorage.setItem('dimo-session', fragment);
+  const view = launch.get('view');
+  history.replaceState(null, '', '#' + (Object.hasOwn(views, view) ? view : 'operations'));
+} else if (launchPreflight) {
+  const view = launch.get('view');
+  history.replaceState(null, '', '#' + (Object.hasOwn(views, view) ? view : 'operations'));
+}
+const session = sessionStorage.getItem('dimo-session');
+const startPage = () => Object.hasOwn(views, location.hash.slice(1)) ? location.hash.slice(1) : 'operations';
+const state = { view: startPage(), overview: null, filters: {}, selected: new Map(), data: null, version: 0 };
+const dateFmt = new Intl.DateTimeFormat('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', dateStyle: 'short', timeStyle: 'short' });
+const escape = value => String(value ?? '—').replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+})[c]);
+const day = value => value ? value.split('-').reverse().join('/') : '—';
+const at = value => value && Number.isFinite(Date.parse(value)) ? dateFmt.format(new Date(value)) : '—';
+const normalized = value => String(value ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('đ','d');
+const groupName = id => state.overview?.groups.find(group => group.id === id)?.name ?? '—';
+const statusLabels = {
+  active: ['Còn hiệu lực','success'], expired: ['Hết hạn','warning'], paused: ['Tạm dừng','warning'],
+  running: ['Đang chạy','success'], retrying: ['Đang thử kết nối','warning'], connecting: ['Đang kết nối','info'],
+  stopped: ['Đã dừng','warning'], unknown: ['Chưa rõ','warning'], verified: ['Đã xác minh','success'],
+  unverified: ['Chưa xác minh','info'], needs_review: ['Cần xác minh','warning'], cancelled: ['Đã hủy','error'],
+  never_started: ['Chưa chạy','info'], waiting_groups: ['Chờ nhóm','info'], heartbeat_stale: ['Cần kiểm tra','warning'],
+  action_required: ['Cần thao tác','warning'], crashed: ['Đã gặp lỗi','error'],
+  done: ['Đã xong','success'], failed: ['Chưa hoàn tất','warning'], queued: ['Đã xếp hàng','info'],
+};
+const badge = (value, label) => {
+  const [text, tone] = statusLabels[value] ?? ['Chưa rõ','info'];
+  return '<span class="badge ' + tone + '">' + escape(label ?? text) + '</span>';
+};
+const button = (label, action, tone = 'outline', extra = '') =>
+  '<button type="button" class="button ' + tone + '" data-action="' + action + '" ' + extra + '>' + escape(label) + '</button>';
+const panel = (title, content, style = '', tour = '') =>
+  '<section class="panel ' + style + '"' + (tour ? ' data-tour="' + tour + '"' : '') + '><div class="panel-head"><h2>' +
+  escape(title) + '</h2></div>' + content + '</section>';
+const empty = message => '<p class="empty">' + escape(message) + '</p>';
+function table(headers, rows, css = '') {
+  let index = 0;
+  const labeled = css === 'offer-table' ? rows.replace(/<td>/g, () =>
+    '<td><span class="cell-label" aria-hidden="true">' + escape(headers[index++ % headers.length]) + '</span>') : rows;
+  return '<div class="table-scroll" tabindex="0" aria-label="Bảng dữ liệu có thể cuộn">' +
+    '<table class="' + css + '"><thead><tr>' + headers.map(header => '<th scope="col">' + escape(header) + '</th>').join('') +
+    '</tr></thead><tbody>' + labeled + '</tbody></table></div>';
+}
+const cells = (...items) => '<tr>' + items.map(item => '<td>' + item + '</td>').join('') + '</tr>';
+const money = (price, currency) => {
+  if (!Number.isFinite(price) || !currency) return '—';
+  return new Intl.NumberFormat('vi-VN', { style: 'currency', currency }).format(price);
+};
+const amount = item => item.conditions?.discount_percent != null ? 'Giảm ' + item.conditions.discount_percent + '%'
+  : item.rates?.length === 1 ? money(item.rates[0].price, item.rates[0].currency)
+    : item.rates?.length ? item.rates.length + ' mức giá' : 'Chưa có giá';
+const keyTerms = /(\d+(?:[.,]\d+)?\s*%|\d{1,2}\/\d{1,2}\/\d{2,4}|(?:trên|từ|tối thiểu)\s+\d+\s+khách|\b\d+[\d.,]*\s*(?:VND|VNĐ|đồng|₫)|lưu trú và tiệc)/giu;
+const emphasize = text => String(text ?? '—').split(keyTerms).map((part, index) =>
+  index % 2 ? '<mark>' + escape(part) + '</mark>' : escape(part)).join('');
+
+function dateRange(from, through) {
+  if (from && through && from !== through) return day(from) + ' – ' + day(through);
+  return from && !through ? 'Từ ' + day(from) : through && !from ? 'Đến ' + day(through) : day(from);
+}
+
+function scanScope(scan) {
+  return '<div class="scan-scope"><strong>' + escape(dateRange(scan.from, scan.through)) + '</strong>' +
+    '<span><b>' + scan.group_count + '</b> nhóm đã quét</span><span><b>' + scan.messages_in_scope +
+    '</b> tin trong kỳ</span><span><b>' + scan.visually_checked_images + '</b> ảnh đã xem</span></div>';
+}
+
+function scannedGroups(scan) {
+  if (!scan) return empty('Chưa có báo cáo lượt quét tuần.');
+  const statuses = { scanned: ['active','Đã quét'], partial: ['unknown','Quét một phần'], unavailable: ['cancelled','Chưa đọc được'] };
+  const rows = scan.group_results?.map(group => {
+    const [tone, label] = statuses[group.status];
+    return cells('<strong>' + escape(group.name) + '</strong>', badge(tone, label),
+      '<span class="numbers">' + (group.status === 'unavailable' ? '—' : group.messages) + '</span>');
+  }).join('');
+  return scanScope(scan) + (rows ? '<details class="fold"><summary>Kết quả từng nhóm (' + scan.group_results.length + ')</summary>' +
+    table(['Tên nhóm','Kết quả','Tin trong kỳ'], rows, 'offer-table') + '</details>'
+    : empty('Báo cáo lượt quét này chưa lưu danh sách tên nhóm.'));
+}
+
+function sourceDetail({ versions, sources }) {
+  const snapshot = versions[0]?.snapshot;
+  const rules = snapshot?.conditions ?? {};
+  const rate = snapshot?.rates?.length === 1 ? snapshot.rates[0] : null;
+  const dates = [
+    ['Thời gian áp dụng', rules.offer_valid_from, rules.offer_valid_through],
+    ['Thời gian đặt', snapshot?.booking_start, snapshot?.booking_end],
+    ['Thời gian lưu trú', rate?.stay_start, rate?.stay_end],
+  ].filter(([, from, through]) => from || through);
+  const fact = (label, value, style = '') => '<div class="offer-fact ' + style + '"><dt>' + label + '</dt><dd>' + value + '</dd></div>';
+  const conditions = [['Điều kiện', rules.other], ['Thuế phí', rules.taxes_fees ?? rate?.conditions?.taxes_fees],
+    ['Quyền lợi', rules.inclusions ?? rate?.conditions?.inclusions], ['Hủy phòng', rules.cancellation ?? rate?.conditions?.cancellation]]
+    .filter(([, value]) => value);
+  const overview = snapshot ? '<h3 class="offer-property">' + escape(snapshot.property) + '</h3><p>' + escape(snapshot.title) + '</p>' +
+    '<dl class="offer-facts">' + fact('Mức ưu đãi', escape(amount(snapshot)), 'offer-fact-price') +
+    (dates.map(([label, from, through]) => fact(label, escape(dateRange(from, through)))).join('') || fact('Thời hạn', 'Chưa nêu')) +
+    (rules.minimum_guests ? fact('Quy mô đoàn', 'Từ ' + escape(rules.minimum_guests) + ' khách') : '') +
+    (rate?.room ? fact('Hạng phòng', escape(rate.room)) : '') + '</dl>' +
+    (conditions.length ? '<dl class="offer-conditions">' + conditions.map(([label, value]) => fact(label, emphasize(value))).join('') + '</dl>' : '') : '';
+  const excerpts = sources.map(source => '<div class="entry"><div class="entry-top"><strong>' +
+    escape(groupName(source.group_id)) + '</strong><time>' + escape(at(source.sent_at)) +
+    '</time></div><p class="quote">' + emphasize(source.excerpt) + '</p></div>').join('');
+  return '<div class="panel-body offer-detail">' + overview +
+    '<details class="source-section"><summary>Trích đoạn tin Zalo (' + sources.length + ')</summary>' +
+    (excerpts || empty('Chưa có tin nguồn.')) + '</details>' +
+    (versions.length ? '<details class="source-section"><summary>Lịch sử gói giá (' + versions.length + ')</summary><ul>' +
+      versions.map(item => '<li>V' + item.version + ' · ' + escape(at(item.recorded_at)) + ' · ' +
+        escape(amount(item.snapshot)) + '</li>').join('') + '</ul></details>' : '') + '</div>';
+}
+const pager = next => next ? '<div class="table-footer">' + button('Trang tiếp', 'next', 'outline', 'data-next="' + next + '"') +
+  (state.filters.after ? button('Về trang đầu', 'first') : '') + '</div>'
+  : state.filters.after ? '<div class="table-footer">' + button('Về trang đầu','first') + '</div>' : '';
+
+function announce(text, tone = '') {
+  notice.hidden = !text;
+  notice.textContent = text;
+  notice.className = 'notice ' + tone;
+}
+
+async function request(path, options = {}) {
+  const response = await fetch(path, { ...options, headers: { 'x-dimo-session': session ?? '', ...options.headers } });
+  if (!response.ok) {
+    const { error } = await response.json().catch(() => ({ error: 'DASHBOARD_ERROR' }));
+    throw new Error(error);
+  }
+  return response;
+}
+
+function query(view, filters = {}) {
+  return '/api/data?' + new URLSearchParams({ view, ...Object.fromEntries(Object.entries(filters).filter(([, value]) => value)) });
+}
+const read = async (view, filters) => (await request(query(view, filters))).json();
+const notices = {
+  FORBIDDEN: 'Phiên xem đã hết hạn. Mở lại Dimo Travel từ biểu tượng trên máy.',
+  NOT_FOUND: 'Máy chủ dashboard đang chạy bản cũ hơn giao diện. Hãy mở lại Dimo Travel từ biểu tượng trên máy.',
+  INVALID_ARGUMENTS: 'Kiểm tra lại bộ lọc và ngày nhập.',
+  INVALID_DATE_RANGE: 'Ngày kết thúc phải từ ngày bắt đầu trở đi. Kỳ tối đa là một năm.',
+  FROM_DATE_REQUIRED: 'Chọn ngày bắt đầu trước khi chọn ngày kết thúc.',
+  PROMOTION_VERSION_CONFLICT: 'Ưu đãi vừa thay đổi. Làm mới rồi thử lại.',
+  PROMOTION_NOT_EXPIRED: 'Ưu đãi hiện vẫn còn hiệu lực.',
+  INVALID_SHEET_LINK: 'Liên kết Google Sheets chưa đúng dạng.',
+  LIVE_MODE_REQUIRED: 'Thao tác này chỉ dùng được với dữ liệu thật.',
+  SCAN_COLLECTOR_REQUIRED: 'Bộ quét nền Zalo chưa sẵn sàng. Kiểm tra tác vụ chạy nền hoặc phiên Zalo.',
+  INSTALLER_UNSUPPORTED: 'Hệ điều hành này chưa hỗ trợ cài tự động. Hãy cài thủ công theo hướng dẫn trong README.',
+  SYSTEM_REQUIREMENTS_MISSING: 'Máy còn thiếu thành phần cần thiết. Xem bước Môi trường máy.',
+  COLLECTOR_SERVICE_UNAVAILABLE: 'Đã đăng nhập Zalo nhưng chưa bật lại được quét nền. Hãy chạy lệnh bật quét nền trong thư mục deploy của DIMO rồi bấm Thử lại.',
+  SCAN_IN_PROGRESS: 'Đang có một lượt quét. Hãy chờ lượt đó xong.',
+  SCAN_CATALOG_EXPIRED: 'Danh sách nhóm đã cũ. Bấm Quét nhóm để lấy lại.',
+  SCAN_GROUP_NOT_IN_CATALOG: 'Danh sách nhóm đã thay đổi. Bấm Quét nhóm rồi chọn lại.',
+  SCAN_NO_FAILED_GROUPS: 'Không còn nhóm lỗi đang theo dõi để quét lại.',
+  CODEX_CLI_UNAVAILABLE: 'Không tìm thấy hoặc không khởi chạy được Codex hoặc Gemini trên máy này.',
+  CODEX_MODEL_SCAN_FAILED: 'Không quét được danh sách model từ Codex hoặc Gemini. Kiểm tra đăng nhập rồi thử lại.',
+  GEMINI_CLI_UNAVAILABLE: 'Không tìm thấy công cụ Gemini trên máy này.',
+  GEMINI_MODEL_SCAN_FAILED: 'Không quét được danh sách model từ Gemini. Kiểm tra đăng nhập rồi thử lại.',
+  CODEX_MODEL_NOT_IN_CATALOG: 'Model này chưa có trong danh sách đã quét. Hãy bấm Quét model trước.',
+  LOGIN_REQUIRED: 'Phiên Zalo đã hết hạn, cần đăng nhập lại.',
+  ACCOUNT_RESTRICTED: 'Tài khoản Zalo đang bị giới hạn truy cập.',
+  ACCOUNT_MISMATCH: 'Tài khoản Zalo đang mở không khớp với tài khoản đã cấu hình.',
+  READ_APPROVAL_REQUIRED: 'Nhóm này chưa được cấp quyền mở để đọc tin.',
+  WEB_SELECTORS_REQUIRED: 'Thiếu cấu hình nhận diện giao diện Zalo Web.',
+  WEB_LAYOUT_CHANGED: 'Giao diện Zalo Web vừa thay đổi nên chưa đọc được tin.',
+  WEB_ORIGIN_UNEXPECTED: 'Trình duyệt đang ở trang khác, không phải Zalo Web.',
+  WEB_APP_NOT_READY: 'Zalo Web chưa tải xong, hệ thống sẽ thử lại.',
+  BROWSER_CLOSED: 'Cửa sổ trình duyệt nền đã bị đóng.',
+  BROWSER_UNAVAILABLE: 'Không mở được trình duyệt Chrome của hệ thống.',
+  GROUP_UNAVAILABLE: 'Zalo Web chưa tìm hoặc chưa mở được nhóm này.',
+  GROUP_ID_MISMATCH: 'Khung chat đang mở không khớp đúng nhóm đã chọn.',
+  GROUP_HISTORY_NOT_VISIBLE: 'Đã mở đúng nhóm nhưng Zalo Web chưa hiển thị tin nhắn.',
+  GROUP_WEB_HISTORY_LIMIT: 'Zalo Web chỉ hiển thị tin nhắn khoảng 14 ngày gần đây; cần mở Zalo PC để xem tin cũ hơn.',
+  OFFLINE: 'Máy tính hoặc Zalo Web đang mất kết nối mạng.',
+  MESSAGE_ID_UNAVAILABLE: 'Không đọc được mã định danh tin nhắn trên Zalo Web.',
+  COLLECTOR_ERROR: 'Hệ thống gặp sự cố tạm thời khi đọc nhóm này.',
+  SCAN_CATALOG_INCOMPLETE: 'Chưa cuộn hết danh sách nhóm trên Zalo Web.',
+  SCAN_INTERRUPTED: 'Lượt quét bị dừng giữa chừng.',
+  SCAN_NO_PREVIOUS_MARK: 'Nhóm chưa có mốc lần quét trước. Hãy chạy Quét tin nhóm đã lưu trước.',
+  CHECKPOINT_OUTSIDE_VIEWPORT: 'Mốc tin lần trước đã trôi khỏi khung hiển thị hiện tại.',
+  EMPTY_VIEWPORT_WITH_CHECKPOINT: 'Khung chat tạm thời không hiển thị tin nhắn dù trước đó đã có mốc.',
+  COLLECTOR_STOPPED: 'Hệ thống quét nền đã được dừng.',
+  COLLECTOR_INTERRUPTED: 'Hệ thống quét nền bị gián đoạn.',
+  COLLECTOR_CRASH: 'Hệ thống quét nền dừng đột ngột.',
+  HEARTBEAT_INTERRUPTED: 'Tín hiệu hoạt động của hệ thống quét bị gián đoạn.',
+  ACTION_REQUIRED: 'Hệ thống tạm dừng vì cần bạn kiểm tra hoặc đăng nhập lại.',
+  GROUP_PAUSED: 'Nhóm đang tạm dừng theo dõi.',
+  GROUP_REMOVED: 'Nhóm đã được gỡ khỏi danh sách theo dõi.',
+  WORK_BROWSER_BUSY: 'Chrome Gmail DIMO đang mở hoặc đang bận quét nền. Nếu đang đăng nhập Gmail DIMO, hãy đóng cửa sổ đó rồi thử lại.',
+  WORK_BROWSER_SCAN_BUSY: 'Đang có lượt quét Gmail chạy nền. Chờ lượt này xong rồi mở Gmail DIMO.',
+  WORK_CHROME_UNAVAILABLE: 'Không khởi chạy được Chrome cho Gmail DIMO. Hãy kiểm tra Google Chrome trên máy rồi thử lại.',
+  MAIL_ACCOUNT_REQUIRED: 'Chưa cấu hình hộp thư Gmail công việc trong DIMO.',
+  MAIL_LOGIN_REQUIRED: 'Phiên Gmail DIMO đã hết hạn hoặc chưa đăng nhập. Hãy bấm Mở Gmail DIMO để đăng nhập lại.',
+  MAIL_ACCOUNT_MISMATCH: 'Chrome Gmail DIMO đang đăng nhập sai tài khoản. Hãy bấm Mở Gmail DIMO để đổi đúng hộp thư.',
+  MAIL_SCAN_NO_PREVIOUS_MARK: 'Chưa có mốc lần quét Gmail trước. Hãy chạy Quét trong ngày hoặc Quét tùy chỉnh trước.',
+  MAIL_SCAN_RANGE_LIMIT: 'Phạm vi quét Gmail tùy chỉnh tối đa là 30 ngày (720 giờ).',
+  MAIL_SCAN_FAILED: 'Lượt quét Gmail chạy nền chưa hoàn tất. Hãy thử lại sau ít phút.',
+  MAIL_SOURCE_NOT_AVAILABLE: 'Email này chưa lưu liên kết Gmail gốc.',
+  MAIL_FILE_NOT_FOUND: 'Không tìm thấy tệp gốc trong kho DIMO.',
+  MAIL_FILE_INTEGRITY_ERROR: 'Tệp gốc trong kho không khớp kiểm tra toàn vẹn.',
+  MAIL_FILE_TYPE_MISMATCH: 'Tệp đính kèm không đúng định dạng đã khai báo.',
+  MAIL_FILE_SIZE_MISMATCH: 'Kích thước tệp đính kèm không khớp.',
+  ATTACHMENT_CARD_NOT_FOUND: 'Không tìm thấy tệp đính kèm trong thư.',
+  ATTACHMENT_DOWNLOAD_BUTTON_NOT_FOUND: 'Không tìm thấy nút tải tệp trong thư.',
+  READ_FAILED: 'Không đọc được nội dung thư.',
+  DOWNLOAD_FAILED: 'Không tải được tệp đính kèm.',
+  IMPORT_FAILED: 'Không nhập được tệp vào kho DIMO.',
+  ACCESS_DENIED: 'Chưa có quyền xem bảng Google Sheets này.',
+  NOT_A_GOOGLE_SHEET: 'Liên kết không phải bảng Google Sheets.',
+  SHEET_CHECK_FAILED: 'Chưa kiểm tra được bảng Google Sheets.',
+  MAIL_NEVER_SCANNED: 'Hộp thư Gmail chưa có lượt quét nào.',
+  MAIL_NOT_SCANNED_TO_END: 'Gmail chưa được quét tới cuối kỳ; email sau mốc quét gần nhất chưa được nhập.',
+  MAIL_READ_FAILED: 'Lượt quét Gmail gần nhất có thư chưa đọc được.',
+  MAIL_DOWNLOAD_FAILED: 'Lượt quét Gmail gần nhất có tệp đính kèm chưa tải được.',
+  MAIL_SCAN_INTERRUPTED: 'Lượt quét Gmail gần nhất bị dừng giữa chừng.',
+};
+const humanNotice = (code, fallback = 'Có sự cố tạm thời khi đồng bộ dữ liệu.') =>
+  notices[String(code ?? '').toUpperCase()] ?? fallback;
+const displayError = error => humanNotice(error?.message,
+  'Không tải được dữ liệu hoặc không thể áp dụng thao tác. Hãy làm mới rồi thử lại.');
+
+const scanKinds={catalog:'Quét nhóm',next:'Quét tin tiếp',history:'Quét tin tất cả',saved:'Quét tin nhóm đã lưu',retry:'Quét lại nhóm lỗi'};
+const scanLabels={queued:'Đã xếp hàng',running:'Đang quét',analyzing:'Đang xử lý với Codex',done:'Đã xong',failed:'Lượt quét bị gián đoạn'};
+const scanActive=job=>['queued','running','analyzing'].includes(job?.status);
+const analysisLabels={approval_required:'Đã lưu tin cục bộ. Codex đang chờ quyền phân tích dữ liệu đối tác.',
+  processed:'Codex đã xử lý hàng đợi.',pending:'Codex đã chạy, hàng đợi còn tin.',no_pending:'Không có tin chờ phân tích.',
+  failed:'Đã lưu tin cục bộ. Codex chưa hoàn tất phân tích.'};
+let scanTimer;
+let openCatalogAfter;
+let selectedCatalog;
+
+function scanSummary(job,aiReady) {
+  if(!job) return '';
+  const remaining=job.errors.length;
+  const successful=Math.max(0,job.done-job.partial-remaining);
+  const label=job.status==='done' && (remaining || job.partial) ? 'Kết thúc, còn nhóm chưa quét đủ' : scanLabels[job.status];
+  const counts=job.kind==='catalog' ? (job.status==='done' ? ' · ' + job.groups + ' nhóm chưa theo dõi' : '') :
+    ' · Đã thử ' + job.done + '/' + job.groups + ' nhóm · ' + successful + ' nhóm quét thành công · ' + job.saved + ' bản ghi mới hoặc đổi' +
+    (job.partial ? ' · ' + job.partial + ' nhóm quét một phần' : '') + (job.errors.length ? ' · ' + job.errors.length + ' nhóm lỗi' : '');
+  const analysis=job.analysis==='processed' && (remaining || job.partial) ?
+    'Codex đã xử lý tin có sẵn trong hàng đợi. Các nhóm chưa quét đủ cần được kiểm tra riêng.' : job.analysis==='approval_required' && aiReady ?
+    'Đã lưu quyền phân tích. Codex sẽ dùng quyền này trong lượt quét tin tiếp theo.' : analysisLabels[job.analysis];
+  return '<p class="notice ' + (job.status==='failed' || remaining || job.partial ? 'warning' : 'info') + '"><strong>' + escape(scanKinds[job.kind]) + ' · ' +
+    escape(label) + '</strong>' + escape(counts) +
+    (analysis ? '<br>' + escape(analysis) : '') +
+    (job.error ? '<br>' + escape(humanNotice(job.error)) : '') + '</p>';
+}
+
+function showCatalog(catalog) {
+  if(!catalog || scanDialog.open) return;
+  selectedCatalog=catalog.id;
+  byId('scan-groups-options').innerHTML=catalog.rows.length ? catalog.rows.map(row=>
+    '<label><input type="checkbox" name="ids" value="'+escape(row.id)+'"> '+escape(row.name)+'</label>').join('') :
+    empty('Không có nhóm mới để thêm.');
+  byId('scan-groups-add').disabled=true;
+  scanDialog.showModal();
+}
+
+const mailScanActive=job=>['queued','running'].includes(job?.status) || !!job?.busy;
+
+const chip = (value, label) => '<span><b>' + escape(value ?? 0) + '</b> ' + escape(label) + '</span>';
+const chips = items => '<p class="chips">' + items.filter(Boolean).join('') + '</p>';
+
+function mailScanFacts(r) {
+  return chips([chip(r.threadsInWindow, 'cuộc hội thoại'), chip(r.incomingMessagesInWindow, 'thư đến'),
+    chip(r.messagesRead, 'thư đã đọc'), chip(r.relevantMessages, 'thư có dữ liệu'),
+    chip('+' + (r.newRecords ?? 0), 'bản ghi mới'), chip('+' + (r.newFiles ?? 0), 'tệp mới'),
+    r.updatedRateSources ? chip(r.updatedRateSources, 'bảng Sheets cập nhật') : '']);
+}
+
+function mailScanIssues(r) {
+  const sheets = (r.sheets ?? []).map(item => '<li>' + escape((item.title || 'Bảng Google Sheets') + ' · ' +
+    (item.accessible ? 'đọc được, ' + (item.tabCount ?? 0) + ' tab' : humanNotice(item.reason ?? 'ACCESS_DENIED'))) + '</li>').join('');
+  const issues = (r.failedReads?.length ?? 0) + (r.failedDownloads?.length ?? 0);
+  const errors = [
+    ...(r.failedReads ?? []).map(e => '<li>Đọc thư: ' + escape((e.subject || 'Thư không có tiêu đề') + ' · ' + humanNotice(e.reason, 'Không đọc được thư.')) + '</li>'),
+    ...(r.failedDownloads ?? []).map(e => '<li>Tải tệp: ' + escape((e.file || 'Tệp đính kèm') + ' · ' + humanNotice(e.reason, 'Không tải được tệp.')) + '</li>'),
+  ].join('');
+  return (sheets ? '<details class="fold"><summary>Google Sheets đã kiểm tra (' + r.sheets.length + ')</summary><ul>' + sheets + '</ul></details>' : '') +
+    (errors ? '<details class="fold" open><summary>Lỗi đọc hoặc tải (' + issues + ')</summary><ul>' + errors + '</ul></details>' : '');
+}
+
+function mailScanSummary(job, browser) {
+  if (browser?.interactiveOpen) {
+    return '<p class="notice warning"><strong>Cửa sổ Gmail DIMO đang mở</strong><br>Đăng nhập xong thì đóng cửa sổ đó rồi bấm quét Gmail. Hệ thống không tự đóng trình duyệt của bạn.</p>';
+  }
+  if (!job || !job.status) return '<p class="subtle">Chưa có lượt quét Gmail.</p>';
+  const modeLabel = job.label ?? job.result?.label ?? 'Quét Gmail';
+  if (mailScanActive(job)) {
+    return '<p class="notice info"><strong>' + escape(modeLabel) + ' · Đang chạy</strong>' +
+      (job.queuedNext ? ' · Đã xếp hàng thêm 1 lượt tiếp theo' : '') +
+      '<br>' + escape(job.detail ?? 'Đang quét Gmail chạy nền…') + '</p>';
+  }
+  if (job.status === 'failed') {
+    return '<p class="notice warning"><strong>' + escape(modeLabel) + ' · Chưa hoàn tất</strong><br>' +
+      escape(humanNotice(job.error ?? 'MAIL_SCAN_FAILED')) + '</p>';
+  }
+  const r = job.result;
+  if (!r) return '<p class="notice info"><strong>' + escape(modeLabel) + ' · Đã xong</strong></p>';
+  const issues = (r.failedReads?.length ?? 0) + (r.failedDownloads?.length ?? 0);
+  return '<p class="notice ' + (issues ? 'warning' : 'success') + '"><strong>' + escape(modeLabel) + ' · Đã xong</strong>' +
+    (job.finishedAt ? ' · ' + escape(at(job.finishedAt)) : '') +
+    '<br>Phạm vi ' + escape(at(r.windowStart) + ' – ' + at(r.windowEnd)) + '</p>' + mailScanFacts(r) + mailScanIssues(r);
+}
+
+function applyMailScanStatus(result) {
+  const target = byId('mail-scan-status');
+  if (!target) return;
+  target.innerHTML = mailScanSummary(result.mailScan, result.mailBrowser);
+  const markEl = byId('mail-last-mark');
+  if (markEl) {
+    markEl.textContent = result.mailLastMark?.at
+      ? 'Mốc quét gần nhất: ' + at(result.mailLastMark.at)
+      : 'Chưa có mốc quét trước';
+  }
+  const openBtn = byId('open-work-gmail');
+  if (openBtn) openBtn.disabled = mailScanActive(result.mailScan);
+}
+
+function applyScanStatus(result) {
+  const target=byId('manual-scan-status');
+  if(!target) return;
+  target.innerHTML=scanSummary(result.job,result.aiReady);
+  applyMailScanStatus(result);
+  const issues=byId('manual-scan-errors');
+  const rows=result.failures?.rows ?? [];
+  const wasOpen=issues.querySelector('details')?.open;
+  issues.innerHTML=rows.length ? '<details '+(wasOpen ? 'open' : '')+'><summary>Xem nhóm gặp lỗi ('+rows.length+')</summary><ul>' +
+    rows.map(row=>'<li>'+escape(row.name+' · '+humanNotice(row.code))+'</li>').join('') + '</ul>' +
+    button(scanKinds.retry,'manual-scan','secondary','data-scan-kind="retry"') + '</details>' : '';
+  for(const control of content.querySelectorAll('[data-scan-kind]')) control.disabled=scanActive(result.job);
+  byId('show-scan-catalog').hidden=!result.catalog;
+  if(openCatalogAfter && result.job?.id===openCatalogAfter && result.job.status==='done' && result.catalog?.id===openCatalogAfter) {
+    openCatalogAfter=null;
+    showCatalog(result.catalog);
+  }
+}
+
+function pollScan(job, mailJob) {
+  clearTimeout(scanTimer);
+  if(!scanActive(job) && !mailScanActive(mailJob)) return;
+  scanTimer=setTimeout(async()=>{
+    if(state.view!=='operations') return;
+    try {
+      const next=await read('scan');
+      if(state.view!=='operations') return;
+      applyScanStatus(next);
+      if(scanActive(next.job) || mailScanActive(next.mailScan)) pollScan(next.job, next.mailScan);
+      else await refresh();
+    } catch(error) { announce(displayError(error),'error'); }
+  },2000);
+}
+
+async function startScan(kind) {
+  const job=await (await request('/api/scan',{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({kind,confirmed:true})})).json();
+  if(kind==='catalog') openCatalogAfter=job.id;
+  await refresh();
+}
+
+byId('scan-groups-cancel').addEventListener('click',()=>scanDialog.close());
+scanForm.addEventListener('change',()=>{byId('scan-groups-add').disabled=!scanForm.querySelector('input:checked');});
+scanForm.addEventListener('submit',async event=>{
+  event.preventDefault();
+  const ids=new FormData(scanForm).getAll('ids');
+  byId('scan-groups-add').disabled=true;
+  try {
+    const result=await (await request('/api/scan-enroll',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({catalogId:selectedCatalog,ids,confirmed:true})})).json();
+    scanDialog.close();
+    await refresh();
+    announce('Đã thêm '+result.added+' nhóm vào danh sách theo dõi.','success');
+  } catch(error) { scanDialog.close(); announce(displayError(error),'error'); }
+});
+
+function groupOptions() {
+  return '<option value="">Tất cả nhóm</option>' + (state.overview?.groups ?? [])
+    .filter(g => g.state === 'active').map(g =>
+      '<option value="' + escape(g.id) + '"' + (g.id === state.filters.group ? ' selected' : '') + '>' + escape(g.name) + '</option>').join('');
+}
+
+function filters(fields, submit = 'Áp dụng') {
+  const controls = {
+    term: '<label class="wide">' + ({ offers:'Tìm khách sạn',rates:'Tìm khách sạn hoặc nguồn' }[state.view] ?? 'Tìm trong nội dung') +
+      '<input type="search" name="term" maxlength="120" value="' + escape(state.filters.term ?? '') +
+      '" placeholder="Nhập từ khóa"></label>',
+    group: '<label>Nhóm<select name="group">' + groupOptions() + '</select></label>',
+    from: '<label>Từ ngày<input name="from" type="date" value="' + escape(state.filters.from ?? '') + '"></label>',
+    through: '<label>' + (state.view === 'offers' ? 'Kỳ quét đến ngày' : 'Đến ngày') +
+      '<input name="through" type="date" value="' + escape(state.filters.through ?? '') + '"></label>',
+    archived: '<label>Trạng thái<select name="archived"><option value="">Hết hạn</option><option value="1"' +
+      (state.filters.archived ? ' selected' : '') + '>Đã lưu trữ</option></select></label>',
+  };
+  return '<form class="filters" data-form="filter" data-tour="filters">' + fields.map(key => controls[key]).join('') +
+    '<button class="button" type="submit">' + submit + '</button></form>';
+}
+
+function summary() {
+  const overview = state.overview;
+  const mail = overview.mail ?? {};
+  const cap = count => count > 100 ? '100+' : count;
+  const programs = mail.programs ?? {};
+  const records = mail.records ?? {};
+  const stats = [
+    ['Ưu đãi còn hiệu lực', cap(overview.active + (programs.active ?? 0)), 'Zalo ' + cap(overview.active) + ' · Email ' + (programs.active ?? 0)],
+    ['Giá tham khảo email', mail.referenceHotels ?? 0, 'khách sạn'],
+    ['Bảng giá & chính sách email', (records.rate_sheet ?? 0) + (records.policy ?? 0),
+      (records.rate_sheet ?? 0) + ' bảng giá · ' + (records.policy ?? 0) + ' chính sách'],
+    ['Nguồn Google Sheets', overview.sheets?.sources ?? 0, (overview.sheets?.tabs ?? 0) + ' tab đã lập chỉ mục'],
+    ['Đã hết hạn', cap(overview.expired + (programs.expired ?? 0)), 'Zalo ' + cap(overview.expired) + ' · Email ' + (programs.expired ?? 0)],
+    ['Kết quả quét tuần', cap(overview.weekly), 'Zalo'],
+  ];
+  return '<div class="overview">' + stats.map(([title, count, detail]) =>
+    '<div class="stat"><strong class="numbers">' + escape(count) + '</strong><span>' + escape(title) + '</span>' +
+    '<small>' + escape(detail) + '</small></div>').join('') + '</div>';
+}
+
+function hasSharedMailPriceBasis(items) {
+  const { currency, unit } = items[0];
+  return items.every(item => item.price != null && item.discount == null && !item.priceBasis && item.currency === currency && item.unit === unit);
+}
+
+function mailOfferList(items, { expired = false } = {}) {
+  const hotels = new Map();
+  for (const item of items) {
+    const key = normalized(item.property.trim());
+    if (!hotels.has(key)) hotels.set(key, []);
+    hotels.get(key).push(item);
+  }
+  return [...hotels.values()].map(items => {
+    const programs = new Map();
+    for (const item of items) {
+      const [program, ...room] = item.title.split(' · ');
+      const key = JSON.stringify([item.mailId, item.sourceFile, program,
+        item.bookingFrom, item.bookingThrough, item.stayFrom, item.stayThrough]);
+      if (!programs.has(key)) programs.set(key, []);
+      programs.get(key).push({ ...item, program, room: room.join(' · ') || item.title });
+    }
+    const first = items[0];
+    const reference = first.priceBasis === 'starting_price';
+    const comparable = hasSharedMailPriceBasis(items);
+    const sameDiscount = first.discount != null && items.every(item => item.discount === first.discount);
+    const count = programs.size > 1 ? programs.size + ' chương trình' : items.length + (comparable ? ' mức giá' : ' mức ưu đãi');
+    let headline = sameDiscount ? 'Giảm ' + first.discount + '%' : count;
+    if (comparable) {
+      const prices = items.map(item => item.price);
+      const low = Math.min(...prices), high = Math.max(...prices);
+      headline = low === high ? money(low, first.currency)
+        : new Intl.NumberFormat('vi-VN', { style: 'currency', currency: first.currency }).formatRange(low, high).replace(/(?<=\d)-(?=\d)/u, ' – ');
+    }
+    if (reference) headline = 'Từ ' + money(first.price, first.currency);
+    const priceNote = reference ? 'Giá trong thư gần nhất' : comparable ? first.unit + ' · ' + count
+      : headline === count || items.length === 1 ? '' : count;
+    const senders = new Set(items.map(item => item.sender));
+    const today = state.overview?.today ?? '';
+    const bookingClosed = expired && first.bookingThrough && first.bookingThrough < today;
+    const expiry = expired && !bookingClosed ? first.stayThrough ?? first.bookingThrough : first.bookingThrough ?? first.stayThrough;
+    const sameExpiry = expiry && items.every(item => (expired && !bookingClosed ? item.stayThrough ?? item.bookingThrough
+      : item.bookingThrough ?? item.stayThrough) === expiry && Boolean(item.bookingThrough) === Boolean(first.bookingThrough));
+    const expiryLabel = expired ? (bookingClosed ? 'Hết hạn đặt' : 'Hết kỳ lưu trú') : first.bookingThrough ? 'Hạn đặt' : 'Hạn lưu trú';
+    const undated = items.every(item => !item.bookingThrough && !item.stayThrough);
+    return '<details class="mail-hotel"><summary class="mail-hotel-summary"><span class="mail-hotel-name">' +
+      '<strong>' + escape(first.property) + '</strong><small>' + escape(senders.size === 1 ? first.sender : senders.size + ' nhà cung cấp') + '</small></span>' +
+      '<span class="mail-hotel-price"><strong class="amount">' + escape(headline) + '</strong>' +
+      (priceNote ? '<small>' + escape(priceNote) + '</small>' : '') + '</span>' +
+      '<span class="mail-hotel-expiry">' + (reference ? '<small>Ngày gửi</small><time>' + escape(at(first.received_at)) + '</time>'
+        : sameExpiry ? '<small>' + expiryLabel + '</small><time datetime="' + escape(expiry) + '">' + escape(day(expiry)) + '</time>'
+          : undated ? '<small>Chưa nêu hạn</small>' : '<small>Xem hạn từng chương trình</small>') + '</span>' +
+      '<span class="mail-hotel-toggle"><span class="when-collapsed">Xem chi tiết</span><span class="when-expanded">Thu gọn</span></span></summary>' +
+      '<div class="mail-hotel-detail">' + [...programs.values()].map(program => mailOfferProgram(program, senders.size > 1)).join('') + '</div></details>';
+  }).join('');
+}
+
+function mailOfferProgram(items, showSender) {
+  const first = items[0];
+  const conditions = new Map(items.map(item => [item, new Set((item.conditions ?? '').split(/\r?\n+|(?<=\.)\s+/u).map(text => text.trim()).filter(Boolean))]));
+  const shared = [...conditions.get(first)].filter(text => items.every(item => conditions.get(item).has(text)));
+  const sameBasis = hasSharedMailPriceBasis(items);
+  const rooms = sameBasis ? [...items].sort((a, b) => a.price - b.price) : items;
+  const rows = rooms.map(item => {
+    const details = [...conditions.get(item)].filter(text => !shared.includes(text));
+    const price = item.discount != null ? 'Giảm ' + item.discount + '%'
+      : (item.priceBasis === 'starting_price' ? 'Từ ' : '') + money(item.price, item.currency);
+    return cells('<strong>' + escape(item.room) + '</strong>' + details.map(text => '<p>' + emphasize(text) + '</p>').join(''),
+      '<strong class="amount">' + escape(price) + '</strong>' +
+      (!sameBasis && item.unit ? '<small>' + escape(item.unit) + '</small>' : ''));
+  }).join('');
+  const facts = [['Thời gian đặt', first.bookingFrom, first.bookingThrough], ['Lưu trú', first.stayFrom, first.stayThrough]];
+  const files = [...new Map(items.flatMap(item => item.files ?? []).map(file => [file.id, file])).values()];
+  const heading = items.length > 1 || first.program !== first.room ? '<h3>' + escape(first.program) + '</h3>' : '';
+  const sender = showSender ? '<small>' + escape(first.sender) + '</small>' : '';
+  return '<section class="mail-program">' + (heading || sender ? '<div class="mail-program-head">' + heading + sender + '</div>' : '') +
+    '<dl class="mail-program-dates">' + facts.filter(([, from, through]) => from || through)
+      .map(([label, from, through]) => '<div><dt>' + label + '</dt><dd>' + escape(dateRange(from, through)) + '</dd></div>').join('') + '</dl>' +
+    table(first.priceBasis === 'starting_price' ? ['Bản tin', 'Giá quảng cáo']
+      : ['Hạng phòng / Ưu đãi', sameBasis && first.unit ? 'Giá ưu đãi · ' + first.unit : 'Mức ưu đãi'], rows, 'mail-program-rates') +
+    (shared.length ? '<div class="mail-program-terms"><h3>Điều kiện áp dụng</h3><ul>' + shared.map(text => '<li>' +
+      emphasize(text) + '</li>').join('') + '</ul></div>' : '') +
+    '<div class="mail-program-source">' + mailEvidence({ ...first, files }, [...new Set(items.map(item => item.evidence))]) + '</div></section>';
+}
+
+function offers(result) {
+  const rows = result.rows.map(item => cells(
+    '<strong>' + escape(item.property) + '</strong>',
+    escape(item.supplier || groupName(item.group_id)),
+    '<strong class="amount">' + escape(amount(item)) + '</strong>',
+    escape(day(item.expires_on)),
+    button('Xem chi tiết','history','outline','data-id="' + item.id + '"'),
+    '<label class="subtle"><input type="checkbox" data-compare="' + item.id + '"' +
+      (state.selected.has(item.id) ? ' checked' : '') + ' aria-label="' + escape('Chọn so sánh ' + item.property + ', ' +
+        (item.supplier || groupName(item.group_id))) + '"> So sánh</label>',
+  )).join('');
+  const term = normalized(state.filters.term);
+  const weeklyRows = result.weekly.filter(item => normalized(item.property).includes(term)).map(item => cells(
+    '<strong>' + escape(item.property) + '</strong><p>' + escape(item.location) + '</p>',
+    '<strong class="amount">Giảm ' + escape(item.discount_percent) + '%</strong>',
+    escape(item.source_group),
+    item.expires_on ? escape(day(item.expires_on)) : 'Chưa nêu hạn',
+    '<details><summary>Xem chi tiết</summary><p>' + emphasize(item.basis) + '</p><time>' + escape(item.source_local_time) + '</time></details>',
+  )).join('');
+  const mailList = mailOfferList(result.mailOffers ?? []);
+  const pending = result.mailPending ?? [];
+  const pendingList = pending.length ? '<details class="fold"><summary>Chưa mở đặt hoặc chưa nêu hạn (' + pending.length +
+    ')</summary>' + mailOfferList(pending) + '</details>' : '';
+  const references = mailOfferList(result.mailReferencePrices ?? []);
+  return summary() + filters(['term','group','through'], 'Tìm') + '<div class="stack">' + panel('Ưu đãi đang dùng',
+    result.rows.length ? table(['Khách sạn','Nhà cung cấp','Mức ưu đãi','Hết hạn','Chi tiết','Chọn'], rows,'offer-table') + pager(result.next)
+      : empty('Chưa có ưu đãi phù hợp với bộ lọc.') + pager(result.next), 'major') +
+    '<div id="comparison"></div>' +
+    (mailList || pendingList ? panel('Ưu đãi từ email', (mailList || empty('Chưa có ưu đãi email đang áp dụng.')) + pendingList, 'cyan') : '') +
+    (references ? panel('Giá tham khảo từ email', references) : '') +
+    panel('Ưu đãi từ lượt quét tuần', (weeklyRows
+      ? table(['Khách sạn','Mức ưu đãi','Nguồn Zalo','Hạn áp dụng','Chi tiết'], weeklyRows,'offer-table')
+      : empty(state.filters.group ? 'Bỏ lọc nhóm để xem kết quả quét tuần.' : 'Chưa có kết quả quét tuần phù hợp.')), 'cyan') + '</div>';
+}
+
+const policyNames = { inclusions:'Đã bao gồm',children:'Trẻ em',holiday:'Lễ và sự kiện',cancellation:'Đổi và hủy',
+  payment:'Thanh toán',reservation:'Đặt phòng',other:'Điều kiện khác' };
+const quoteUnits = { room_night:'phòng/đêm',guest_night:'khách/đêm',room_stay:'phòng/kỳ',guest_stay:'khách/kỳ' };
+
+function mailEvidence(item, excerpts) {
+  return '<p><strong>Email</strong> · '+escape(item.subject)+' · '+escape(at(item.received_at))+'</p>'+
+    (excerpts ? '<details><summary>Vị trí trong tài liệu</summary><ul>' + excerpts.map(text => '<li>' + emphasize(text) + '</li>').join('') + '</ul></details>'
+      : '<p class="quote">'+emphasize(item.evidence)+'</p>')+
+    (item.source_url && item.mailId ? '<p>'+button('Mở email nguồn','open-mail','outline','data-id="'+item.mailId+'"')+'</p>' : '')+
+    '<div class="actions">'+(item.files ?? []).map(file=>button('Tải '+file.name,'mail-file','outline',
+      'data-id="'+file.id+'" data-name="'+escape(file.name)+'"')).join('')+'</div>';
+}
+
+function ratePage({ sheets, comparisons, sources,mailRates=[],mailPolicies=[] }) {
+  sheets=[...sheets,...mailRates.map(item=>({...item,supplier:item.sender,sourceDate:item.received_at.slice(0,10),email:item}))]
+    .sort((a,b)=>b.sourceDate.localeCompare(a.sourceDate));
+  const entries = sheets.map(item => {
+    const seasons = [...new Set(item.seasons.map(season=>season.name))];
+    const prices = item.rates.flatMap(rate=>Object.values(rate.prices));
+    const low=Math.min(...prices), high=Math.max(...prices);
+    const price = money(low,item.currency) + (low!==high ? ' – ' + money(high,item.currency) : '');
+    const rows = item.rates.map(rate=>cells(escape(rate.room),...seasons.map(season=>escape(money(rate.prices[season],item.currency))))).join('');
+    return '<article class="entry"><div class="entry-top"><h3>' + escape(item.property) + '</h3><strong class="amount">' + escape(price) +
+      '</strong></div><p>' + escape(item.supplier) + ' · ' + item.rates.length + ' hạng phòng · ' + escape(day(item.sourceDate)) + '</p>' +
+      '<details><summary>Xem chi tiết</summary><p>' + escape(item.unit ?? 'Đơn vị chưa ghi rõ trong nguồn') + '</p><ul>' +
+      item.seasons.map(season=>'<li>' + escape(season.name + ' · ' + dateRange(season.from,season.through)) + '</li>').join('') + '</ul>' +
+      table(['Hạng phòng',...seasons],rows) + (item.policies.length ? '<dl>' + item.policies.map(policy=>
+        '<dt><strong>' + escape(policyNames[policy.category]) + '</strong></dt><dd>' + emphasize(policy.detail) + '</dd>').join('') + '</dl>' : '') +
+      (item.email ? mailEvidence(item.email) : '<p class="subtle">Tin Zalo #' + item.source.messageId +
+        (item.source.attachmentId ? ' · Ảnh #' + item.source.attachmentId : '') + '</p>') + '</details></article>';
+  }).join('');
+  const compared = comparisons.map(item=>{
+    const label=item.outcome==='incomparable' ? 'Chưa đủ điều kiện so sánh' : item.outcome==='equal' ? 'Hai giá bằng nhau' :
+      (item.outcome==='received' ? item.provider : item.source) + ' rẻ hơn ' + money(Math.abs(item.difference),item.received.currency);
+    return '<article class="entry"><div class="entry-top"><h3>' + escape(item.property) + '</h3>' +
+      badge(item.outcome==='incomparable'?'unknown':'active',label) + '</div><p>' + escape(item.received.room) + ' · ' +
+      escape(dateRange(item.received.from,item.received.through)) + '</p><details><summary>Xem chi tiết</summary><ul>' +
+      [[item.provider,item.received],[item.source,item.baseline]].map(([name,quote])=>'<li><strong>' + escape(name) + '</strong> · ' +
+        escape(money(quote.price,quote.currency) + '/' + quoteUnits[quote.unit] + ' · ' + quote.room + ' · ' + quote.occupancy + ' khách · ' +
+          dateRange(quote.from,quote.through) + ' · ' + (quote.conditions ?? 'Chưa rõ điều kiện')) + '</li>').join('') +
+      '</ul><p>Tra nguồn ' + escape(at(item.readAt)) + ' · Tin Zalo #' + item.messageId + '</p><a href="' + escape(item.sourceUrl) +
+      '" target="_blank" rel="noreferrer">' + escape(item.tabName + ' · ' + item.range) + '</a></details></article>';
+  }).join('');
+  const registered = sources.map(source=>'<article class="entry"><div class="entry-top"><h3>' + escape(source.provider) +
+    '</h3><a href="' + escape(source.url) + '" target="_blank" rel="noreferrer">Mở Google Sheets</a></div>' +
+    (source.title || source.tabCount ? '<p>' + escape(source.title ?? '') + (source.tabCount ? ' · ' + source.tabCount + ' tab cơ sở' : '') + '</p>' : '') +
+    '</article>').join('');
+  const form='<form class="filters source-form" data-form="rate-source"><label>Nhà cung cấp<input name="provider" required maxlength="180"></label>' +
+    '<label>Tên khác, cách nhau bằng dấu phẩy<input name="aliases" maxlength="500"></label>' +
+    '<label class="wide">Google Sheets<input name="url" type="url" required maxlength="500"></label>' +
+    '<button class="button" type="submit">Lưu nguồn</button></form>';
+  return filters(['term'],'Tìm') + '<div class="stack">' +
+    panel('Bảng giá TA đã nhận',entries || empty('Chưa có bảng giá phù hợp.'),'major') +
+    (mailPolicies.length ? panel('Cập nhật chính sách từ email',mailPolicies.map(item=>'<article class="entry"><h3>'+escape(item.property)+
+      '</h3><details><summary>'+escape(policyNames[item.category])+'</summary><p>'+emphasize(item.detail)+'</p>'+mailEvidence(item)+
+      '</details></article>').join(''),'cyan') : '') +
+    panel('Kết quả đối chiếu giá',compared || empty('Chưa có đối chiếu đã lưu.'),'cyan') +
+    panel('Nguồn giá Google Sheets','<div class="panel-body"><details><summary>Thêm nguồn giá</summary>' + form + '</details></div>' +
+      (registered || empty('Chưa lưu nguồn Google Sheets.'))) + '</div>';
+}
+
+function compare() {
+  const target = byId('comparison');
+  if (!target) return;
+  const [left, right] = state.selected.values();
+  if (!left) { target.hidden = true; target.innerHTML = ''; return; }
+  target.hidden = false;
+  if (!right) {
+    target.innerHTML = panel('So sánh giá', empty('Chọn ưu đãi thứ hai của cùng khách sạn.'));
+    return;
+  }
+  const comparable = left.rates.length === 1 && right.rates.length === 1 &&
+    left.conditions?.discount_percent == null && right.conditions?.discount_percent == null;
+  const a = comparable ? left.rates[0] : {};
+  const b = comparable ? right.rates[0] : {};
+  const basis = ['room','unit','currency','stay_start','stay_end'];
+  const termsMatch = comparable && basis.every(key => a[key] && a[key] === b[key]) &&
+    Number.isFinite(a.price) && Number.isFinite(b.price) && typeof left.conditions?.taxes_fees === 'string' &&
+    normalized(left.conditions.taxes_fees) === normalized(right.conditions?.taxes_fees);
+  const difference = termsMatch ? Math.abs(a.price - b.price) : null;
+  const supplier = item => item.supplier || groupName(item.group_id);
+  const detailedPrice = item => item.rates.length > 1 && item.conditions?.discount_percent == null
+    ? item.rates.map(rate => (rate.room || 'Chưa nêu hạng') + ' · ' + money(rate.price, rate.currency)).join('\n')
+    : amount(item);
+  const lines = [
+    ['Mức ưu đãi', detailedPrice(left), detailedPrice(right)],
+    ['Hạng phòng', a.room, b.room],
+    ['Đơn vị', a.unit, b.unit],
+    ['Ngày lưu trú', a.stay_start && day(a.stay_start) + ' – ' + day(a.stay_end),
+      b.stay_start && day(b.stay_start) + ' – ' + day(b.stay_end)],
+    ['Thuế phí', left.conditions?.taxes_fees, right.conditions?.taxes_fees],
+    ['Quyền lợi', left.conditions?.inclusions, right.conditions?.inclusions],
+    ['Hủy phòng', left.conditions?.cancellation, right.conditions?.cancellation],
+    ['Điều kiện khác', left.conditions?.other, right.conditions?.other],
+  ];
+  const rows = lines.map(([label, first, second], index) =>
+    '<tr' + (first !== second ? ' class="different"' : ' data-same' + (state.differencesOnly ? ' hidden' : '')) +
+    '><th scope="row">' + label +
+    (first !== second ? '<p class="subtle">Khác nhau</p>' : '') + '</th><td' +
+    (index === 0 && difference && a.price < b.price ? ' class="cheaper"' : '') + '>' + escape(first).replaceAll('\n','<br>') + '</td><td' +
+    (index === 0 && difference && b.price < a.price ? ' class="cheaper"' : '') + '>' + escape(second).replaceAll('\n','<br>') + '</td></tr>').join('');
+  const conclusion = difference === null ? 'Cần khớp hạng phòng, đêm ở, đơn vị tính và thuế phí trước khi kết luận chênh lệch.'
+    : difference === 0 ? 'Hai nguồn có cùng giá trên cơ sở so sánh này.'
+      : supplier(a.price < b.price ? left : right) + ' thấp hơn ' + money(difference,a.currency) + ' trên cùng đơn vị tính.';
+  target.innerHTML = panel('So sánh · ' + left.property,
+    '<div class="panel-body"><p class="notice ' + (difference === null ? 'warning' : 'success') + '">' + escape(conclusion) +
+    '</p><label><input type="checkbox" data-differences' + (state.differencesOnly ? ' checked' : '') +
+    '> Chỉ xem điểm khác nhau</label></div>' + table(['Tiêu chí',supplier(left),supplier(right)],rows,'compare-table'), 'major');
+}
+
+const providerLabels = { gemini: 'Gemini', codex: 'Codex' };
+
+function codexModelsMarkup(codex, { open = false } = {}) {
+  const info = codex ?? { selected: null, selectedProvider: null, scannedAt: null, models: [] };
+  const models = Array.isArray(info.models) ? info.models.map(item => ({ provider: 'codex', ...item })) : [];
+  const chosenProvider = info.selected ? (info.selectedProvider ?? 'codex') : null;
+  const chosen = info.selected ? models.find(item => item.id === info.selected && item.provider === chosenProvider) : null;
+  const activeLabel = info.selected
+    ? (providerLabels[chosenProvider] ?? 'AI') + ' · ' + (chosen?.displayName ?? info.selected)
+    : 'Mặc định của Codex';
+  const summaryLine = '<div class="model-summary"><p>Model đang dùng khi phân tích: ' +
+    badge(info.selected ? 'active' : 'info', activeLabel) +
+    (info.scannedAt ? ' <span class="subtle">· Quét lúc ' + escape(at(info.scannedAt)) + '</span>' : '') + '</p>' +
+    '<div class="actions">' + button('Quét model', 'scan-codex-models', 'secondary', 'id="scan-codex-models"') + '</div></div>';
+  if (!models.length) {
+    return summaryLine + '<p class="subtle">Chưa có danh sách model. Bấm Quét model để lấy danh sách model Gemini và Codex hiện có trên máy.</p>';
+  }
+  const renderOption = item => {
+    const isChecked = info.selected === item.id && chosenProvider === item.provider;
+    const value = item.provider + ':' + item.id;
+    return '<label class="model-option"><input type="radio" name="model" value="' + escape(value) + '"' +
+      (isChecked ? ' checked' : '') + '><div><div class="model-option-head"><strong>' +
+      escape(item.displayName) + '</strong>' + (item.isDefault ? badge('info', 'Mặc định') : '') +
+      (isChecked ? badge('active', 'Đang dùng') : '') + '</div>' +
+      (item.description ? '<p class="subtle">' + escape(item.description) + '</p>' : '') + '</div></label>';
+  };
+  const geminiModels = models.filter(item => item.provider === 'gemini');
+  const codexModels = models.filter(item => item.provider === 'codex');
+  const defaultOption = '<label class="model-option"><input type="radio" name="model" value=""' + (!info.selected ? ' checked' : '') + '>' +
+    '<div><div class="model-option-head"><strong>Mặc định của Codex</strong>' +
+    (!info.selected ? badge('active', 'Đang dùng') : '') + '</div>' +
+    '<p class="subtle">Dùng model mặc định theo cấu hình hiện tại của Codex.</p></div></label>';
+  const sections = [
+    defaultOption,
+    geminiModels.length ? '<div class="model-group"><h3 class="model-group-title">Gemini (' + geminiModels.length + ')</h3><div class="model-list">' +
+      geminiModels.map(renderOption).join('') + '</div></div>' : '',
+    codexModels.length ? '<div class="model-group"><h3 class="model-group-title">Codex (' + codexModels.length + ')</h3><div class="model-list">' +
+      codexModels.map(renderOption).join('') + '</div></div>' : '',
+  ].filter(Boolean).join('');
+  const parts = [geminiModels.length ? geminiModels.length + ' Gemini' : '', codexModels.length ? codexModels.length + ' Codex' : ''].filter(Boolean).join(' · ');
+  return summaryLine + '<details class="model-picker"' + (open ? ' open' : '') + '>' +
+    '<summary>Chọn model phân tích (' + models.length + ' model' + (parts ? ' · ' + parts : '') + ')</summary>' +
+    '<form class="model-form" data-form="codex-model"><div class="model-list model-scroll" role="radiogroup" aria-label="Danh sách model phân tích">' +
+    sections + '</div><div class="actions"><button type="submit" class="button">Lưu model phân tích</button></div></form></details>';
+}
+
+const recordChips = (records, references, files) => {
+  const offers = (records.promotion ?? 0) - (references ?? 0);
+  const items = [offers ? chip(offers, 'ưu đãi') : '', references ? chip(references, 'giá tham khảo') : '',
+    records.rate_sheet ? chip(records.rate_sheet, 'bảng giá') : '', records.policy ? chip(records.policy, 'chính sách') : '',
+    files ? chip(files, 'tệp gốc') : ''].filter(Boolean);
+  return items.length ? chips(items) : '<p class="subtle">Chưa có bản ghi giá hoặc chính sách.</p>';
+};
+
+function mailEntries(rows) {
+  return rows.map(item => '<article class="entry"><div class="entry-top"><h3>' + escape(item.subject) + '</h3><time>' +
+    escape(at(item.received_at)) + '</time></div><p class="subtle">' + escape(item.sender) + '</p>' +
+    recordChips(item.records, item.references, item.files.length) +
+    '<details><summary>Chi tiết</summary>' +
+    (item.properties.length ? '<p>' + escape(item.properties.join(' · ') + (item.moreProperties ? ' · +' + item.moreProperties : '')) + '</p>' : '') +
+    '<div class="actions">' + item.files.map(file => button('Tải ' + file.name, 'mail-file', 'outline',
+      'data-id="' + file.id + '" data-name="' + escape(file.name) + '"')).join('') +
+    (item.hasSource ? button('Mở email nguồn', 'open-mail', 'outline', 'data-id="' + item.id + '"') : '') + '</div>' +
+    '</details></article>').join('');
+}
+
+function sourceTabs() {
+  const current = state.filters.source || 'all';
+  return '<div class="segmented" role="group" aria-label="Nguồn dữ liệu" data-tour="source-tabs">' + [['all','Tất cả'],['zalo','Zalo'],['mail','Email']]
+    .map(([value, label]) => '<button type="button" class="button ' + (value === current ? '' : 'outline') + '" data-action="source" data-source="' +
+      value + '" aria-pressed="' + (value === current) + '">' + label + '</button>').join('') + '</div>';
+}
+
+function zaloGroupsPanel() {
+  const rows = state.overview.groups.map(group => cells(
+    '<strong>' + escape(group.name) + '</strong>', badge(group.state, group.state === 'active' ? 'Đang theo dõi' : undefined),
+    escape(group.supplier), '<span class="numbers">' + group.messages + '</span>', escape(at(group.last_collected_at)),
+    button(group.state === 'active' ? 'Tạm dừng' : 'Tiếp tục', group.state === 'active' ? 'pause' : 'resume',
+      'outline', 'data-id="' + escape(group.id) + '"'),
+  )).join('');
+  return panel('Nhóm Zalo theo dõi định kỳ (' + state.overview.groups.length + ')',
+    rows ? table(['Nhóm','Trạng thái','Nhà cung cấp','Số tin','Lần quét cuối','Thao tác'], rows,'offer-table')
+      : empty('Chưa có nhóm nào được cấu hình.'), 'major');
+}
+
+function gmailPanel(result) {
+  const job = result.job;
+  const r = job?.result;
+  const stored = result.stored;
+  const fact = (label, value) => '<div><dt>' + escape(label) + '</dt><dd>' + value + '</dd></div>';
+  const facts = '<dl class="facts">' + fact('Hộp thư', escape(result.account ?? 'Chưa cấu hình')) +
+    fact('Đã quét tới', escape(result.lastMarkAt ? at(result.lastMarkAt) : 'Chưa có mốc')) +
+    fact('Lượt gần nhất', job ? escape(job.label ?? 'Quét Gmail') + ' ' +
+      badge(result.scanBusy ? 'running' : job.status) : 'Chưa có') +
+    (r ? fact('Phạm vi', escape(at(r.windowStart) + ' – ' + at(r.windowEnd))) : '') + '</dl>';
+  const storedChips = chips([chip(stored.mails, 'email đã lưu'), chip(stored.files, 'tệp gốc'),
+    chip(stored.records.promotion, 'ưu đãi'), chip(stored.records.rate_sheet, 'bảng giá'), chip(stored.records.policy, 'chính sách')]);
+  const sources = result.sources.length ? '<details class="fold"><summary>Nguồn Google Sheets đã lập chỉ mục (' + result.sources.length +
+    ')</summary><ul>' + result.sources.map(item => '<li><strong>' + escape(item.provider) + '</strong>' +
+      escape((item.title ? ' · ' + item.title : '') + ' · ' + item.tabCount + ' tab') + '</li>').join('') + '</ul></details>' : '';
+  return panel('Gmail nhà cung cấp', '<div class="panel-body">' + facts +
+    (job?.status === 'failed' ? '<p class="notice warning">' + escape(humanNotice(job.error ?? 'MAIL_SCAN_FAILED')) + '</p>' : '') +
+    (r ? '<h3 class="sub">Lượt quét gần nhất</h3>' + mailScanFacts(r) : '') +
+    '<h3 class="sub">Đã lưu trong kho</h3>' + storedChips + (r ? mailScanIssues(r) : '') + sources + '</div>', 'cyan');
+}
+
+function reportPanel(result) {
+  const zalo = [['Số nhóm','groups'],['Tin thu được','collected'],['Tin đã xử lý','processed'],['Ưu đãi mới','new'],
+    ['Thay đổi giá','price_changes']].map(([label,key]) => cells(label, '<span class="numbers">' + escape(result.counts[key]) + '</span>')).join('');
+  const mail = result.mail;
+  const email = mail ? [['Email đã nhập','imported'],['Tệp đính kèm','files'],['Ưu đãi','promotions'],['Giá tham khảo','starting_prices'],
+    ['Bảng giá TA','rate_sheets'],['Chính sách','policies'],['Lỗi đọc/tải','scan_issues']]
+    .map(([label,key]) => cells(label, '<span class="numbers">' + escape(mail.counts[key]) + '</span>')).join('') : '';
+  const coverage = (label, value) => '<p class="notice ' + (value === 'no_gaps_recorded' ? 'success' : 'warning') + '">' + label + ': ' +
+    (value === 'no_gaps_recorded' ? 'chưa ghi nhận khoảng trống trong kỳ.' : value === 'not_configured' ? 'chưa cấu hình hộp thư.' : 'kỳ này có thể thiếu dữ liệu.') + '</p>';
+  return panel('Kết quả trong kỳ', '<div class="panel-body">' + coverage('Zalo', result.coverage) +
+    (mail ? coverage('Gmail', mail.coverage) : '<p class="subtle">Email không gắn với nhóm Zalo nên không tính khi lọc theo nhóm.</p>') +
+    '<div class="actions" data-tour="report-export">' + button('Tải CSV','csv','secondary') + button('Tải Markdown','md') + button('Tải JSON','json') + '</div></div>' +
+    '<div class="report-grid">' + table(['Zalo','Số lượng'], zalo) + (mail ? table(['Email','Số lượng'], email) : '') + '</div>', 'major');
+}
+
+// Zalo's composer keeps formatting only for its own rich-text markup, observed on a formatted partner message:
+// one rtf-block per line, rtf-text spans with inline styles (bold = font-weight 500, large = 18px, Zalo palette colours).
+const zaloColors = { 'nm-title': 'rgb(219, 52, 46)', 'nm-price': 'rgb(21, 168, 95)' };
+const zaloStyle = flags => ['white-space: pre-wrap', flags.large && 'font-size: 18px', flags.bold && 'font-weight: 500',
+  flags.italic && 'font-style: italic', flags.color && 'color: ' + flags.color].filter(Boolean).join('; ') + ';';
+
+function zaloRuns(node, flags, runs) {
+  if (node.nodeType === Node.TEXT_NODE) {
+    if (node.data) runs.push({ text: node.data, flags });
+    return;
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return;
+  const next = { ...flags };
+  if (/^(B|STRONG)$/u.test(node.tagName)) next.bold = true;
+  if (/^(I|EM)$/u.test(node.tagName)) next.italic = true;
+  for (const [css, color] of Object.entries(zaloColors)) if (node.classList.contains(css)) next.color = color;
+  if (node.classList.contains('nm-title')) next.large = true;
+  for (const child of node.childNodes) zaloRuns(child, next, runs);
+}
+
+// One block per visual line; nested lines created while editing in the box become blocks of their own.
+function zaloBlocks(node, blocks = []) {
+  const lines = [...node.children].filter(child => child.tagName === 'DIV');
+  if (!lines.length) {
+    const runs = [];
+    zaloRuns(node, {}, runs);
+    blocks.push(runs);
+    return blocks;
+  }
+  for (const child of node.childNodes) {
+    if (child.nodeType === Node.ELEMENT_NODE && child.tagName === 'DIV') zaloBlocks(child, blocks);
+    else if (child.nodeType === Node.TEXT_NODE && child.data.trim()) blocks.push([{ text: child.data, flags: {} }]);
+  }
+  return blocks;
+}
+
+function zaloHtml(root) {
+  const span = run => '<span data-text="true" data-z-element-type="rtf-text" style="' + zaloStyle(run.flags) + '">' +
+    escape(run.text) + '</span>';
+  return '<div class="editor-input" data-component="rtf-container">' + zaloBlocks(root).map(runs =>
+    '<div data-component="rtf-block" style="white-space: pre-wrap;">' +
+      (runs.some(run => run.text.trim()) ? runs.map(span).join('') : '<br>') + '</div>').join('') + '</div>';
+}
+const indent = '&nbsp;&nbsp;&nbsp;';
+
+function noticeMessage(notice) {
+  const line = (content, css = '') => '<div class="nm-line' + (css ? ' ' + css : '') + '">' + content + '</div>';
+  const readOnly = text => '<div class="nm-info" contenteditable="false">' + indent + escape(text) + '</div>';
+  if (notice.state === 'no_new') {
+    return line('<b class="nm-title">' + escape(notice.heading) + '</b>') + line('<i>' + escape(notice.empty) + '</i>');
+  }
+  return line('<b class="nm-title">' + escape(notice.heading) + '</b>') + notice.offers.map(item => {
+    const dates = [item.booking ? '<i>' + escape(item.booking) + '</i>' : '', item.stay ? escape(item.stay) : ''].filter(Boolean).join(' · ');
+    return line('<br>') +
+      line('🏨 <b>' + escape(item.number + '. ' + item.property) + '</b>' + (item.title ? '<i> — ' + escape(item.title) + '</i>' : '')) +
+      line('💰 <b class="nm-price">' + escape(item.amount) + '</b>') + (dates ? line('📅 ' + dates) : '') + readOnly(item.sourceLine);
+  }).join('') + (notice.more ? line('<br>') + line('<i>' + escape('… và ' + notice.more + ' ưu đãi khác.') + '</i>') : '');
+}
+
+// Builds the clipboard copy: read-only lines are dropped; HTML follows Zalo's rich-text markup, plain text has the icons.
+function noticeClipboard(box) {
+  const clone = box.cloneNode(true);
+  for (const node of clone.querySelectorAll('.nm-info')) node.remove();
+  const holder = document.createElement('div');
+  holder.className = 'nm-offscreen';
+  holder.append(clone);
+  document.body.append(holder);
+  // Plain text: non-breaking spaces at a line start become normal spaces, and at most one blank line is kept.
+  const text = clone.innerText.replace(/^\u00a0+/gmu, spaces => ' '.repeat(spaces.length))
+    .replace(/\n{3,}/gu, '\n\n').replace(/\n+$/u, '');
+  holder.remove();
+  return { text, html: zaloHtml(clone) };
+}
+
+function dailyNoticePanel(notice) {
+  if (!notice) return '';
+  const scanChip = (name, scan) => scan.configured
+    ? '<span>' + escape(name + ': ' + (scan.today ? 'đã quét lúc ' + at(scan.lastAt) : 'chưa quét hôm nay')) + '</span>' : '';
+  const status = { new: ['active', (notice.offers.length) + ' ưu đãi mới'], no_new: ['info', 'Không có gì mới'],
+    not_scanned: ['unknown', 'Chưa quét'] }[notice.state];
+  const copy = extra => '<div class="actions" data-tour="notice-copy">' + button('Sao chép thông báo', 'copy-notice', 'secondary', 'id="copy-notice" ' + extra) + '</div>';
+  const body = notice.state === 'not_scanned'
+    ? '<p class="notice warning">' + escape(notice.reminder) + '</p>' + copy('disabled')
+    : (notice.info?.pending ? '<p class="notice warning">' + escape(notice.info.pending) + ' Thông báo chỉ gồm nguồn đã quét.</p>' : '') +
+      '<p class="subtle">Nội dung sao chép (có thể sửa trước khi sao chép). Dòng chữ xám chỉ để xem, không được sao chép.</p>' +
+      '<div id="daily-notice-message" class="notice-message" data-tour="notice-editor" contenteditable="true" role="textbox" aria-multiline="true" ' +
+      'aria-label="Nội dung thông báo" spellcheck="false">' + noticeMessage(notice) + '</div>' +
+      (notice.info?.total ? '<p class="subtle notice-total">' + escape(notice.info.total) + '</p>' : '') + copy('');
+  return panel('Thông báo ưu đãi hôm nay · ' + day(notice.date), '<div class="panel-body">' +
+    '<div class="notice-status" data-tour="notice-status">' + badge(status[0], status[1]) + chips([scanChip('Zalo', notice.scans.zalo), scanChip('Gmail', notice.scans.gmail)]) +
+    '</div>' + body + '</div>', 'major', 'daily-notice');
+}
+
+function pageMarkup(result) {
+  if (state.view === 'operations') {
+    const controls='<div class="panel-body"><div class="actions">' + ['catalog','next','history','saved'].map(kind=>
+      button(scanKinds[kind],'manual-scan',kind==='catalog'?'secondary':'outline','data-scan-kind="'+kind+'"')).join('') +
+      button('Chọn nhóm từ lượt quét','scan-catalog','outline','id="show-scan-catalog" hidden') + '</div>' +
+      '<div id="manual-scan-status" class="scan-progress" role="status"></div><div id="manual-scan-errors"></div></div>';
+    const mailControls='<div class="panel-body"><p class="subtle">Hộp thư: <strong>' +
+      escape(result.mailAccount ?? 'Chưa cấu hình') + '</strong> · <span id="mail-last-mark">' +
+      escape(result.mailLastMark?.at ? 'Mốc quét gần nhất: ' + at(result.mailLastMark.at) : 'Chưa có mốc quét trước') +
+      '</span></p><div class="actions">' +
+      button('Quét trong ngày','mail-scan','secondary','id="mail-scan-today" data-mail-mode="today"') +
+      button('Quét tiếp','mail-scan','outline','id="mail-scan-next" data-mail-mode="next"') +
+      button('Quét tùy chỉnh','mail-scan-custom','outline','id="mail-scan-custom"') +
+      button('Mở Gmail DIMO','open-work-gmail','outline','id="open-work-gmail"') + '</div>' +
+      '<div id="mail-scan-status" class="scan-progress" role="status"></div></div>';
+    const codex='<div id="codex-models-panel" class="panel-body">' + codexModelsMarkup(result.codex) + '</div>';
+    return '<div class="stack">' + dailyNoticePanel(result.notice) + panel('Quét Zalo theo yêu cầu',controls,'major','zalo-scan') +
+      panel('Quét Gmail nhà cung cấp',mailControls,'major','gmail-scan') +
+      panel('Model phân tích',codex,'cyan','ai-model') + '</div>';
+  }
+  if (state.view === 'offers') return offers(result);
+  if (state.view === 'rates') return ratePage(result);
+  if (state.view === 'groups') {
+    return '<div class="stack">' + panel('Lượt quét Zalo theo tuần', scannedGroups(state.overview.weeklyScan), 'cyan') +
+      gmailPanel(result) + zaloGroupsPanel() + '</div>';
+  }
+  if (state.view === 'messages') {
+    const source = result.source ?? 'all';
+    const zaloEntries = result.rows.map(item =>
+      '<article class="entry"><div class="entry-top"><h3>' + escape(groupName(item.group_id)) +
+      '</h3><time>' + escape(at(item.sent_at)) + '</time></div><details><summary>Xem nội dung</summary><p class="quote">' +
+      emphasize(item.body ?? 'Tin này chưa có văn bản lưu.') + '</p></details></article>').join('');
+    const mailRows = result.mail?.rows ?? [];
+    const zaloPanel = panel('Tin Zalo', (zaloEntries || empty('Không tìm thấy tin Zalo theo bộ lọc.')) + (source === 'zalo' || source === 'all' ? pager(result.next) : ''), 'major');
+    const mailPanel = panel('Email nhà cung cấp', (mailEntries(mailRows) || empty('Không tìm thấy email theo bộ lọc.')) +
+      (source === 'mail' ? pager(result.mail?.next) : result.mail?.next ? '<div class="table-footer">' +
+        button('Xem tất cả email', 'source', 'outline', 'data-source="mail"') + '</div>' : ''), 'cyan');
+    return sourceTabs() + filters(source === 'mail' ? ['term','from','through'] : ['term','group','from','through']) +
+      '<div class="stack">' + (source !== 'mail' ? zaloPanel : '') + (source === 'all' && result.mail ? mailPanel : '') +
+      (source === 'mail' ? mailPanel : '') + '</div>';
+  }
+  if (state.view === 'expired') {
+    const rows = result.rows.map(item => cells(
+      '<strong>' + escape(item.property) + '</strong><p>' + escape(item.title) + '</p>',
+      badge('expired', item.archived_at ? 'Đã lưu trữ' : 'Hết hạn'), escape(day(item.expires_on)),
+      '<div class="actions">' + button('Xem nguồn','history','outline','data-id="' + item.id + '"') +
+      button(item.archived_at ? 'Khôi phục' : 'Lưu trữ',item.archived_at ? 'restore' : 'archive','secondary',
+        'data-id="' + item.id + '" data-version="' + item.version + '"') + '</div>',
+    )).join('');
+    const showMail = !state.filters.archived && !state.filters.group && !state.filters.after;
+    const mailExpired = result.mailExpired ?? [];
+    return filters(['group','archived']) + '<div class="stack">' +
+      panel(state.filters.archived ? 'Ưu đãi Zalo đã lưu trữ' : 'Ưu đãi Zalo hết hạn',
+        (rows ? table(['Khách sạn / ưu đãi','Trạng thái','Hết hạn','Thao tác'],rows,'offer-table')
+          : empty('Chưa có ưu đãi trong mục này.')) + pager(result.next), 'major') +
+      (showMail ? panel('Ưu đãi email hết hạn (' + mailExpired.length + ')', mailExpired.length
+        ? mailOfferList(mailExpired, { expired: true }) : empty('Chưa có ưu đãi email hết hạn.'), 'cyan') : '') + '</div>';
+  }
+  const gapRows = result.gaps.map(g => cells(escape(at(g.started_at)),escape(at(g.ended_at)),escape(humanNotice(g.reason)))).join('');
+  const mailGaps = (result.mail?.gaps ?? []).map(code => '<li>' + escape(humanNotice(code)) + '</li>').join('');
+  return filters(['from','through','group']) + '<div class="stack">' + reportPanel(result) +
+    panel('Khoảng gián đoạn', (gapRows ? table(['Bắt đầu','Kết thúc','Lý do'], gapRows) : empty('Zalo: không có khoảng gián đoạn được ghi nhận.')) +
+      (mailGaps ? '<div class="panel-body"><h3 class="sub">Gmail</h3><ul>' + mailGaps + '</ul></div>' : '')) +
+    '</div>';
+}
+
+async function refresh() {
+  const version = ++state.version;
+  const refreshButton = byId('refresh');
+  refreshButton.disabled = true;
+  content.setAttribute('aria-busy','true');
+  content.innerHTML = empty('Đang tải dữ liệu cục bộ…');
+  try {
+    const overview = await read('overview');
+    if (version !== state.version) return;
+    state.overview = overview;
+    byId('sidebar-date').textContent = 'Ngày dữ liệu ' + day(overview.today);
+    const collector = byId('collector');
+    const [label,tone] = statusLabels[overview.collector] ?? ['Chưa rõ','info'];
+    collector.textContent = 'Quét nền Zalo · ' + label;
+    collector.className = 'badge ' + tone;
+    if (state.view === 'report') state.filters.from ??= overview.today;
+    const result = await read(state.view === 'operations' ? 'scan' : state.view, state.filters);
+    if (version !== state.version) return;
+    state.data = result;
+    content.innerHTML = pageMarkup(result);
+    if (state.view === 'offers') compare();
+    if (state.view === 'operations') { applyScanStatus(result); pollScan(result.job, result.mailScan); }
+    maybeStartTour();
+  } catch (error) {
+    if (version !== state.version) return;
+    content.innerHTML = empty('Dữ liệu chưa sẵn sàng.');
+    announce(displayError(error),'error');
+  } finally {
+    if (version === state.version) {
+      refreshButton.disabled = false;
+      content.setAttribute('aria-busy','false');
+    }
+  }
+}
+
+function show(view, push = false) {
+  clearTimeout(scanTimer);
+  state.view = view;
+  state.filters = {};
+  state.selected.clear();
+  state.differencesOnly = false;
+  announce('');
+  if (push) history.pushState(null, '', '#' + view);
+  const [title,subtitle] = views[view];
+  byId('heading').textContent = title;
+  byId('subtitle').textContent = subtitle;
+  for (const item of nav) {
+    if (view === item.dataset.view) item.setAttribute('aria-current','page');
+    else item.removeAttribute('aria-current');
+  }
+  void refresh();
+}
+
+for (const item of nav) item.addEventListener('click', () => {
+  if (state.view !== item.dataset.view) show(item.dataset.view, true);
+});
+window.addEventListener('popstate', () => show(startPage()));
+byId('refresh').addEventListener('click', () => { announce(''); void refresh(); });
+content.addEventListener('submit', async event => {
+  if (event.target.dataset.form === 'codex-model') {
+    event.preventDefault();
+    const form = event.target;
+    const raw = new FormData(form).get('model');
+    let provider = null;
+    let model = null;
+    if (typeof raw === 'string' && raw) {
+      const sep = raw.indexOf(':');
+      if (sep > 0 && Object.hasOwn(providerLabels, raw.slice(0, sep))) {
+        provider = raw.slice(0, sep);
+        model = raw.slice(sep + 1);
+      } else {
+        model = raw;
+      }
+    }
+    if (event.submitter) event.submitter.disabled = true;
+    try {
+      const codex = await (await request('/api/codex-models/select', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, provider, confirmed: true }),
+      })).json();
+      if (state.data) state.data.codex = codex;
+      const box = byId('codex-models-panel');
+      if (box) box.innerHTML = codexModelsMarkup(codex);
+      const prov = codex.selectedProvider ?? 'codex';
+      const chosen = codex.selected ? codex.models.find(item => item.id === codex.selected && (item.provider ?? 'codex') === prov)?.displayName ?? codex.selected : null;
+      announce(chosen ? 'Đã chọn model ' + (providerLabels[prov] ?? 'AI') + ' · ' + chosen + ' để dùng khi phân tích.' : 'Đã chuyển về model mặc định của Codex.', 'success');
+    } catch (error) { if (form.isConnected) announce(displayError(error), 'error'); }
+    finally { if (event.submitter?.isConnected) event.submitter.disabled = false; }
+    return;
+  }
+  if (event.target.dataset.form === 'rate-source') {
+    event.preventDefault();
+    const form = event.target;
+    if (event.submitter) event.submitter.disabled = true;
+    try {
+      await request('/api/rate-source',{ method:'POST', headers:{'content-type':'application/json'},
+        body:JSON.stringify(Object.fromEntries(new FormData(form))) });
+      if (form.isConnected) { await refresh(); announce('Đã lưu nguồn bảng giá.','success'); }
+    } catch(error) { if(form.isConnected) announce(displayError(error),'error'); }
+    finally { if (event.submitter) event.submitter.disabled = false; }
+    return;
+  }
+  if (event.target.dataset.form !== 'filter') return;
+  event.preventDefault();
+  state.filters = { ...Object.fromEntries(new FormData(event.target)), ...(state.filters.source ? { source: state.filters.source } : {}) };
+  state.selected.clear();
+  announce('');
+  void refresh();
+});
+content.addEventListener('change', ({ target }) => {
+  if (target.hasAttribute('data-differences')) {
+    state.differencesOnly = target.checked;
+    for (const row of byId('comparison').querySelectorAll('[data-same]')) row.hidden = target.checked;
+    return;
+  }
+  if (!target.hasAttribute('data-compare')) return;
+  const item = state.data.rows.find(row => row.id === Number(target.dataset.compare));
+  if (!item) return;
+  const [first] = state.selected.values();
+  if (target.checked && first && (state.selected.size >= 2 || !item.property ||
+      normalized(item.property) !== normalized(first.property) ||
+      normalized(item.supplier || item.group_id) === normalized(first.supplier || first.group_id))) {
+    target.checked = false;
+    announce('Chọn tối đa hai ưu đãi của cùng khách sạn từ hai nguồn khác nhau.','warning');
+    return;
+  }
+  if (target.checked) state.selected.set(item.id,item);
+  else state.selected.delete(item.id);
+  announce('');
+  compare();
+});
+
+const confirmations = {
+  archive: 'Chuyển ưu đãi hết hạn vào lưu trữ? Tin nguồn và lịch sử được giữ lại.',
+  restore: 'Đưa ưu đãi ra khỏi lưu trữ?',
+  pause: 'Tạm dừng theo dõi nhóm này?',
+  resume: 'Tiếp tục theo dõi nhóm này theo cấu hình đã có?',
+};
+let pendingAction;
+const installLabels = { codex: 'Cài Codex CLI', gemini: 'Cài Gemini', deps: 'Cài thư viện' };
+const installNames = { codex: 'Codex CLI', gemini: 'Gemini (lệnh agy)', deps: 'thư viện DIMO' };
+const terminalName = /mac/iu.test(navigator.userAgentData?.platform || navigator.platform || '') ? 'Terminal' : 'PowerShell';
+
+async function openToolInstaller({ tool, control }) {
+  control.disabled = true;
+  try {
+    await request('/api/tools/install', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tool, confirmed: true }) });
+    // Kept in the preflight state so a check that is still running does not overwrite it.
+    preflightState.installNotice = 'Đã mở cửa sổ cài ' + (installNames[tool] ?? 'công cụ') + '. Cài xong, quay lại đây và bấm Thử lại.';
+    renderPreflight();
+  } catch (error) {
+    byId('preflight-caption').textContent = displayError(error);
+  } finally { control.disabled = false; }
+}
+
+function confirmAction(action, id, version) {
+  pendingAction = { action, id: ['pause','resume'].includes(action) ? id : Number(id), confirmed: true };
+  if (action === 'archive') pendingAction.version = Number(version);
+  byId('confirm-text').textContent = confirmations[action];
+  byId('confirm-button').className = action === 'archive' ? 'button destructive' : 'button';
+  dialog.returnValue = '';
+  dialog.showModal();
+}
+
+dialog.addEventListener('close', async () => {
+  const action = pendingAction;
+  pendingAction = null;
+  if (dialog.returnValue !== 'confirm' || !action) return;
+  try {
+    if(action.action==='manual-scan') { await startScan(action.kind); return; }
+    if(action.action==='install-tool') { await openToolInstaller(action); return; }
+    await request('/api/action', { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify(action) });
+    await refresh();
+    announce('Đã cập nhật dữ liệu cục bộ.','success');
+  } catch (error) { announce(displayError(error),'error'); }
+});
+
+async function startMailScan(spec) {
+  const job = await (await request('/api/mail-scan', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ...spec, confirmed: true }),
+  })).json();
+  if (state.data) state.data.mailScan = job;
+  applyMailScanStatus(state.data ?? { mailScan: job });
+  pollScan(state.data?.job, job);
+  announce(job.queuedNext
+    ? 'Đang có lượt quét Gmail chạy nền. Hệ thống đã xếp hàng thêm 1 lượt quét tiếp theo.'
+    : 'Đã bắt đầu ' + (job.label ?? 'quét Gmail').toLowerCase() + ' chạy nền.', 'info');
+}
+
+function updateMailCustomWarning() {
+  if (!mailCustomUnit || !mailCustomValue || !mailCustomWarning) return;
+  const unit = mailCustomUnit.value === 'hours' ? 'hours' : 'days';
+  const maxVal = unit === 'hours' ? 720 : 30;
+  mailCustomValue.max = String(maxVal);
+  const raw = Number(mailCustomValue.value);
+  const valid = Number.isInteger(raw) && raw >= 1 && raw <= maxVal;
+  const totalHours = valid ? (unit === 'days' ? raw * 24 : raw) : 0;
+  const veryHeavy = valid && totalHours > 336;
+  const heavy = valid && totalHours > 168 && totalHours <= 336;
+
+  if (!valid) {
+    mailCustomWarning.className = 'notice error';
+    mailCustomWarning.textContent = unit === 'days'
+      ? 'Nhập số ngày từ 1 đến 30.'
+      : 'Nhập số giờ từ 1 đến 720.';
+    mailCustomAckWrap.hidden = true;
+    mailCustomSubmit.disabled = true;
+    return;
+  }
+  if (veryHeavy) {
+    mailCustomWarning.className = 'notice error';
+    mailCustomWarning.textContent = 'Quét ' + (unit === 'days' ? raw + ' ngày' : raw + ' giờ') +
+      ' đọc rất nhiều thư và tệp, sẽ tiêu tốn một lượng token rất lớn và chạy lâu hơn. Nên thu hẹp nếu không thật cần.';
+    mailCustomAckWrap.hidden = false;
+    mailCustomSubmit.disabled = !mailCustomAck.checked;
+    return;
+  }
+  mailCustomAckWrap.hidden = true;
+  mailCustomAck.checked = false;
+  mailCustomSubmit.disabled = false;
+  if (heavy) {
+    mailCustomWarning.className = 'notice warning';
+    mailCustomWarning.textContent = 'Quét trên 7 ngày đọc nhiều thư hơn và tốn token hơn mức thông thường.';
+  } else {
+    mailCustomWarning.className = 'notice info';
+    mailCustomWarning.textContent = 'Trong 7 ngày: quét nhanh, lượng token vừa phải.';
+  }
+}
+
+if (mailCustomForm) {
+  byId('mail-custom-cancel').addEventListener('click', () => mailCustomDialog.close());
+  mailCustomUnit.addEventListener('change', () => {
+    const maxVal = mailCustomUnit.value === 'hours' ? 720 : 30;
+    if (Number(mailCustomValue.value) > maxVal) mailCustomValue.value = String(maxVal);
+    mailCustomAck.checked = false;
+    updateMailCustomWarning();
+  });
+  mailCustomValue.addEventListener('input', () => { updateMailCustomWarning(); });
+  mailCustomAck.addEventListener('change', () => { updateMailCustomWarning(); });
+  mailCustomForm.addEventListener('click', event => {
+    const preset = event.target.closest('[data-mail-preset]')?.dataset.mailPreset;
+    if (!preset) return;
+    const [unit, value] = preset.split(':');
+    mailCustomUnit.value = unit;
+    mailCustomValue.value = value;
+    mailCustomAck.checked = false;
+    updateMailCustomWarning();
+  });
+  mailCustomForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const unit = mailCustomUnit.value === 'hours' ? 'hours' : 'days';
+    const value = Number(mailCustomValue.value);
+    const maxVal = unit === 'hours' ? 720 : 30;
+    if (!Number.isInteger(value) || value < 1 || value > maxVal) { updateMailCustomWarning(); return; }
+    const totalHours = unit === 'days' ? value * 24 : value;
+    if (totalHours > 336 && !mailCustomAck.checked) { updateMailCustomWarning(); return; }
+    mailCustomDialog.close();
+    try { await startMailScan({ mode: 'custom', unit, value }); }
+    catch (error) { announce(displayError(error), 'error'); }
+  });
+}
+
+content.addEventListener('click', async event => {
+  const control = event.target.closest('[data-action]');
+  if (!control) return;
+  const { action, id, version, next } = control.dataset;
+  if(action==='manual-scan') {
+    const kind=control.dataset.scanKind;
+    if(kind==='catalog') { try { await startScan(kind); } catch(error){ announce(displayError(error),'error'); } }
+    else {
+      pendingAction={action,kind};
+      byId('confirm-text').textContent=kind==='retry' ? 'Quét lại các nhóm trong danh sách lỗi? Mở nhóm có thể đổi trạng thái đã đọc.' :
+        kind==='history' ? 'Đọc lịch sử Zalo còn truy cập được trong các nhóm đã duyệt? Mở nhóm có thể đổi trạng thái đã đọc.' :
+          kind==='next' ? 'Chỉ lưu tin từ giây liền sau thời điểm quét gần nhất của từng nhóm? Mở nhóm có thể đổi trạng thái đã đọc.' :
+          'Đọc tin từ mốc lần trước của các nhóm đang theo dõi? Mở nhóm có thể đổi trạng thái đã đọc.';
+      byId('confirm-button').className='button';
+      dialog.returnValue='';
+      dialog.showModal();
+    }
+    return;
+  }
+  if(action==='mail-scan') {
+    const mode=control.dataset.mailMode || 'today';
+    try { await startMailScan({mode}); }
+    catch(error) { announce(displayError(error),'error'); }
+    return;
+  }
+  if(action==='mail-scan-custom') {
+    mailCustomUnit.value='days';
+    mailCustomValue.value='7';
+    mailCustomAck.checked=false;
+    updateMailCustomWarning();
+    mailCustomDialog.showModal();
+    return;
+  }
+  if(action==='open-work-gmail') {
+    control.disabled=true;
+    try {
+      await request('/api/work-browser',{method:'POST',headers:{'content-type':'application/json'},
+        body:JSON.stringify({page:'gmail'})});
+      announce('Đã mở Chrome Gmail DIMO. Đăng nhập xong thì đóng cửa sổ đó rồi bấm quét Gmail.','info');
+    } catch(error) { announce(displayError(error),'error'); }
+    finally { if(control.isConnected) control.disabled=false; }
+    return;
+  }
+  if(action==='scan-catalog') {
+    try { showCatalog((await read('scan')).catalog); } catch(error){ announce(displayError(error),'error'); }
+    return;
+  }
+  if(action==='scan-codex-models') {
+    const label = control.textContent;
+    control.disabled = true;
+    control.textContent = 'Đang quét model…';
+    try {
+      const codex = await (await request('/api/codex-models/scan', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ confirmed: true }),
+      })).json();
+      if (state.data) state.data.codex = codex;
+      const box = byId('codex-models-panel');
+      if (box) box.innerHTML = codexModelsMarkup(codex, { open: true });
+      const gCount = codex.models.filter(item => item.provider === 'gemini').length;
+      const cCount = codex.models.filter(item => (item.provider ?? 'codex') === 'codex').length;
+      const parts = [gCount ? gCount + ' model Gemini' : '', cCount ? cCount + ' model Codex' : ''].filter(Boolean);
+      announce(codex.models.length
+        ? 'Đã quét được ' + codex.models.length + ' model' + (parts.length ? ' (' + parts.join(' · ') + ')' : '') + '.'
+        : 'Không tìm thấy model khả dụng nào trên máy này.', codex.models.length ? 'success' : 'warning');
+    } catch (error) { announce(displayError(error), 'error'); }
+    finally {
+      if (control.isConnected) {
+        control.disabled = false;
+        control.textContent = label;
+      }
+    }
+    return;
+  }
+  if (action === 'copy-notice') {
+    const box = byId('daily-notice-message');
+    if (!box) return;
+    const { text, html } = noticeClipboard(box);
+    try {
+      // Rich text keeps bold, italic and colour where the chat app accepts it; plain text is the fallback.
+      if (window.ClipboardItem && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({
+          'text/html': new Blob([html], { type: 'text/html' }), 'text/plain': new Blob([text], { type: 'text/plain' }),
+        })]);
+      } else await navigator.clipboard.writeText(text);
+    } catch {
+      announce('Chưa sao chép tự động được. Hãy chọn nội dung trong khung rồi nhấn Ctrl+C.', 'warning');
+      return;
+    }
+    announce('Đã sao chép thông báo ưu đãi hôm nay (giữ chữ đậm, nghiêng và màu khi nơi dán hỗ trợ).', 'success');
+    return;
+  }
+  if (action === 'source') {
+    const { term, from, through } = state.filters;
+    state.filters = { term, from, through, source: control.dataset.source };
+    return refresh();
+  }
+  if (action === 'open-mail') {
+    control.disabled = true;
+    try {
+      await request('/api/work-browser', { method:'POST', headers:{'content-type':'application/json'},
+        body: JSON.stringify({ page:'mail', id:Number(id) }) });
+      announce('Đã mở email nguồn trong Chrome Gmail DIMO.', 'info');
+    } catch (error) { announce(displayError(error), 'error'); }
+    finally { if (control.isConnected) control.disabled = false; }
+    return;
+  }
+  if (action === 'next' || action === 'first') {
+    state.filters.after = next ?? '';
+    state.selected.clear();
+    return refresh();
+  }
+  if (Object.hasOwn(confirmations, action)) return confirmAction(action, id, version);
+  control.disabled = true;
+  try {
+    if (action==='mail-file') {
+      const response=await request('/api/mail-file?id='+encodeURIComponent(id));
+      const blob=URL.createObjectURL(await response.blob());
+      const link=document.createElement('a');
+      link.href=blob;
+      link.download=control.dataset.name;
+      link.click();
+      setTimeout(()=>URL.revokeObjectURL(blob),1000);
+    }
+    if (action === 'history') {
+      const result = await read('history', { id });
+      if (!control.isConnected) return;
+      byId('source-detail')?.remove();
+      const details = document.createElement('div');
+      details.id = 'source-detail';
+      details.innerHTML = panel('Chi tiết ưu đãi', sourceDetail(result), 'cyan');
+      content.append(details);
+      details.tabIndex = -1;
+      details.focus({ preventScroll:true });
+      details.scrollIntoView({ block: 'start' });
+    }
+    if (action === 'csv' || action === 'md' || action === 'json') {
+      const response = await request(query('report',{ ...state.filters, format: action }));
+      const blob = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = blob;
+      link.download = 'dimo-report.' + action;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(blob), 1000);
+    }
+  } catch (error) { announce(displayError(error),'error'); }
+  finally { control.disabled = false; }
+});
+
+const preflightOrder = [
+  { id: 'system', title: 'Môi trường máy', loading: 'Đang kiểm tra Node.js, thư viện, Chrome, Codex, Gemini và thư mục dữ liệu…' },
+  { id: 'chrome', title: 'Kết nối Chrome', loading: 'Đang gọi trình duyệt Chrome thức dậy…' },
+  { id: 'zalo', title: 'Đăng nhập Zalo', loading: 'Đang kiểm tra phiên đăng nhập Zalo…' },
+  { id: 'codex', title: 'Kiểm tra Codex', loading: 'Đang gõ cửa Codex kiểm tra model…' },
+  { id: 'gemini', title: 'Kiểm tra Gemini', loading: 'Đang đánh thức Gemini kiểm tra model…' },
+  { id: 'gmail', title: 'Đăng nhập Gmail', loading: 'Đang xác minh hộp thư công việc trong Chrome DIMO…' },
+];
+const preflightScreen = byId('preflight-screen');
+const preflightMascot = byId('preflight-mascot');
+const preflightTitle = byId('preflight-title');
+const preflightCaption = byId('preflight-caption');
+const preflightStepsEl = byId('preflight-steps');
+const preflightRuleEl = byId('preflight-rule');
+const preflightSkipBtn = byId('preflight-skip');
+const preflightRetryBtn = byId('preflight-retry');
+const preflightZaloLoginBtn = byId('preflight-zalo-login');
+const preflightGmailLoginBtn = byId('preflight-gmail-login');
+const preflightReadonlyBtn = byId('preflight-readonly');
+const preflightState = {
+  runId: 0,
+  runningStep: null,
+  controller: null,
+  autoTimer: null,
+  steps: {},
+  installNotice: null,
+};
+
+function canBypassPreflight() {
+  return preflightState.steps.zalo?.status === 'ok' &&
+    (preflightState.steps.codex?.status === 'ok' || preflightState.steps.gemini?.status === 'ok');
+}
+
+function renderPreflight() {
+  const stepBadge = item => ({
+    pending: badge('info', 'Chờ'),
+    running: badge('info', 'Đang kiểm tra'),
+    ok: badge('active', 'Sẵn sàng'),
+    error: badge('cancelled', 'Lỗi'),
+    skipped: badge('unknown', 'Đã bỏ qua'),
+  }[item.status] ?? '');
+  const stepGlyph = status => status === 'ok' ? '✓' : status === 'error' ? '!' : status === 'skipped' ? '»' : status === 'running' ? '' : '·';
+  const installButton = (tool, command) => command
+    ? '<button type="button" class="button outline step-install" data-install="' + escape(tool) + '" data-command="' +
+      escape(command) + '">' + escape(installLabels[tool] ?? 'Cài đặt') + '</button>' : '';
+  const itemList = items => items?.length ? '<ul class="step-items">' + items.map(item =>
+    '<li data-state="' + (item.ok ? 'ok' : item.required ? 'missing' : 'optional') + '"><span class="step-item-mark" aria-hidden="true">' +
+    (item.ok ? '✓' : item.required ? '!' : '–') + '</span><div><strong>' + escape(item.label) + '</strong> <span class="step-item-detail">' +
+    escape(item.detail) + '</span>' + (item.install ? installButton(item.install, item.command) : '') + '</div></li>').join('') + '</ul>' : '';
+  preflightStepsEl.innerHTML = preflightOrder.map(def => {
+    const cur = preflightState.steps[def.id] ?? { status: 'pending', detail: 'Đang chờ bước trước hoàn tất…' };
+    const modelPill = cur.activeModel ? '<div class="step-model">' +
+      badge(cur.isSelectedEngine ? 'active' : 'info',
+        (cur.isSelectedEngine ? 'Model đang dùng: ' : 'Model khả dụng: ') + cur.activeModel) + '</div>' : '';
+    return '<li class="preflight-step" data-step="' + def.id + '" data-status="' + cur.status + '">' +
+      '<span class="step-icon" aria-hidden="true">' + stepGlyph(cur.status) + '</span>' +
+      '<div class="step-body"><strong>' + escape(def.title) + '</strong>' +
+      '<p class="step-detail">' + escape(cur.detail) + '</p>' + modelPill + itemList(cur.items) +
+      (cur.install ? '<div class="step-actions">' + installButton(cur.install, cur.command) + '</div>' : '') + '</div>' +
+      stepBadge(cur) + '</li>';
+  }).join('');
+
+  const eligible = canBypassPreflight();
+  const running = !!preflightState.runningStep;
+  const allOk = preflightOrder.every(def => preflightState.steps[def.id]?.status === 'ok');
+  const anyError = preflightOrder.some(def => preflightState.steps[def.id]?.status === 'error');
+  const canLogin = preflightState.steps.zalo?.canLogin && !running;
+
+  preflightSkipBtn.disabled = !eligible;
+  preflightSkipBtn.textContent = running && eligible ? 'Bỏ qua bước đang kiểm tra'
+    : !running && eligible && !allOk ? 'Vào sổ giá ngay' : 'Bỏ qua';
+  preflightSkipBtn.hidden = allOk && !running;
+  preflightRetryBtn.hidden = running || !anyError;
+  preflightZaloLoginBtn.hidden = !canLogin;
+  preflightGmailLoginBtn.hidden = running || !preflightState.steps.gmail?.canLogin;
+  preflightReadonlyBtn.hidden = running || eligible || !anyError;
+
+  if (allOk && !running) {
+    preflightMascot.dataset.mood = 'ready';
+    preflightTitle.textContent = 'Hệ thống đã sẵn sàng!';
+    preflightCaption.textContent = 'Tất cả kết nối đều đạt. Đang tự động mở Dimo Travel…';
+    preflightRuleEl.textContent = '';
+  } else if (running) {
+    preflightMascot.dataset.mood = 'checking';
+    preflightTitle.textContent = 'Đang kiểm tra hệ thống';
+    const currentDef = preflightOrder.find(def => def.id === preflightState.runningStep);
+    preflightCaption.textContent = currentDef?.loading ?? 'Đang kiểm tra…';
+    preflightRuleEl.textContent = eligible
+      ? 'Zalo và ít nhất một mô hình AI đã kết nối. Bạn có thể bấm Bỏ qua để dừng bước đang kiểm tra và vào ngay.'
+      : 'Cần Zalo đã đăng nhập và ít nhất Codex hoặc Gemini kết nối thành công mới có thể bỏ qua.';
+  } else if (eligible) {
+    preflightMascot.dataset.mood = 'ready';
+    preflightTitle.textContent = 'Đủ điều kiện để bắt đầu';
+    preflightCaption.textContent = 'Zalo và ít nhất một mô hình AI đã sẵn sàng. Bạn có thể vào sổ giá ngay hoặc thử lại bước lỗi.';
+    preflightRuleEl.textContent = '';
+  } else {
+    preflightMascot.dataset.mood = 'blocked';
+    preflightTitle.textContent = 'Cần khắc phục trước khi quét';
+    preflightCaption.textContent = 'Một số kết nối bắt buộc chưa sẵn sàng. Xem chi tiết lỗi ở từng bước bên trên.';
+    preflightRuleEl.textContent = 'Nút Bỏ qua chỉ mở khi Zalo đã đăng nhập và có ít nhất Codex hoặc Gemini hoạt động. Bạn vẫn có thể mở chế độ chỉ xem dữ liệu đã lưu.';
+  }
+  if (preflightState.installNotice && !running) {
+    preflightCaption.textContent = preflightState.installNotice;
+    preflightRetryBtn.hidden = false;
+  }
+}
+
+function finishPreflight(noticeText = '', tone = '') {
+  clearTimeout(preflightState.autoTimer);
+  preflightState.autoTimer = null;
+  preflightState.controller?.abort();
+  preflightState.controller = null;
+  preflightState.runningStep = null;
+  preflightScreen.hidden = true;
+  show(state.view);
+  if (noticeText) announce(noticeText, tone);
+}
+
+async function runPreflight() {
+  clearTimeout(preflightState.autoTimer);
+  preflightState.controller?.abort();
+  const runId = ++preflightState.runId;
+  preflightState.runningStep = null;
+  preflightState.installNotice = null;
+  preflightState.steps = Object.fromEntries(preflightOrder.map(def => [def.id, {
+    status: 'pending', detail: 'Đang chờ tới lượt kiểm tra…',
+  }]));
+  preflightScreen.hidden = false;
+  renderPreflight();
+
+  for (const def of preflightOrder) {
+    if (runId !== preflightState.runId) return;
+    if (def.id === 'zalo' && preflightState.steps.chrome?.status !== 'ok') {
+      preflightState.steps.zalo = {
+        status: 'error',
+        detail: 'Chưa thể kiểm tra đăng nhập Zalo vì bước kết nối Chrome chưa thành công.',
+      };
+      renderPreflight();
+      continue;
+    }
+    preflightState.runningStep = def.id;
+    preflightState.steps[def.id] = { status: 'running', detail: def.loading };
+    renderPreflight();
+
+    const controller = new AbortController();
+    preflightState.controller = controller;
+    try {
+      const response = await request('/api/preflight/' + def.id, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ confirmed: true }),
+        signal: controller.signal,
+      });
+      const result = await response.json();
+      if (runId !== preflightState.runId) return;
+      if (result.ok) {
+        preflightState.steps[def.id] = {
+          status: 'ok',
+          detail: result.detail ?? 'Đã kết nối thành công.',
+          activeModel: result.activeModel ?? null,
+          isSelectedEngine: !!result.isSelectedEngine,
+          items: result.items ?? null,
+        };
+      } else {
+        preflightState.steps[def.id] = {
+          status: 'error',
+          detail: result.message ?? humanNotice(result.code),
+          canLogin: !!result.canLogin,
+          items: result.items ?? null,
+          install: result.install ?? null,
+          command: result.command ?? null,
+        };
+      }
+    } catch (error) {
+      if (error.name === 'AbortError' || runId !== preflightState.runId) return;
+      preflightState.steps[def.id] = {
+        status: 'error',
+        detail: displayError(error),
+      };
+    } finally {
+      if (preflightState.controller === controller) preflightState.controller = null;
+    }
+    preflightState.runningStep = null;
+    renderPreflight();
+    await new Promise(resolve => setTimeout(resolve, 260));
+  }
+
+  if (runId !== preflightState.runId) return;
+  preflightState.runningStep = null;
+  renderPreflight();
+  if (preflightOrder.every(def => preflightState.steps[def.id]?.status === 'ok')) {
+    preflightState.autoTimer = setTimeout(() => {
+      if (runId === preflightState.runId && !preflightScreen.hidden) finishPreflight();
+    }, 1100);
+  }
+}
+
+preflightSkipBtn.addEventListener('click', () => {
+  if (!canBypassPreflight()) return;
+  const active = preflightState.runningStep;
+  preflightState.runId++;
+  preflightState.controller?.abort();
+  preflightState.controller = null;
+  if (active) {
+    preflightState.steps[active] = { status: 'skipped', detail: 'Đã bỏ qua bước này theo yêu cầu.' };
+    preflightState.runningStep = null;
+    renderPreflight();
+  }
+  const skippedLabel = active ? preflightOrder.find(def => def.id === active)?.title : null;
+  finishPreflight(skippedLabel ? 'Đã bỏ qua bước ' + skippedLabel + ' và mở giao diện chính.' : '', 'info');
+});
+
+preflightRetryBtn.addEventListener('click', () => { void runPreflight(); });
+// Install buttons open a visible terminal with the official command; the user sees and confirms the command first.
+preflightStepsEl.addEventListener('click', event => {
+  const control = event.target.closest('[data-install]');
+  if (!control) return;
+  pendingAction = { action: 'install-tool', tool: control.dataset.install, control };
+  byId('confirm-text').textContent = 'Mở cửa sổ ' + terminalName + ' để cài ' + (installNames[control.dataset.install] ?? 'công cụ') +
+    ' bằng lệnh: ' + control.dataset.command + ' — Cửa sổ hiện lệnh và kết quả; cài xong quay lại đây bấm Thử lại.';
+  byId('confirm-button').className = 'button';
+  dialog.returnValue = '';
+  dialog.showModal();
+});
+preflightGmailLoginBtn.addEventListener('click',async()=>{
+  preflightGmailLoginBtn.disabled=true;
+  try {
+    await request('/api/work-browser',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({page:'gmail'})});
+    preflightCaption.textContent='Sau khi đăng nhập Gmail DIMO, quay lại đây và bấm Thử lại.';
+  } catch(error) {
+    preflightCaption.textContent=displayError(error);
+  } finally {preflightGmailLoginBtn.disabled=false;}
+});
+preflightReadonlyBtn.addEventListener('click', () => {
+  finishPreflight('Đang mở chế độ xem dữ liệu đã lưu cục bộ. Một số kết nối hệ thống cần được kiểm tra lại trước khi quét mới.', 'warning');
+});
+preflightZaloLoginBtn.addEventListener('click', async () => {
+  preflightZaloLoginBtn.disabled = true;
+  preflightZaloLoginBtn.textContent = 'Đang mở cửa sổ Zalo…';
+  try {
+    const result = await (await request('/api/preflight/zalo-login', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ confirmed: true }),
+    })).json();
+    // Logged in, but the background scan could not be switched back on: say so instead of re-checking at once.
+    if (result.code === 'COLLECTOR_SERVICE_UNAVAILABLE') {
+      preflightCaption.textContent = humanNotice(result.code);
+      return;
+    }
+    void runPreflight();
+  } catch (error) {
+    preflightCaption.textContent = displayError(error);
+  } finally {
+    preflightZaloLoginBtn.disabled = false;
+    preflightZaloLoginBtn.textContent = 'Mở đăng nhập Zalo';
+  }
+});
+byId('open-preflight').addEventListener('click', () => { void runPreflight(); });
+
+// Product tour: engine in tour.mjs, steps in tours.mjs. Finished or skipped tours are stored in SQLite through
+// /api/tour, so the state survives restarts even though the dashboard gets a new port (and storage origin) each launch.
+const helpToggle = byId('help-toggle');
+const helpMenu = byId('help-menu');
+const tourState = { autoChecked: false, returnView: null };
+const tour = createTour({
+  currentView: () => state.view,
+  navigate: view => { if (state.view !== view) show(view, true); },
+  ready: () => preflightScreen.hidden && content.getAttribute('aria-busy') === 'false',
+  onFinish: ({ tour: finished, status }) => {
+    const returnView = tourState.returnView;
+    tourState.returnView = null;
+    if (status === 'replaced') return;
+    if (returnView && state.view !== returnView) show(returnView, true);
+    if (status !== 'completed' && status !== 'dismissed') return;
+    if (state.overview) state.overview.tours = { ...state.overview.tours, [finished.id]: { version: finished.version, status } };
+    request('/api/tour', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tour: finished.id, version: finished.version, status }) })
+      .then(() => announce(status === 'completed'
+        ? 'Đã xong phần hướng dẫn. Bấm Hướng dẫn ở đầu trang để xem lại bất cứ lúc nào.'
+        : 'Đã ẩn hướng dẫn. Bấm Hướng dẫn ở đầu trang khi cần xem lại.', 'info'))
+      .catch(() => announce('Chưa lưu được trạng thái hướng dẫn trên máy. Hướng dẫn có thể hiện lại lần sau.', 'warning'));
+  },
+});
+
+function startTour(definition, steps) {
+  closeHelp(); // focus returns to the Hướng dẫn button, and back there again when the tour ends
+  tourState.returnView = state.view;
+  tour.start(definition, { steps });
+}
+
+// Opens the first unseen tour once per page load, after the preflight screen has closed and the first screen is drawn.
+function maybeStartTour() {
+  if (tourState.autoChecked || tour.active || !preflightScreen.hidden || !state.overview?.tours) return;
+  if (document.querySelector('dialog[open]')) return;
+  tourState.autoChecked = true;
+  const next = pendingTour(state.overview.tours);
+  if (!next) return;
+  setTimeout(() => {
+    if (tour.active || !preflightScreen.hidden || document.querySelector('dialog[open]')) {
+      tourState.autoChecked = false;
+      return;
+    }
+    startTour(next.tour, next.steps);
+  }, 400);
+}
+
+byId('help-tours').innerHTML = Object.values(tours).map(item => '<li><button type="button" data-tour-start="' + escape(item.id) +
+  '"><strong>' + escape(item.menu.label) + '</strong><span>' + escape(item.menu.hint + ' · ' + item.steps.length + ' bước') +
+  '</span></button></li>').join('');
+
+function closeHelp(restoreFocus = true) {
+  if (helpMenu.hidden) return;
+  helpMenu.hidden = true;
+  helpToggle.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) helpToggle.focus();
+}
+
+helpToggle.addEventListener('click', () => {
+  if (!helpMenu.hidden) return closeHelp(false);
+  helpMenu.hidden = false;
+  helpToggle.setAttribute('aria-expanded', 'true');
+  // Keep the menu inside the window whichever side of the header the button wrapped to.
+  const wrapper = helpToggle.parentElement.getBoundingClientRect();
+  const width = helpMenu.offsetWidth;
+  const left = Math.min(Math.max(12, wrapper.right - width), document.documentElement.clientWidth - 12 - width);
+  helpMenu.style.left = (left - wrapper.left) + 'px';
+  helpMenu.style.right = 'auto';
+  helpMenu.querySelector('button')?.focus();
+});
+helpMenu.addEventListener('click', event => {
+  const id = event.target.closest('[data-tour-start]')?.dataset.tourStart;
+  if (id && Object.hasOwn(tours, id)) startTour(tours[id]);
+});
+document.addEventListener('click', event => {
+  if (!helpMenu.hidden && !event.target.closest('.help')) closeHelp(false);
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !helpMenu.hidden) { event.preventDefault(); closeHelp(); }
+});
+
+if (launchPreflight) void runPreflight();
+else show(state.view);

@@ -1,0 +1,347 @@
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import { groups, messageById, messages, changeGroup, setting, setSetting } from './database.mjs';
+import { aiAllowed, archiveExpiredPromotion, bounds, dateSchema, idSchema, promotionHistory, queryPromotions,
+  restoreArchivedPromotion, reviewItems, verifyPromotion } from './extraction.mjs';
+import { buildReport, renderReport } from './reporting.mjs';
+import { identifier, systemStatus } from './collector.mjs';
+import { localDate } from './runtime.mjs';
+import { latestWeeklyScan, weeklyLocalOffers } from './weekly-local-offers.mjs';
+import { rateDashboard, rateSources, saveRateSourceLink } from './rate-sources.mjs';
+import { enrollScanGroups, manualScanKind, requestManualScan, scanCandidates, scanFailures, scanStatus } from './manual-scans.mjs';
+import { codexModelId, codexModelState, modelProvider, scanCodexModels, selectCodexModel } from './codex-models.mjs';
+import { checkPreflightStep, launchZaloLogin, preflightStep } from './preflight.mjs';
+import { listMailMessages, listSupplierMail, mailOffersByValidity, mailScanSnapshot, mailSourceUrl, mailStats,
+  readSupplierMailFile } from './supplier-mail.mjs';
+import { createGmailScanManager, mailScanRequestSchema } from './gmail-scan.mjs';
+import { createWorkBrowser } from './work-browser.mjs';
+import { buildDailyNotice } from './daily-notice.mjs';
+import { installableTool, openInstaller } from './tools.mjs';
+
+const publicFiles = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/dashboard.css', ['dashboard.css', 'text/css; charset=utf-8']],
+  ['/app.mjs', ['app.mjs', 'application/javascript; charset=utf-8']],
+  ['/tour.mjs', ['tour.mjs', 'application/javascript; charset=utf-8']],
+  ['/tours.mjs', ['tours.mjs', 'application/javascript; charset=utf-8']],
+  ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
+]);
+const fontFile = /^\/fonts\/(?:[4567]00\.css|files\/ibm-plex-mono-[a-z-]+-[4567]00-normal\.woff2)$/;
+const actionSchema = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('verify'), id: idSchema, version: idSchema, confirmed: z.literal(true) }),
+  z.strictObject({ action: z.literal('archive'), id: idSchema, version: idSchema, confirmed: z.literal(true) }),
+  z.strictObject({ action: z.literal('restore'), id: idSchema, confirmed: z.literal(true) }),
+  z.strictObject({ action: z.enum(['pause','resume']), id: identifier, confirmed: z.literal(true) }),
+]);
+
+// Product tour progress lives in SQLite: the dashboard listens on a new port each launch, so browser storage
+// (scoped to that origin) would forget it. Keys are the tour ids defined in frontend/tours.mjs.
+export const tourKey = 'dashboard_tours';
+const tourSchema = z.strictObject({
+  tour: z.string().regex(/^[a-z][a-z0-9-]{1,39}$/u),
+  version: z.number().int().min(1).max(9999),
+  status: z.enum(['completed', 'dismissed']),
+});
+
+export function savedTours(db) {
+  const value = setting(db, tourKey, {});
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+export function recordTour(db, input) {
+  const { tour, version, status } = tourSchema.parse(input);
+  const tours = savedTours(db);
+  if (!Object.hasOwn(tours, tour) && Object.keys(tours).length >= 50) throw new Error('INVALID_ARGUMENTS');
+  tours[tour] = { version: Math.max(version, tours[tour]?.version ?? 0), status, at: new Date().toISOString() };
+  setSetting(db, tourKey, tours);
+  return tours;
+}
+
+function resource(path) {
+  const entry = publicFiles.get(path);
+  if (entry) return [new URL('../frontend/' + entry[0], import.meta.url), entry[1]];
+  if (fontFile.test(path)) {
+    return [new URL('../node_modules/@fontsource/ibm-plex-mono/' + path.slice(7), import.meta.url),
+      path.endsWith('.css') ? 'text/css; charset=utf-8' : 'font/woff2'];
+  }
+  return null;
+}
+
+async function body(request,limit=4096) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request) {
+    size += chunk.length;
+    if (size > limit) throw new Error('INVALID_ARGUMENTS');
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks)); }
+  catch { throw new Error('INVALID_ARGUMENTS'); }
+}
+
+function pageOf(rows, limit) {
+  return { rows: rows.slice(0, limit), next: rows.length > limit ? rows[limit - 1].id : null };
+}
+
+const sourceSummary = dirs => rateSources(dirs).map(({ provider, title, tabs, spreadsheetId }) =>
+  ({ provider, title: title ?? null, tabCount: tabs.length, spreadsheetId }));
+
+function data(db, dirs, params) {
+  const limit = 25;
+  const after = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).parse(params.get('after') ?? 0);
+  const from = dateSchema.optional().parse(params.get('from') ?? undefined);
+  const through = dateSchema.optional().parse(params.get('through') ?? undefined);
+  const groupId = identifier.optional().parse(params.get('group') || undefined);
+  const term = z.string().max(120).parse(params.get('term') ?? '');
+  const scope = { groupId, after, limit: limit + 1 };
+  const view = params.get('view');
+  if (view === 'rates') return {...rateDashboard(dirs,term),
+    mailRates:listSupplierMail(db,{kind:'rate_sheet',term}),mailPolicies:listSupplierMail(db,{kind:'policy',term})};
+  if (view === 'scan') return {job:scanStatus(db),catalog:scanCandidates(db),failures:scanFailures(db),aiReady:aiAllowed(db),codex:codexModelState(db),
+    mailAccount:setting(db,'mail_expected_account'),notice:buildDailyNotice(db)};
+  if (view === 'overview') {
+    const active = queryPromotions(db, { status: 'active', limit: 101 });
+    const weeklyScan = latestWeeklyScan(db, dirs);
+    const sources = sourceSummary(dirs);
+    return {
+      today: localDate(), collector: systemStatus(db).collector,
+      groups: groups(db).map(({ id, name, state, supplier, messages, last_collected_at }) => ({
+        id, name, state, supplier, messages, last_collected_at,
+      })),
+      active: active.length, expired: queryPromotions(db, { status: 'expired', limit: 101 }).length,
+      weekly: weeklyLocalOffers(db, { through: weeklyScan?.through, limit: 101 }).length,
+      weeklyScan, mail: mailStats(db), tours: savedTours(db),
+      sheets: { sources: sources.length, tabs: sources.reduce((sum, item) => sum + item.tabCount, 0) },
+    };
+  }
+  if (view === 'groups') return { ...mailScanSnapshot(db), stored: mailStats(db), sources: sourceSummary(dirs) };
+  if (view === 'offers') {
+    const mail = after || groupId ? null : mailOffersByValidity(db,term);
+    return { ...pageOf(queryPromotions(db, { ...scope, property: term || undefined, status: 'active' }), limit),
+      mailOffers:mail?.active ?? [], mailReferencePrices:mail?.references ?? [],
+      mailPending:mail ? [...mail.upcoming,...mail.undated] : [],
+      weekly: after || groupId ? [] : weeklyLocalOffers(db, { through: through ?? latestWeeklyScan(db, dirs)?.through, limit: 100 }) };
+  }
+  if (view === 'expired') {
+    const archived = params.get('archived') === '1';
+    return { ...pageOf(queryPromotions(db, { ...scope, archived, status: archived ? undefined : 'expired' }), limit),
+      mailExpired: after || groupId || archived ? [] : mailOffersByValidity(db, '').expired };
+  }
+  if (view === 'messages') {
+    const source = z.enum(['all','zalo','mail']).parse(params.get('source') || 'all');
+    const range = bounds(from, through);
+    if (source === 'mail') {
+      return { source, mail: listMailMessages(db, { term, ...range, offset: after, limit }), rows: [], next: null };
+    }
+    const zalo = pageOf(messages(db, { ...scope, ...range, term }), limit);
+    return { source, ...zalo,
+      mail: source === 'all' && !after && !groupId ? listMailMessages(db, { term, ...range, limit: 10 }) : null };
+  }
+  if (view === 'review') return pageOf(reviewItems(db, { after, limit: limit + 1 }), limit);
+  if (view === 'message') {
+    const message = messageById(db, idSchema.parse(Number(params.get('id'))));
+    if (!message) throw new Error('MESSAGE_NOT_AVAILABLE');
+    return { group: message.group_name, body: message.body, sent_at: message.sent_at };
+  }
+  if (view === 'history') return promotionHistory(db, idSchema.parse(Number(params.get('id'))));
+  if (view === 'report') return buildReport(db, { from, through, groupId, maxRows: 100 });
+  throw new Error('INVALID_ARGUMENTS');
+}
+
+export async function startDashboard(dirs, { port = 0, listCodexModels = scanCodexModels, preflightCheck = checkPreflightStep,
+  gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null } = {}) {
+  // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
+  const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
+  if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
+  // Use the existing SQLite schema as-is. Opening the dashboard does not run migrations.
+  const db = new DatabaseSync(dirs.db, { timeout: 5000 });
+  const workBrowser = injectedWorkBrowser ?? createWorkBrowser(dirs);
+  const gmailScanner = createGmailScanManager(db, dirs, workBrowser, gmailScanRunner ? { runner: gmailScanRunner } : {});
+  const browserStatus = () => workBrowser.status?.() ?? { interactiveOpen: false, activeBackground: 0, queuedBackground: 0 };
+  const token = randomBytes(32).toString('hex');
+  const tokenBytes = Buffer.from(token);
+  let origin;
+  const server = createServer(async (request, response) => {
+    const send = (status, value, type = 'application/json; charset=utf-8') => {
+      response.writeHead(status, {
+        'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+      });
+      response.end(value);
+    };
+    const fail = (status, code) => send(status, JSON.stringify({ error: code }));
+    if (request.headers.host !== new URL(origin).host || !request.url?.startsWith('/')) return fail(403, 'FORBIDDEN');
+    try {
+      const url = new URL(request.url, origin);
+      if (url.origin !== origin) return fail(403, 'FORBIDDEN');
+      const file = request.method === 'GET' && resource(url.pathname);
+      if (file) return send(200, readFileSync(file[0]), file[1]);
+      const received = Buffer.from(request.headers['x-dimo-session'] ?? '');
+      if (received.length !== tokenBytes.length || !timingSafeEqual(received, tokenBytes) ||
+        (request.headers.origin && request.headers.origin !== origin)) return fail(403, 'FORBIDDEN');
+      if (request.method === 'GET' && url.pathname === '/api/health') {
+        return send(200, JSON.stringify({ ok: true, preflight: true, workBrowser: true, mailScan: true, pid: process.pid }));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/mail-scan') {
+        return send(200, JSON.stringify({
+          account: setting(db, 'mail_expected_account'), lastMark: gmailScanner.lastMark(), job: gmailScanner.status(),
+          browser: browserStatus(),
+        }));
+      }
+      if (request.method==='GET' && url.pathname==='/api/mail-file') {
+        const file=readSupplierMailFile(db,dirs,idSchema.parse(Number(url.searchParams.get('id'))));
+        response.setHeader('Content-Disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(file.name).replace(/['()*]/gu,char=>
+          '%'+char.charCodeAt(0).toString(16).toUpperCase()));
+        return send(200,file.data,'application/octet-stream');
+      }
+      if (request.method === 'GET' && url.pathname === '/api/data') {
+        const view = url.searchParams.get('view');
+        const value = data(db, dirs, url.searchParams);
+        if (view === 'scan') {
+          value.mailScan = gmailScanner.status();
+          value.mailLastMark = gmailScanner.lastMark();
+          value.mailBrowser = browserStatus();
+        }
+        if (view === 'groups') value.scanBusy = gmailScanner.status().busy;
+        const format = url.searchParams.get('format');
+        if (view === 'report' && ['csv','md','json'].includes(format)) {
+          response.setHeader('Content-Disposition', 'attachment; filename="dimo-report.' + format + '"');
+          return send(200, renderReport(value, format), {
+            csv: 'text/csv; charset=utf-8', md: 'text/markdown; charset=utf-8', json: 'application/json; charset=utf-8',
+          }[format]);
+        }
+        return send(200, JSON.stringify(value));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/action') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const action = actionSchema.parse(await body(request));
+        switch (action.action) {
+          case 'verify': verifyPromotion(db, action.id, action.version); break;
+          case 'archive': archiveExpiredPromotion(db, action.id, action.version); break;
+          case 'restore': restoreArchivedPromotion(db, action.id); break;
+          case 'pause': changeGroup(db, action.id, 'paused'); break;
+          case 'resume': changeGroup(db, action.id, 'active'); break;
+        }
+        return send(200, '{"ok":true}');
+      }
+      if (request.method === 'POST' && url.pathname === '/api/tools/install') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const { tool } = z.strictObject({ tool: installableTool, confirmed: z.literal(true) }).parse(await body(request));
+        if (!installTool) return fail(400, 'LIVE_MODE_REQUIRED');
+        return send(200, JSON.stringify({ ok: true, ...await installTool(tool) }));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/tour') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        return send(200, JSON.stringify(recordTour(db, await body(request))));
+      }
+      if (request.method==='POST' && url.pathname==='/api/rate-source') {
+        if (request.headers.origin!==origin) return fail(403,'FORBIDDEN');
+        return send(201,JSON.stringify(saveRateSourceLink(dirs,await body(request))));
+      }
+      if (request.method==='POST' && url.pathname==='/api/scan') {
+        if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
+        const {kind}=z.strictObject({kind:manualScanKind,confirmed:z.literal(true)}).parse(await body(request));
+        return send(202,JSON.stringify(requestManualScan(db,kind)));
+      }
+      if (request.method==='POST' && url.pathname==='/api/scan-enroll') {
+        if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
+        const {catalogId,ids}=z.strictObject({catalogId:z.uuid(),ids:z.array(identifier).min(1).max(500),confirmed:z.literal(true)})
+          .parse(await body(request,96000));
+        return send(200,JSON.stringify(enrollScanGroups(db,catalogId,ids)));
+      }
+      if (request.method==='POST' && url.pathname==='/api/codex-models/scan') {
+        if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
+        z.strictObject({confirmed:z.literal(true)}).parse(await body(request));
+        return send(200,JSON.stringify(await listCodexModels(db)));
+      }
+      if (request.method==='POST' && url.pathname==='/api/codex-models/select') {
+        if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
+        const {model,provider}=z.strictObject({
+          model:codexModelId.nullable(),
+          provider:modelProvider.nullable().optional(),
+          confirmed:z.literal(true),
+        }).parse(await body(request));
+        return send(200,JSON.stringify(selectCodexModel(db,model,provider ?? null)));
+      }
+      if (request.method==='POST' && url.pathname==='/api/preflight/zalo-login') {
+        if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
+        z.strictObject({confirmed:z.literal(true)}).parse(await body(request));
+        return send(200,JSON.stringify(await launchZaloLogin(db,dirs)));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/mail-scan') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const parsed = mailScanRequestSchema.parse(await body(request));
+        const { confirmed: _confirmed, ...spec } = parsed;
+        return send(202, JSON.stringify(gmailScanner.start(spec)));
+      }
+      if(request.method==='POST' && url.pathname==='/api/work-browser') {
+        if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
+        if(dirs.mode!=='live') return fail(400,'LIVE_MODE_REQUIRED');
+        const target=z.discriminatedUnion('page',[z.strictObject({page:z.literal('gmail')}),
+          z.strictObject({page:z.literal('mail'),id:idSchema})]).parse(await body(request));
+        // Opening a specific email uses the stored Gmail link for that record; the browser never supplies a URL.
+        await workBrowser.openGmailLogin(target.page==='mail' ? mailSourceUrl(db,target.id) : undefined);
+        return send(200,'{"ok":true}');
+      }
+      if (request.method==='POST' && url.pathname.startsWith('/api/preflight/')) {
+        if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
+        const step=preflightStep.parse(url.pathname.slice('/api/preflight/'.length));
+        z.strictObject({confirmed:z.literal(true)}).parse(await body(request));
+        const controller=new AbortController();
+        const cancel=()=>{ if(!response.writableEnded) controller.abort(); };
+        response.once('close',cancel);
+        try {
+          const result=await preflightCheck(db,dirs,step,{signal:controller.signal,workBrowser});
+          if(response.writableEnded || controller.signal.aborted) return;
+          return send(200,JSON.stringify(result));
+        } catch(error) {
+          if(error.message==='PREFLIGHT_ABORTED' || response.writableEnded) return;
+          throw error;
+        } finally {
+          response.off('close',cancel);
+        }
+      }
+      return fail(404, 'NOT_FOUND');
+    } catch (error) {
+      const code = error instanceof z.ZodError ? 'INVALID_ARGUMENTS' : error.message;
+      return /^[A-Z][A-Z0-9_]{2,70}$/.test(code) ? fail(400, code) : fail(500, 'DASHBOARD_ERROR');
+    }
+  });
+  try {
+    db.exec('PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
+    if (setting(db, 'mode') !== dirs.mode) throw new Error('DATA_DIRECTORY_MODE_MISMATCH');
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', resolve);
+    });
+    origin = 'http://127.0.0.1:' + server.address().port;
+    if (sessionFile) {
+      writeFileSync(sessionFile, JSON.stringify({
+        pid: process.pid, port: server.address().port, origin, token, preflight: true,
+      }) + '\n', { mode: 0o600 });
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return {
+    url: origin + '/#session=' + token,
+    close: () => new Promise((resolve, reject) => server.close(async error => {
+      if (sessionFile) {
+        try {
+          const saved = JSON.parse(readFileSync(sessionFile, 'utf8'));
+          if (saved.pid === process.pid && saved.token === token) rmSync(sessionFile, { force: true });
+        } catch {}
+      }
+      await gmailScanner.close().catch(() => {});
+      db.close();
+      await workBrowser.close().catch(()=>{});
+      if (error) reject(error);
+      else resolve();
+    })),
+  };
+}

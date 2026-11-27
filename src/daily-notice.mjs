@@ -1,0 +1,146 @@
+import { setting } from './database.mjs';
+import { queryPromotions } from './extraction.mjs';
+import { dateWindow, localDate, parse, timeZone } from './runtime.mjs';
+import { hasColumn, hasMailTables, mailProgramKey, mailScanSnapshot, mailValidity } from './supplier-mail.mjs';
+
+// Daily "new offers" notice for the team chat. It covers offers DIMO first stored on the given Vietnam day,
+// from Zalo (promotion created) and supplier email (promotion record stored), and says whether each source was scanned.
+
+const maxEntries = 40;
+const day = value => value ? value.split('-').reverse().join('/') : null;
+const clock = iso => new Intl.DateTimeFormat('vi-VN', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+  .format(new Date(iso));
+const money = (price, currency) => new Intl.NumberFormat('vi-VN', { style: 'currency', currency }).format(price);
+const latest = values => values.filter(Boolean).map(value => new Date(value)).filter(value => Number.isFinite(+value))
+  .sort((a, b) => b - a)[0]?.toISOString() ?? null;
+
+function priceText(prices, unit) {
+  const valid = prices.filter(item => Number.isFinite(item.price) && item.currency);
+  if (!valid.length) return null;
+  const currency = valid[0].currency;
+  if (!valid.every(item => item.currency === currency)) return valid.length + ' mức giá';
+  const low = Math.min(...valid.map(item => item.price));
+  const high = Math.max(...valid.map(item => item.price));
+  return (low === high ? money(low, currency) : money(low, currency) + ' – ' + money(high, currency)) + (unit ? ' / ' + unit : '');
+}
+
+function rangeText(from, through) {
+  if (from && through) return from === through ? day(from) : day(from) + ' – ' + day(through);
+  return from ? 'từ ' + day(from) : through ? 'đến ' + day(through) : null;
+}
+
+function zaloScan(db, start, until) {
+  const job = setting(db, 'manual_scan_job');
+  const manual = job && job.kind !== 'catalog' && job.status === 'done' ? job.updatedAt : null;
+  const analysed = db.prepare("SELECT MAX(finished_at) AS at FROM processing_runs WHERE status='complete'").get().at;
+  const lastAt = latest([manual, analysed]);
+  return { configured: true, lastAt, today: Boolean(lastAt) && lastAt >= start && lastAt < until };
+}
+
+function gmailScan(db, start, until) {
+  const scan = mailScanSnapshot(db);
+  if (!scan.account) return { configured: false, lastAt: null, today: false };
+  const lastAt = latest([scan.job?.status === 'done' ? scan.job.finishedAt : null, scan.lastMarkAt]);
+  return { configured: true, lastAt, today: Boolean(lastAt) && lastAt >= start && lastAt < until };
+}
+
+function zaloOffers(db, date, start, until) {
+  const names = new Map(db.prepare("SELECT id,name FROM groups WHERE state='active'").all().map(row => [row.id, row.name]));
+  const created = db.prepare(`SELECT v.promotion_id AS id,MIN(v.recorded_at) AS at FROM promotion_versions v
+    JOIN promotions p ON p.id=v.promotion_id JOIN groups g ON g.id=p.group_id
+    WHERE v.change_type='created' AND v.recorded_at>=? AND v.recorded_at<? AND g.state='active'
+    GROUP BY v.promotion_id ORDER BY at,id`).all(start, until);
+  const offers = [];
+  for (const { id, at } of created) {
+    const [item] = queryPromotions(db, { id, limit: 1, asOf: date });
+    if (!item || !['active', 'unknown'].includes(item.status)) continue;
+    const rules = item.conditions ?? {};
+    const stays = [...new Set(item.rates.map(rate => rangeText(rate.stay_start, rate.stay_end)))];
+    const units = [...new Set(item.rates.map(rate => rate.unit).filter(Boolean))];
+    offers.push({
+      source: 'zalo', at, property: item.property ?? 'Chưa rõ khách sạn', title: item.title ?? null,
+      amount: rules.discount_percent != null ? 'Giảm ' + rules.discount_percent + '%'
+        : priceText(item.rates, units.length === 1 ? units[0] : null) ?? 'Chưa nêu giá',
+      booking: item.booking_end ? 'Đặt đến ' + day(item.booking_end)
+        : rules.offer_valid_through ? 'Áp dụng đến ' + day(rules.offer_valid_through) : null,
+      stay: stays.length === 1 && stays[0] ? 'Ở ' + stays[0] : null,
+      origin: item.supplier || names.get(item.group_id) || 'Zalo',
+    });
+  }
+  return offers;
+}
+
+function emailOffers(db, date, start, until) {
+  if (!hasMailTables(db)) return [];
+  // Before the created_at migration is applied the email received time is the best available stand-in.
+  const storedAt = hasColumn(db, 'supplier_mail_records', 'created_at') ? 'COALESCE(r.created_at,m.received_at)' : 'm.received_at';
+  const rows = db.prepare(`SELECT r.payload,m.id AS mailId,m.sender,${storedAt} AS at FROM supplier_mail_records r
+    JOIN supplier_mail m ON m.id=r.mail_id WHERE r.kind='promotion' AND ${storedAt}>=? AND ${storedAt}<?
+    ORDER BY at,r.id`).all(start, until);
+  const programs = new Map();
+  for (const row of rows) {
+    const item = { ...parse(row.payload), mailId: row.mailId };
+    if (['reference', 'expired'].includes(mailValidity(item, date))) continue;
+    const key = mailProgramKey(item);
+    if (!programs.has(key)) programs.set(key, { at: row.at, sender: row.sender, items: [] });
+    programs.get(key).items.push(item);
+  }
+  return [...programs.values()].map(({ at, sender, items }) => {
+    const first = items[0];
+    const discounts = [...new Set(items.map(item => item.discount).filter(value => value != null))];
+    const units = [...new Set(items.map(item => item.unit).filter(Boolean))];
+    return {
+      source: 'email', at, property: first.property, title: String(first.title ?? '').split(' · ')[0] || null,
+      amount: discounts.length === 1 && items.every(item => item.discount != null) ? 'Giảm ' + discounts[0] + '%'
+        : priceText(items.map(item => ({ price: item.price, currency: item.currency })), units.length === 1 ? units[0] : null)
+          ?? (discounts.length ? 'Giảm ' + discounts.join('%, ') + '%' : 'Chưa nêu giá'),
+      booking: first.bookingThrough ? 'Đặt đến ' + day(first.bookingThrough)
+        : first.bookingFrom ? 'Mở đặt từ ' + day(first.bookingFrom) : null,
+      stay: rangeText(first.stayFrom, first.stayThrough) ? 'Ở ' + rangeText(first.stayFrom, first.stayThrough) : null,
+      origin: sender,
+    };
+  });
+}
+
+export function buildDailyNotice(db, { date = localDate() } = {}) {
+  const [start, until] = dateWindow(date);
+  const scans = { zalo: zaloScan(db, start, until), gmail: gmailScan(db, start, until) };
+  const offers = [...zaloOffers(db, date, start, until), ...emailOffers(db, date, start, until)]
+    .sort((a, b) => a.at.localeCompare(b.at));
+  const scannedToday = scans.zalo.today || scans.gmail.today;
+  const pending = Object.entries({ Zalo: scans.zalo, Gmail: scans.gmail })
+    .filter(([, scan]) => scan.configured && !scan.today).map(([name]) => name);
+  if (!scannedToday && !offers.length) {
+    return { date, state: 'not_scanned', scans, pending, offers: [], text: null,
+      reminder: 'Hôm nay chưa quét ' + pending.join(' và ') + '. Hãy quét trước rồi quay lại sao chép thông báo.' };
+  }
+  const scannedLine = [['Zalo', scans.zalo], ['Gmail', scans.gmail]].filter(([, scan]) => scan.today)
+    .map(([name, scan]) => name + ' ' + clock(scan.lastAt)).join(' · ');
+  // Read-only context for the dashboard. Only the heading and the offers go into the copied message.
+  const info = {
+    scanned: scannedLine ? 'Đã quét hôm nay: ' + scannedLine : null,
+    pending: pending.length ? 'Chưa quét ' + pending.join(' và ') + ' hôm nay.' : null,
+    total: null,
+  };
+  // Zalo keeps only plain text when pasting from outside, so emphasis comes from icons and capitals.
+  if (!offers.length) {
+    const heading = '🔔 DIMO TRAVEL · NGÀY ' + day(date);
+    const empty = '📭 Hôm nay không có ưu đãi mới.';
+    return { date, state: 'no_new', scans, pending, offers: [], reminder: null, heading, empty, more: 0, info,
+      text: [heading, empty].join('\n') };
+  }
+  const counts = { zalo: offers.filter(item => item.source === 'zalo').length, email: offers.filter(item => item.source === 'email').length };
+  const shown = offers.slice(0, maxEntries).map((item, index) => ({
+    ...item, number: index + 1,
+    dates: [item.booking, item.stay].filter(Boolean).join(' · ') || null,
+    sourceLine: 'Nguồn: ' + (item.source === 'zalo' ? 'Zalo' : 'Email') + ' · ' + item.origin,
+  }));
+  const more = offers.length - shown.length;
+  const heading = '🔔 DIMO TRAVEL · ƯU ĐÃI MỚI ' + day(date);
+  info.total = 'Tổng cộng ' + offers.length + ' ưu đãi mới (Zalo ' + counts.zalo + ' · Email ' + counts.email + ').';
+  const text = [heading, ...shown.flatMap(item => [
+    '', '🏨 ' + item.number + '. ' + item.property + (item.title ? ' — ' + item.title : ''), '💰 ' + item.amount,
+    ...(item.dates ? ['📅 ' + item.dates] : []),
+  ]), ...(more ? ['', '… và ' + more + ' ưu đãi khác.'] : [])].join('\n');
+  return { date, state: 'new', scans, pending, offers: shown, counts, reminder: null, heading, more, info, text };
+}

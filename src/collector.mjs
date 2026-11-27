@@ -1,0 +1,382 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { z } from 'zod';
+import { beginGap, endGap, ingest, setting, setSetting, transaction } from './database.mjs';
+import { now, parse, paths, privateDirectory, sha256 } from './runtime.mjs';
+import { runManualScan } from './manual-scans.mjs';
+
+export const identifier = z.string().min(1).max(160).regex(/^[\p{L}\p{N}_.:@-]+$/u);
+export const timestamp = z.iso.datetime({ offset: true }).transform(value => new Date(value).toISOString());
+export const messageKind = z.enum(['text', 'image', 'document', 'mixed', 'other']);
+export const formatMessage = z.strictObject({
+  sourceId: identifier,
+  sentAt: timestamp.nullable().default(null),
+  sender: z.string().max(160).nullable().default(null),
+  text: z.string().max(16000).nullable().default(null),
+  kind: messageKind.default('text'),
+  replyId: identifier.nullable().default(null),
+  edited: z.boolean().nullable().default(null),
+  recalled: z.boolean().nullable().default(null),
+  attachments: z.array(z.strictObject({
+    kind: z.enum(['image', 'document']),
+    name: z.string().max(250).nullable().optional(),
+    mime: z.string().max(64).nullable().optional(),
+    data: z.string().max(128000).optional(),
+  })).max(8).default([]),
+});
+const viewportLimit = 80;
+const faults = new Set([
+  'LOGIN_REQUIRED', 'ACCOUNT_RESTRICTED', 'ACCOUNT_MISMATCH', 'READ_APPROVAL_REQUIRED',
+  'WEB_SELECTORS_REQUIRED', 'WEB_LAYOUT_CHANGED', 'WEB_ORIGIN_UNEXPECTED', 'WEB_APP_NOT_READY',
+  'BROWSER_CLOSED', 'BROWSER_UNAVAILABLE', 'GROUP_UNAVAILABLE', 'GROUP_ID_MISMATCH',
+  'GROUP_HISTORY_NOT_VISIBLE', 'GROUP_WEB_HISTORY_LIMIT',
+  'OFFLINE', 'MESSAGE_ID_UNAVAILABLE', 'BAD_FIXTURE', 'COLLECTOR_ERROR',
+]);
+const stopFaults = new Set([
+  'LOGIN_REQUIRED', 'ACCOUNT_RESTRICTED', 'ACCOUNT_MISMATCH', 'READ_APPROVAL_REQUIRED',
+  'WEB_SELECTORS_REQUIRED', 'WEB_LAYOUT_CHANGED', 'WEB_ORIGIN_UNEXPECTED',
+]);
+// Faults where a group could not be opened at all. Several in a row usually mean Zalo Web itself is unusable.
+const openFaults = new Set(['GROUP_UNAVAILABLE', 'GROUP_ID_MISMATCH']);
+const probeAfter = 3;
+
+export const fault = code => new Error(code);
+
+function lockFile(path) {
+  const lock = new DatabaseSync(path, { timeout: 0 });
+  try {
+    lock.exec('BEGIN EXCLUSIVE');
+  } catch (error) {
+    lock.close();
+    if (error.errcode === 5 || error.errcode === 6) throw fault('COLLECTOR_ALREADY_RUNNING');
+    throw error;
+  }
+  return () => lock.close();
+}
+
+export function lockCollector(dirs, accountId) {
+  const releaseLocal = lockFile(dirs.lock);
+  if (dirs.mode !== 'live' || !accountId) return releaseLocal;
+  const locks = join(dirname(paths('live').root), 'account-locks');
+  try {
+    privateDirectory(locks);
+    const releaseAccount = lockFile(join(locks, sha256(accountId) + '.sqlite'));
+    return () => { try { releaseAccount(); } finally { releaseLocal(); } };
+  } catch (error) {
+    releaseLocal();
+    throw error;
+  }
+}
+
+// Adapters own session handling and provide bounded snapshots in display order.
+export class MockCollector {
+  constructor(fixture) { this.fixture = fixture; }
+
+  async snapshot(group) {
+    let input;
+    try {
+      input = this.fixture ? parse(readFileSync(this.fixture, 'utf8')) : {};
+    } catch {
+      throw fault('BAD_FIXTURE');
+    }
+    if (input.status && faults.has(input.status)) throw fault(input.status);
+    if (!input.groups || !Object.hasOwn(input.groups, group.id)) return { rows: [] };
+    const rawRows = input.groups[group.id];
+    if (!Array.isArray(rawRows)) throw fault('BAD_FIXTURE');
+    const parsed = z.array(formatMessage).safeParse(rawRows.slice(-viewportLimit));
+    if (!parsed.success) throw fault('BAD_FIXTURE');
+    return { rows: parsed.data.map(row => ({
+      ...row, attachments: row.attachments.map(({ data, ...item }) => ({
+        ...item, bytes: data ? Buffer.from(data, 'base64') : undefined,
+      })),
+    })) };
+  }
+  async catalog() {
+    const input=this.fixture ? parse(readFileSync(this.fixture,'utf8')) : {};
+    return Object.keys(input.groups ?? {}).map(id=>({id,name:id}));
+  }
+  async close() {}
+}
+
+async function backfillGroup(db,dirs,adapter,group,accountId,shouldRun,period) {
+  const source=dirs.mode==='mock' ? 'mock' : 'zalo-web';
+  const known=db.prepare('SELECT 1 FROM messages WHERE group_id=? AND source=? AND account_id=? AND source_key=?');
+  let downloads=12;
+  let saved=0;
+  let completeAttachments=true;
+  let completeDates=true;
+  const onRows=async rows=>{
+    const events=[];
+    for(const row of rows) {
+      if(!shouldRun()) throw fault('SCAN_INTERRUPTED');
+      if(known.get(group.id,source,accountId,'id:'+row.sourceId)) continue;
+      if(period) {
+        const sent=Date.parse(row.sentAt);
+        if(!Number.isFinite(sent)) { completeDates=false; continue; }
+        if(sent<period.since || sent>period.until) continue;
+      }
+      const {loadAttachments,attachmentCount,attachmentVersion,...data}=row;
+      const attachments=loadAttachments && attachmentCount ? await loadAttachments(downloads) : data.attachments;
+      downloads=Math.max(0,downloads-(attachmentCount ?? 0));
+      events.push({...data,attachments,source,accountId,groupId:group.id,metadata:{historical_evidence:true,
+        ...(attachmentVersion && {attachment_version:attachmentVersion})}});
+      if(attachments?.some(file=>file.kind==='image' && !file.bytes)) completeAttachments=false;
+    }
+    if(events.length) saved+=ingest(db,dirs,group,{events,preserveCollectionMark:true});
+  };
+  let history;
+  if(adapter.history) history=await adapter.history(group,{shouldRun,onRows,since:period?.since});
+  else {
+    const {rows}=await adapter.snapshot(group);
+    await onRows(rows);
+    history={tail:rows.at(-1)?.sourceId ?? null,complete:true};
+  }
+  const checkpoint=group.checkpoint ? parse(group.checkpoint) : {tail:history.tail};
+  if(!period) ingest(db,dirs,group,{events:[],checkpoint});
+  else if(history.complete && completeDates) ingest(db,dirs,group,{events:[],preserveCheckpoint:true},new Date(period.until).toISOString());
+  return {saved,complete:history.complete && completeDates && completeAttachments};
+}
+
+const zaloMessageTime = sourceId => {
+  const epoch = Number(/^\d{13}@(\d{13})_\d{5,24}_[a-z]\d{8,24}$/.exec(sourceId ?? '')?.[1]);
+  return Number.isSafeInteger(epoch) && epoch >= Date.UTC(2015, 0, 1) ? epoch : null;
+};
+
+export async function collectGroup(db, dirs, adapter, group, accountId) {
+  const checkpoint = group.checkpoint ? parse(group.checkpoint) : null;
+  const { rows, webHistory } = await adapter.snapshot(group);
+  const ids = rows.map(row => row.sourceId);
+  if (ids.some(id => !id) || new Set(ids).size !== ids.length) throw fault('MESSAGE_ID_UNAVAILABLE');
+  const tail = checkpoint?.tail ?? null;
+  const anchor = ids.indexOf(tail);
+  const cutoffMs = Date.parse(webHistory?.cutoffAt);
+  const lastCollectedMs = Date.parse(group.last_collected_at);
+  const tailMs = zaloMessageTime(tail);
+  const rowsAfterCutoff = rows.every(row => {
+    const sent = Date.parse(row.sentAt);
+    const ms = Number.isFinite(sent) ? sent : zaloMessageTime(row.sourceId);
+    return Number.isFinite(ms) && ms >= cutoffMs;
+  });
+  const tailExpiredByWebCutoff = !!webHistory?.limited && Number.isFinite(cutoffMs) &&
+    Number.isFinite(lastCollectedMs) && lastCollectedMs >= cutoffMs &&
+    rows.length < viewportLimit && rowsAfterCutoff &&
+    (!tail || (tailMs !== null && tailMs < cutoffMs));
+  if (!rows.length && webHistory?.limited && !tailExpiredByWebCutoff) {
+    throw fault('GROUP_WEB_HISTORY_LIMIT');
+  }
+  const gap = tail && anchor < 0 && !tailExpiredByWebCutoff
+    ? (rows.length ? 'checkpoint_outside_viewport' : 'empty_viewport_with_checkpoint')
+    : null;
+  const source = dirs.mode === 'mock' ? 'mock' : 'zalo-web';
+  const known = db.prepare('SELECT id,revision,kind,body,edited,recalled,metadata FROM messages WHERE group_id=? AND source=? AND account_id=? AND source_key=?');
+  const savedFiles = db.prepare(`SELECT kind,name,mime,download_status AS downloadStatus,sha256 FROM attachments
+    WHERE message_id=? AND revision=? ORDER BY slot`);
+  const events = [];
+  let downloads = 12;
+  for (const [index, row] of rows.entries()) {
+    const previous = checkpoint && known.get(group.id, source, accountId, 'id:' + row.sourceId);
+    const shouldIngest = checkpoint && (!gap && index > anchor || previous);
+    if (!shouldIngest) continue;
+    const { loadAttachments, attachmentVersion, attachmentCount, ...normalized } = row;
+    let attachments = row.attachments;
+    let metadata = attachmentVersion ? { attachment_version: attachmentVersion } : normalized.metadata;
+    let kind = normalized.kind;
+    if (loadAttachments) {
+      const current = db.prepare("SELECT 1 FROM groups WHERE id=? AND state='active' AND open_approved=1").get(group.id);
+      if (!current) return 0;
+      const previousMetadata = previous ? parse(previous.metadata) : {};
+      // Chrome renders a lazy or background image after its bubble: a known image row seen with no attachment
+      // and otherwise the same content is the same message, so it keeps the earlier files instead of a new revision.
+      const notRendered = previous && !attachmentCount && normalized.recalled !== true && !previous.recalled &&
+        (normalized.text ?? null) === previous.body &&
+        (normalized.edited ?? null) === (previous.edited === null ? null : !!previous.edited);
+      const earlier = notRendered ? savedFiles.all(previous.id, previous.revision) : [];
+      if (earlier.some(item => item.kind === 'image')) {
+        attachments = earlier.map(({ sha256: _hash, ...item }) => item);
+        metadata = previousMetadata.attachment_version
+          ? { attachment_version: previousMetadata.attachment_version } : normalized.metadata;
+        kind = previous.kind;
+      } else {
+        const unchanged = previous && previousMetadata.attachment_version === attachmentVersion;
+        const saved = unchanged ? savedFiles.all(previous.id, previous.revision) : [];
+        // Only rows whose bytes are really in the blob store count as cached; anything else is downloaded again.
+        const cached = saved.length === attachmentCount && saved.every(item =>
+          item.downloadStatus === 'stored' && item.sha256 || item.kind === 'document');
+        attachments = cached ? saved.map(({ sha256: _hash, ...item }) => item) : await loadAttachments(downloads);
+        if (!cached) downloads = Math.max(0, downloads - attachmentCount);
+      }
+    }
+    events.push({ ...normalized, kind, attachments, source, accountId, groupId: group.id, metadata });
+  }
+  return ingest(db, dirs, group, {
+    events, checkpoint: { tail: ids.at(-1) ?? (checkpoint?.tail || null) },
+    gap,
+  });
+}
+
+function writeFault(db, id, code) {
+  const changedAt = now();
+  const previous = id && db.prepare('SELECT last_collected_at FROM groups WHERE id=?').get(id);
+  db.prepare('INSERT INTO collection_errors(group_id,occurred_at,code) VALUES(?,?,?)').run(id, changedAt, code);
+  beginGap(db, id, previous?.last_collected_at ?? changedAt, code.toLowerCase());
+  setSetting(db, 'collector_error', { code, time: changedAt });
+}
+
+export function systemStatus(db) {
+  const last = setting(db, 'heartbeat');
+  const state = setting(db, 'collector_status', 'never_started');
+  const staleMs = setting(db, 'heartbeat_timeout_ms', 240000);
+  const stale = last && Date.now() - Date.parse(last) > staleMs;
+  const latest = db.prepare('SELECT MAX(last_collected_at) AS time FROM groups WHERE state=?').get('active').time;
+  return {
+    collector: stale && ['running','connecting','retrying','waiting_groups'].includes(state) ? 'heartbeat_stale' : state,
+    source: setting(db, 'mode'), heartbeat: last, heartbeat_stale: !!stale,
+    browser_session: setting(db, 'browser_session', 'not_started'), last_collection: latest,
+    last_error: setting(db, 'collector_error'), database_version: db.prepare('PRAGMA user_version').get().user_version,
+    enabled: setting(db, 'enabled', false),
+  };
+}
+
+export async function runCollector(db, dirs, adapter, { once = false, intervalMs = 120000, signal } = {}) {
+  const accountId = setting(db, 'account_id', dirs.mode === 'mock' ? 'synthetic' : null);
+  const release = lockCollector(dirs, accountId);
+  let count = 0;
+  let failures = 0;
+  let completed = false;
+  let halted = false;
+  let wasActive = false;
+  const shouldRun = () => !signal?.aborted && (once || setting(db, 'enabled', false));
+  const readRequestedGroup=async (id,kind,active)=>{
+    const group=db.prepare("SELECT * FROM groups WHERE id=? AND state='active'").get(id);
+    if(!group || (dirs.mode==='live' && !group.open_approved)) throw fault('READ_APPROVAL_REQUIRED');
+    if(kind==='history') return backfillGroup(db,dirs,adapter,group,accountId,active);
+    if(kind==='next') {
+      const previous=Date.parse(group.last_collected_at);
+      if(!Number.isFinite(previous)) throw fault('SCAN_NO_PREVIOUS_MARK');
+      const since=Math.floor(previous/1000)*1000+1000;
+      const until=Math.floor(Date.now()/1000)*1000-1;
+      if(since>until) return {saved:0,complete:true};
+      return backfillGroup(db,dirs,adapter,group,accountId,active,{since,until});
+    }
+    const saved=await collectGroup(db,dirs,adapter,group,accountId);
+    const gap=db.prepare("SELECT 1 FROM collection_errors WHERE group_id=? AND code IN ('checkpoint_outside_viewport','empty_viewport_with_checkpoint') AND occurred_at>=?");
+    return {saved,complete:!!group.checkpoint && !gap.get(id,nowBeforeScan)};
+  };
+  let nowBeforeScan;
+  const requested=async()=>{
+    if(once || !shouldRun()) return false;
+    nowBeforeScan=now();
+    return runManualScan(db,dirs,adapter,readRequestedGroup,shouldRun,signal);
+  };
+  const stopBrowser = () => { void adapter.close().catch(() => {}); };
+  const watch = setInterval(() => { if (!shouldRun()) stopBrowser(); }, 1000);
+  watch.unref();
+  signal?.addEventListener('abort', stopBrowser, { once: true });
+  try {
+    if (!accountId) throw fault('ACCOUNT_MISMATCH');
+    const previousBeat = setting(db, 'heartbeat');
+    const previousState = setting(db, 'collector_status');
+    if (previousBeat && previousState !== 'waiting_groups' &&
+        Date.now() - Date.parse(previousBeat) > Math.min(240000, intervalMs * 2)) {
+      beginGap(db, null, previousBeat, 'collector_interrupted');
+    }
+    setSetting(db, 'heartbeat_timeout_ms', Math.max(240000, intervalMs * 2 + 30000));
+    while (shouldRun()) {
+      const lastBeat = setting(db, 'heartbeat');
+      if (wasActive && lastBeat && Date.now() - Date.parse(lastBeat) > Math.max(240000, intervalMs * 2 + 30000)) {
+        beginGap(db, null, lastBeat, 'heartbeat_interrupted');
+      }
+      setSetting(db, 'heartbeat', now());
+      await requested();
+      const active = db.prepare("SELECT * FROM groups WHERE state='active' ORDER BY id").all();
+      wasActive = !!active.length;
+      if (wasActive) setSetting(db, 'collector_status', 'connecting');
+      else setSetting(db, 'collector_status', 'waiting_groups');
+      let failed = false;
+      let unopened = 0;
+      let probed = false;
+      const halt = () => {
+        setSetting(db, 'collector_status', 'action_required');
+        setSetting(db, 'enabled', false);
+        halted = true;
+      };
+      for (const group of active) {
+        if (!shouldRun()) break;
+        if(await requested()) break;
+        try {
+          if (dirs.mode === 'live' && !group.open_approved) throw fault('READ_APPROVAL_REQUIRED');
+          count += await collectGroup(db, dirs, adapter, group, accountId);
+          unopened = 0;
+          setSetting(db, 'heartbeat', now());
+          setSetting(db, 'browser_session', dirs.mode === 'mock' ? 'synthetic' : 'connected');
+        } catch (error) {
+          if (!shouldRun()) break;
+          const code = faults.has(error.message) ? error.message : 'COLLECTOR_ERROR';
+          writeFault(db, group.id, code);
+          setSetting(db, 'browser_session', code);
+          failed = true;
+          if (stopFaults.has(code)) {
+            halt();
+            break;
+          }
+          // A signed-out Zalo Web can keep its page up while every group fails to open, so the session check passes
+          // and the round crawls through all groups. After a few groups in a row, reload once to check the session.
+          if (openFaults.has(code) && ++unopened >= probeAfter && !probed && adapter.probeSession) {
+            probed = true;
+            const lost = await adapter.probeSession().then(() => null,
+              problem => faults.has(problem?.message) ? problem.message : 'COLLECTOR_ERROR');
+            if (!shouldRun()) break;
+            if (lost) {
+              writeFault(db, null, lost);
+              setSetting(db, 'browser_session', lost);
+              if (stopFaults.has(lost)) halt();
+              break; // Zalo Web itself is not usable: end the round now and retry later.
+            }
+            setSetting(db, 'heartbeat', now());
+          }
+        }
+      }
+      if (halted) break;
+      if (failed) {
+        failures++;
+        setSetting(db, 'collector_status', 'retrying');
+        await adapter.close();
+      } else if (wasActive && !signal?.aborted && (once || setting(db, 'enabled', false))) {
+        failures = 0;
+        endGap(db, null, now());
+        setSetting(db, 'collector_status', 'running');
+      }
+      if (once) break;
+      const delay = failures > 6 ? 900000 : Math.min(intervalMs * 2 ** failures, 900000);
+      const until = Date.now() + delay;
+      while (Date.now() < until && setting(db, 'enabled', false) && !signal?.aborted) {
+        if(await requested()) break;
+        await sleep(Math.min(2000, until - Date.now()), undefined, { signal }).catch(error => {
+          if (error.name !== 'AbortError') throw error;
+        });
+        const latest = setting(db, 'heartbeat');
+        if (wasActive && latest && Date.now() - Date.parse(latest) > 90000) {
+          beginGap(db, null, latest, 'heartbeat_interrupted');
+        }
+        setSetting(db, 'heartbeat', now());
+      }
+    }
+    completed = true;
+    return { changes: count, failed: halted || failures > 0, status: systemStatus(db) };
+  } finally {
+    clearInterval(watch);
+    signal?.removeEventListener('abort', stopBrowser);
+    try {
+      await adapter.close();
+      transaction(db, () => {
+        if (wasActive) beginGap(db, null, now(), halted ? 'action_required' : completed ? 'collector_stopped' : 'collector_crash');
+        if (!halted) setSetting(db, 'collector_status', completed ? 'stopped' : 'crashed');
+        if (!halted) setSetting(db, 'browser_session', 'closed');
+      });
+    } finally {
+      release();
+    }
+  }
+}

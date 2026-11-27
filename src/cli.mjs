@@ -1,0 +1,473 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
+import { z } from 'zod';
+import { MockCollector, identifier, lockCollector, messageKind, runCollector, systemStatus } from './collector.mjs';
+import { addGroup, changeGroup, groups, messages, openStore, setting, setSetting, transaction } from './database.mjs';
+import { archiveExpiredPromotion, bounds, dateSchema, idSchema, promotionHistory, promotionStatus, queryPromotions,
+  restoreArchivedPromotion, reviewItems, verifyPromotion } from './extraction.mjs';
+import { createBackup, restoreBackup } from './maintenance.mjs';
+import { serve } from './mcp.mjs';
+import { runOcr } from './ocr.mjs';
+import { importWeeklyLocalOffers, weeklyLocalOffers } from './weekly-local-offers.mjs';
+import { startDashboard } from './dashboard.mjs';
+import { importSupplierMail,listSupplierMail } from './supplier-mail.mjs';
+import { runGmailScan } from './gmail-scan.mjs';
+import { excludedGroupKey } from './group-exclusions.mjs';
+import { createWorkBrowser, dashboardChromeProfile, desktopChromeExecutable, launchVisibleChrome, workChromeProfile } from './work-browser.mjs';
+import { buildReport, renderReport, writeReport } from './reporting.mjs';
+import { json, localDate, parse, paths, project } from './runtime.mjs';
+import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
+
+const textOption = {type: 'string'};
+const flagOption = {type: 'boolean'};
+const { positionals: [command = 'help', action], values: options } = parseArgs({
+  allowPositionals: true,
+  options: {
+    live: flagOption, 'data-dir': textOption, confirmed: flagOption, account: textOption, id: textOption,
+    name: textOption, supplier: textOption, metadata: textOption, 'approve-read': flagOption,
+    alias: { type: 'string', multiple: true }, 'source-url': textOption,
+    fixture: textOption, once: flagOption, interval: textOption, file: textOption, group: textOption,
+    from: textOption, through: textOption, type: textOption, term: textOption, limit: textOption,
+    after: textOption, format: textOption, property: textOption, location: textOption, price: textOption,
+    currency: textOption, version: textOption, status: textOption, archived: flagOption, 'include-expired': flagOption,
+    languages: textOption, save: flagOption, hours: textOption, days: textOption, mode: textOption, help: flagOption,
+  },
+});
+
+const help = `DIMO Zalo Intelligence
+  setup [--live --account ID --confirmed]
+  doctor | paths | status
+  dashboard [--live] | open [--live]
+  login --live --confirmed | forget-login --live --confirmed
+  web-config --live --file PATH --confirmed
+  groups list [--term TEXT] | groups catalog --live --confirmed
+  groups enroll --live --name NAME --confirmed --approve-read [--supplier NAME]
+  groups add --id ID --name NAME [--supplier NAME --metadata JSON] --confirmed [--approve-read]
+  groups set-property --id ID --property NAME --source-url HTTPS_URL [--location NAME --alias NAME] --confirmed
+  groups pause|resume|remove --id ID --confirmed
+  groups exclude|unexclude --name NAME --confirmed
+  privacy approve-ai|revoke-ai --live --group ID --confirmed
+  privacy approve-tracked-ai|revoke-tracked-ai --live --confirmed
+  enable | stop | collect [--once --fixture PATH --interval SECONDS]
+  messages list [--group ID --from YYYY-MM-DD --through YYYY-MM-DD --term TEXT --type TYPE]
+  mail import --file ABSOLUTE_MANIFEST --confirmed | mail list [--type rate_sheet|policy|promotion --term TEXT]
+  mail open --live
+  mail check --live
+  mail scan --live [--mode today|next|custom] [--hours 1-720 | --days 1-30]
+  mail account --live --account ADDRESS --confirmed
+  promotions list [--group ID --property NAME --location NAME --price MAX --currency VND]
+                  [--status STATUS | --include-expired | --archived]
+  promotions archive-expired --id ID --version N --confirmed
+  promotions restore-archived --id ID --confirmed
+  promotions import-weekly --file ABSOLUTE_PATH --confirmed
+  promotions weekly [--through YYYY-MM-DD] [--include-expired]
+  promotions history --id ID | promotions review | promotions verify --id ID --version N --confirmed
+  report [--from YYYY-MM-DD --through YYYY-MM-DD --group ID --property NAME --location NAME --format md|json|csv --save]
+  ocr --id ID [--languages vie+eng]
+  backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
+  mcp
+Tùy chọn chung: --live, --data-dir ABSOLUTE_PATH. Mặc định dùng kho synthetic riêng.
+Khởi động tiến trình nền qua deploy/windows hoặc deploy/macos.`;
+
+const out = value => process.stdout.write(JSON.stringify(value, null, 2) + '\n');
+const cleanText = z.string().trim().min(1).max(250);
+const id = () => identifier.parse(options.id);
+const number = (key, schema = idSchema) => options[key] === undefined ? undefined : schema.parse(Number(options[key]));
+const date = key => options[key] === undefined ? undefined : dateSchema.parse(options[key]);
+const groupId = () => options.group === undefined ? undefined : identifier.parse(options.group);
+const limited = () => number('limit', z.number().int().min(1).max(100)) ?? 50;
+const after = () => number('after', z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER));
+const confirmed = () => { if (!options.confirmed) throw new Error('LOCAL_CONFIRMATION_REQUIRED'); };
+const live = () => { if (!options.live) throw new Error('LIVE_MODE_REQUIRED'); };
+const requireId = key => idSchema.parse(number(key));
+
+function openDefaultBrowser(url, dirs) {
+  if (desktopChromeExecutable() && dirs) {
+    launchVisibleChrome(dashboardChromeProfile(dirs), url);
+    return;
+  }
+  if (process.platform === 'win32') {
+    const child = spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' });
+    child.unref();
+    return;
+  }
+  const opener = process.platform === 'darwin' ? 'open' : 'xdg-open';
+  const child = spawn(opener, [url], { detached: true, stdio: 'ignore' });
+  child.unref();
+}
+
+async function readHealthySession(sessionFile, needsWorkBrowser=false) {
+  if (!existsSync(sessionFile)) return null;
+  try {
+    const info = parse(readFileSync(sessionFile, 'utf8'));
+    if (!info?.origin || !info?.token || !/^http:\/\/127\.0\.0\.1:\d+$/.test(info.origin)) return null;
+    const response = await fetch(info.origin + '/api/health', {
+      headers: { 'x-dimo-session': info.token },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!response.ok) return null;
+    const health = await response.json();
+    return health?.ok && health?.preflight && (!needsWorkBrowser || health.workBrowser) ? info : null;
+  } catch {
+    return null;
+  }
+}
+
+async function run() {
+  if (options.help || command === 'help') {
+    process.stdout.write(help + '\n');
+    return;
+  }
+  const dirs = paths(options.live ? 'live' : 'mock', options['data-dir']);
+  const openMail=command==='mail' && action==='open';
+  const checkMail=command==='mail' && action==='check';
+  if(openMail || checkMail) live();
+  if (command === 'paths') { out(dirs); return; }
+  if (command === 'dashboard') {
+    const sessionFile = join(dirs.root, 'dashboard-session.json');
+    const dashboard = await startDashboard(dirs, { sessionFile });
+    process.stdout.write('DIMO local dashboard · ' + dashboard.url + '\n');
+    const close = () => {
+      process.off('SIGINT', close);
+      process.off('SIGTERM', close);
+      void dashboard.close();
+    };
+    process.on('SIGINT', close);
+    process.on('SIGTERM', close);
+    return;
+  }
+  if (command === 'open' || openMail || checkMail) {
+    if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
+    const sessionFile = join(dirs.root, 'dashboard-session.json');
+    let session = await readHealthySession(sessionFile,options.live);
+    if (!session) {
+      const cliArgs = [join(project, 'src', 'cli.mjs'), 'dashboard', ...(options.live ? ['--live'] : []),
+        ...(options['data-dir'] ? ['--data-dir', options['data-dir']] : [])];
+      const child = spawn(process.execPath, cliArgs, { detached: true, stdio: 'ignore', windowsHide: true });
+      child.unref();
+      for (let attempt = 0; attempt < 40; attempt++) {
+        await delay(250);
+        session = await readHealthySession(sessionFile,options.live);
+        if (session) break;
+      }
+      if (!session) throw new Error('DASHBOARD_START_FAILED');
+    }
+    const target = session.origin + '/#session=' + session.token + '&preflight=1';
+    if (openMail || checkMail) {
+      const response = await fetch(session.origin + (checkMail ? '/api/preflight/gmail' : '/api/work-browser'), {
+        method: 'POST',
+        headers: { Origin: session.origin, 'x-dimo-session': session.token, 'content-type': 'application/json' },
+        body: JSON.stringify(checkMail ? { confirmed: true } : { page: 'gmail' }),
+        signal: AbortSignal.timeout(50000),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? 'WORK_CHROME_UNAVAILABLE');
+      if (checkMail) { out(result); if (!result.ok) process.exitCode = 1; return; }
+      out({ profile: workChromeProfile(dirs) });
+      return;
+    }
+    openDefaultBrowser(target, dirs);
+    out({ opened: session.origin });
+    return;
+  }
+  if (command === 'restore') {
+    confirmed();
+    if (!options['data-dir']) throw new Error('RESTORE_REQUIRES_NEW_DIRECTORY');
+    restoreBackup(options.file, dirs);
+    out({ restored: dirs.root });
+    return;
+  }
+  const db = openStore(dirs);
+  try {
+    switch (command) {
+      case 'setup': {
+        if (options.live) {
+          confirmed();
+          const account = identifier.parse(options.account ?? setting(db, 'account_id'));
+          transaction(db, () => {
+            if (setting(db, 'account_id') && setting(db, 'account_id') !== account) throw new Error('DATA_DIRECTORY_ACCOUNT_MISMATCH');
+            setSetting(db, 'account_id', account);
+          });
+        }
+        out({ data: dirs.root, ...systemStatus(db) });
+        break;
+      }
+      case 'doctor': {
+        out({ node: process.version, platform: process.platform, arch: process.arch,
+          sqlite: db.prepare('SELECT sqlite_version() AS version').get().version,
+          integrity: db.prepare('PRAGMA quick_check').get().quick_check, web_config: existsSync(dirs.config),
+          ocr_languages: ['vie','eng'], ...systemStatus(db) });
+        break;
+      }
+      case 'status': out(systemStatus(db)); break;
+      case 'disable':
+      case 'stop': {
+        setSetting(db, 'enabled', false);
+        out(systemStatus(db));
+        break;
+      }
+      case 'enable': {
+        if (options.live) {
+          if (!setting(db, 'account_id')) throw new Error('LIVE_SETUP_REQUIRED');
+          loadWebSelectors(dirs);
+          const eligible = db.prepare("SELECT 1 FROM groups WHERE state='active' AND open_approved=1").get();
+          if (!eligible) throw new Error('READ_APPROVAL_REQUIRED');
+        }
+        setSetting(db, 'enabled', true);
+        out(systemStatus(db));
+        break;
+      }
+      case 'collect': {
+        if (options.live && options.fixture) throw new Error('FIXTURE_REQUIRES_MOCK');
+        if (options.live && !options.once && !setting(db, 'enabled', false)) break;
+        const seconds = number('interval', z.number().int().min(90).max(1800)) ?? 120;
+        const adapter = options.live
+          ? new WebCollector(dirs, loadWebSelectors(dirs), setting(db, 'account_id'))
+          : new MockCollector(options.fixture);
+        const signals = new AbortController();
+        const cancel = () => signals.abort();
+        process.once('SIGINT', cancel);
+        process.once('SIGTERM', cancel);
+        try {
+          const result = await runCollector(db, dirs, adapter, { once: options.once, intervalMs: seconds * 1000, signal: signals.signal });
+          if (options.once) {
+            out(result);
+            if (result.failed) process.exitCode = 1;
+          }
+        } finally {
+          process.off('SIGINT', cancel);
+          process.off('SIGTERM', cancel);
+        }
+        break;
+      }
+      case 'login':
+      case 'forget-login': {
+        live();
+        confirmed();
+        const release = lockCollector(dirs, setting(db, 'account_id'));
+        try {
+          if (command === 'login') await interactiveLogin(dirs);
+          else {
+            rmSync(dirs.profile, { recursive: true, force: true });
+            out({ profile: 'removed' });
+          }
+        } finally { release(); }
+        break;
+      }
+      case 'web-config': {
+        live();
+        confirmed();
+        if (!isAbsolute(options.file ?? '')) throw new Error('ABSOLUTE_CONFIG_PATH_REQUIRED');
+        const config = webSelectors.parse(parse(readFileSync(options.file, 'utf8')));
+        const release = lockCollector(dirs);
+        try { writeFileSync(dirs.config, json(config) + '\n', { mode: 0o600 }); }
+        finally { release(); }
+        out({ web_config: 'updated' });
+        break;
+      }
+      case 'groups': {
+        if (action === 'exclude' || action === 'unexclude') {
+          confirmed();
+          const name = cleanText.parse(options.name);
+          const key = excludedGroupKey(name);
+          if (!key) throw new Error('INVALID_GROUP_NAME');
+          transaction(db, () => {
+            const names = setting(db, 'excluded_group_names', []).filter(item => excludedGroupKey(item) !== key);
+            if (action === 'exclude') names.push(name);
+            setSetting(db, 'excluded_group_names', names);
+          });
+          out({ excluded: action === 'exclude' });
+        } else if (action === 'list') {
+          const term = options.term?.toLowerCase();
+          out(groups(db).filter(group => !term || group.name.toLowerCase().includes(term)));
+        } else if (action === 'catalog') {
+          live();
+          confirmed();
+          const adapter = new WebCollector(dirs, loadWebSelectors(dirs), setting(db, 'account_id'));
+          const release = lockCollector(dirs, setting(db, 'account_id'));
+          try {
+            const term = options.term?.toLowerCase();
+            out((await adapter.catalog()).filter(group => !term || group.name.toLowerCase().includes(term)));
+          } finally { try { await adapter.close(); } finally { release(); } }
+        } else if (action === 'enroll') {
+          live();
+          confirmed();
+          if (!options['approve-read']) throw new Error('READ_APPROVAL_REQUIRED');
+          const name = cleanText.parse(options.name);
+          const supplier = options.supplier ? cleanText.parse(options.supplier) : null;
+          const config = existsSync(dirs.config) ? loadWebSelectors(dirs) : defaultWebSelectors();
+          const release = lockCollector(dirs, setting(db, 'account_id'));
+          try {
+            const { groupId, accountId } = await identifyGroup(dirs, config, name);
+            if (!existsSync(dirs.config)) writeFileSync(dirs.config, json(config) + '\n', { mode: 0o600, flag: 'wx' });
+            transaction(db, () => {
+              if (setting(db, 'account_id') && setting(db, 'account_id') !== accountId) throw new Error('ACCOUNT_MISMATCH');
+              setSetting(db, 'account_id', accountId);
+              addGroup(db, { id: groupId, name, supplier, openApproved: true });
+            });
+            out({ group: name, enrolled: true });
+          } finally { release(); }
+        } else if (action === 'add') {
+          confirmed();
+          if (options.live && (!options['approve-read'] || !setting(db, 'account_id'))) throw new Error('READ_APPROVAL_REQUIRED');
+          const metadata = options.metadata ? parse(options.metadata) : {};
+          if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata) || json(metadata).length > 4000) {
+            throw new Error('INVALID_GROUP_METADATA');
+          }
+          addGroup(db, { id: id(), name: cleanText.parse(options.name),
+            supplier: options.supplier ? cleanText.parse(options.supplier) : null,
+            metadata, openApproved: !!options['approve-read'] });
+          out(groups(db).find(group => group.id === options.id));
+        } else if (action === 'set-property') {
+          confirmed();
+          const group = id();
+          const source = new URL(z.url().parse(options['source-url']));
+          if (source.protocol !== 'https:' || source.username || source.password) throw new Error('INVALID_PROPERTY_SOURCE');
+          const property = {
+            name: cleanText.parse(options.property),
+            aliases: [...new Set(z.array(cleanText).max(12).parse(options.alias ?? []))],
+            location: options.location ? cleanText.parse(options.location) : null,
+            source_url: source.href,
+          };
+          transaction(db, () => {
+            const row = db.prepare("SELECT metadata FROM groups WHERE id=? AND state!='removed'").get(group);
+            if (!row) throw new Error('GROUP_NOT_AVAILABLE');
+            db.prepare('UPDATE groups SET metadata=?,updated_at=? WHERE id=?')
+              .run(json({ ...parse(row.metadata), property }), new Date().toISOString(), group);
+          });
+          out({ property });
+        } else if (['pause','resume','remove'].includes(action)) {
+          confirmed();
+          const group = id();
+          changeGroup(db, group, { pause: 'paused', resume: 'active', remove: 'removed' }[action]);
+          if (action === 'remove') {
+            transaction(db, () => setSetting(db, 'ai_groups', setting(db, 'ai_groups', []).filter(value => value !== group)));
+          }
+          out({ group, action });
+        } else throw new Error('UNKNOWN_GROUP_COMMAND');
+        break;
+      }
+      case 'privacy': {
+        live();
+        confirmed();
+        if (['approve-tracked-ai','revoke-tracked-ai'].includes(action)) {
+          if (options.group) throw new Error('INVALID_ARGUMENTS');
+          const approved=action==='approve-tracked-ai';
+          setSetting(db,'ai_approve_tracked',approved);
+          out({ai_approve_tracked:approved});
+          break;
+        }
+        if (!['approve-ai','revoke-ai'].includes(action)) throw new Error('UNKNOWN_PRIVACY_COMMAND');
+        const group = identifier.parse(options.group);
+        transaction(db, () => {
+          if (!groups(db).some(item => item.id === group)) throw new Error('GROUP_NOT_AVAILABLE');
+          const ids = new Set(setting(db, 'ai_groups', []));
+          const denied = new Set(setting(db, 'ai_denied_groups', []));
+          if (action === 'approve-ai') { ids.add(group); denied.delete(group); }
+          else { ids.delete(group); denied.add(group); }
+          setSetting(db, 'ai_groups', [...ids]);
+          setSetting(db, 'ai_denied_groups', [...denied]);
+        });
+        out({ group, action });
+        break;
+      }
+      case 'mail': {
+        if(action==='account') {
+          live();
+          confirmed();
+          setSetting(db,'mail_expected_account',z.email().parse(options.account).toLowerCase());
+          out({mail_account_configured:true});
+        } else if(action==='import') {
+          confirmed();
+          if(!options.file || !isAbsolute(options.file)) throw new Error('ABSOLUTE_MAIL_MANIFEST_REQUIRED');
+          out(importSupplierMail(db,dirs,parse(readFileSync(options.file,'utf8').replace(/^\uFEFF/u,''))));
+        } else if(action==='list') {
+          const kind=z.enum(['rate_sheet','policy','promotion']).optional().parse(options.type);
+          out(listSupplierMail(db,{kind,term:options.term,limit:limited()}));
+        } else if(action==='scan') {
+          live();
+          const mode=options.mode ? z.enum(['today','next','custom']).parse(options.mode) : undefined;
+          const hours=number('hours',z.number().int().min(1).max(720));
+          const days=number('days',z.number().int().min(1).max(30));
+          const workBrowser=createWorkBrowser(dirs);
+          try {
+            out(await runGmailScan(db,dirs,workBrowser,{mode,hours,days}));
+          } finally {
+            await workBrowser.close().catch(()=>{});
+          }
+        } else throw new Error('UNKNOWN_MAIL_COMMAND');
+        break;
+      }
+      case 'messages': {
+        if (action !== 'list') throw new Error('UNKNOWN_MESSAGE_COMMAND');
+        out(messages(db, {
+          ...bounds(date('from'), date('through')), groupId: groupId(),
+          term: options.term ? cleanText.parse(options.term) : undefined,
+          kind: options.type ? messageKind.parse(options.type) : undefined, after: after(), limit: limited(),
+        }));
+        break;
+      }
+      case 'promotions': {
+        if (action === 'list') {
+          out(queryPromotions(db, { groupId: groupId(), property: options.property, location: options.location,
+            maxPrice: number('price', z.number().int().min(0).max(1e12)), currency: options.currency,
+            status: promotionStatus.optional().parse(options.status), archived: options.archived,
+            includeExpired: options['include-expired'],
+            after: after(), limit: limited() }));
+        } else if (action === 'import-weekly') {
+          confirmed();
+          if (!isAbsolute(options.file ?? '')) throw new Error('ABSOLUTE_REPORT_PATH_REQUIRED');
+          const input = readFileSync(options.file, 'utf8');
+          if (Buffer.byteLength(input) > 256 * 1024) throw new Error('REPORT_TOO_LARGE');
+          out({ saved: importWeeklyLocalOffers(db, parse(input)) });
+        } else if (action === 'weekly') {
+          out(weeklyLocalOffers(db, { through: date('through'), includeExpired: options['include-expired'], limit: limited() }));
+        } else if (action === 'history') out(promotionHistory(db, requireId('id')));
+        else if (action === 'review') out(reviewItems(db, { after: after(), limit: limited() }));
+        else if (action === 'archive-expired') {
+          confirmed();
+          const promotionId = requireId('id');
+          archiveExpiredPromotion(db, promotionId, requireId('version'));
+          out({ archived: promotionId });
+        } else if (action === 'restore-archived') {
+          confirmed();
+          const promotionId = requireId('id');
+          restoreArchivedPromotion(db, promotionId);
+          out({ restored: promotionId });
+        }
+        else if (action === 'verify') {
+          confirmed();
+          verifyPromotion(db, requireId('id'), requireId('version'));
+          out({ verified: requireId('id') });
+        } else throw new Error('UNKNOWN_PROMOTION_COMMAND');
+        break;
+      }
+      case 'report': {
+        const format = z.enum(['md','json','csv']).parse(options.format ?? 'md');
+        const from = date('from') ?? localDate();
+        const report = buildReport(db, { from, through: date('through'), groupId: groupId(),
+          property: options.property, location: options.location, maxRows: limited() });
+        if (options.save) out({ file: writeReport(dirs, report, format), coverage: report.coverage });
+        else process.stdout.write(renderReport(report, format));
+        break;
+      }
+      case 'ocr': out(await runOcr(db, dirs, requireId('id'), options.languages)); break;
+      case 'backup': out({ backup: await createBackup(db, dirs) }); break;
+      case 'mcp': await serve(db, dirs); break;
+      default: throw new Error('UNKNOWN_COMMAND');
+    }
+  } finally {
+    db.close();
+  }
+}
+
+run().catch(error => {
+  const publicCode = /^[A-Z][A-Z0-9_]{2,70}$/.test(error.message) ? error.message :
+    error instanceof z.ZodError ? 'INVALID_ARGUMENTS' : (error.code ?? 'DIMO_ERROR');
+  process.stderr.write(publicCode + '\n');
+  process.exitCode = 1;
+});

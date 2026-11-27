@@ -1,0 +1,429 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { dateWindow, fold, json, maxAttachment, now, parse, privateDirectory, sha256 } from './runtime.mjs';
+
+const migrations = [
+  `
+  CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE groups (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, supplier TEXT, metadata TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL CHECK(state IN ('active','paused','removed')),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_collected_at TEXT,
+    checkpoint TEXT, open_approved INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE messages (
+    id INTEGER PRIMARY KEY, group_id TEXT NOT NULL REFERENCES groups(id), source TEXT NOT NULL,
+    account_id TEXT NOT NULL, source_id TEXT, source_key TEXT NOT NULL,
+    sent_at TEXT, collected_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    sender TEXT, kind TEXT NOT NULL, body TEXT, body_search TEXT NOT NULL,
+    reply_id TEXT, edited INTEGER, recalled INTEGER, metadata TEXT NOT NULL,
+    content_hash TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+    processing_status TEXT NOT NULL DEFAULT 'pending', processed_at TEXT,
+    UNIQUE (source, account_id, group_id, source_key)
+  );
+  CREATE INDEX messages_group_date ON messages(group_id,sent_at,id);
+  CREATE INDEX messages_collected ON messages(collected_at);
+  CREATE INDEX messages_queue ON messages(processing_status,id);
+  CREATE TABLE message_versions (
+    message_id INTEGER NOT NULL REFERENCES messages(id), revision INTEGER NOT NULL,
+    snapshot TEXT NOT NULL, PRIMARY KEY (message_id, revision)
+  );
+  CREATE TABLE attachments (
+    id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL REFERENCES messages(id),
+    revision INTEGER NOT NULL, slot INTEGER NOT NULL, kind TEXT NOT NULL,
+    name TEXT, mime TEXT, bytes INTEGER, sha256 TEXT, download_status TEXT NOT NULL,
+    ocr_status TEXT NOT NULL DEFAULT 'pending', ocr_text TEXT,
+    UNIQUE(message_id, revision, slot)
+  );
+  CREATE TABLE collection_gaps (
+    id INTEGER PRIMARY KEY, group_id TEXT REFERENCES groups(id),
+    started_at TEXT NOT NULL, ended_at TEXT, reason TEXT NOT NULL
+  );
+  CREATE INDEX gaps_date ON collection_gaps(started_at,ended_at);
+  CREATE UNIQUE INDEX gaps_open ON collection_gaps(COALESCE(group_id,'')) WHERE ended_at IS NULL;
+  CREATE TABLE collection_errors (
+    id INTEGER PRIMARY KEY, group_id TEXT REFERENCES groups(id), occurred_at TEXT NOT NULL, code TEXT NOT NULL
+  );
+  CREATE INDEX collection_errors_date ON collection_errors(occurred_at);
+  CREATE TABLE processing_runs (
+    id TEXT PRIMARY KEY, started_at TEXT NOT NULL, expires_at TEXT NOT NULL, finished_at TEXT,
+    status TEXT NOT NULL, extractor TEXT, submission TEXT, summary TEXT
+  );
+  CREATE TABLE batch_messages (
+    run_id TEXT NOT NULL REFERENCES processing_runs(id), message_id INTEGER NOT NULL REFERENCES messages(id),
+    revision INTEGER NOT NULL, PRIMARY KEY(run_id,message_id)
+  );
+  CREATE INDEX batch_message_lookup ON batch_messages(message_id,run_id);
+  CREATE TABLE promotions (
+    id INTEGER PRIMARY KEY, group_id TEXT NOT NULL REFERENCES groups(id),
+    supplier TEXT, property TEXT, location TEXT, title TEXT, kind TEXT NOT NULL,
+    status TEXT NOT NULL, verification TEXT NOT NULL, confidence REAL,
+    conditions TEXT NOT NULL, booking_start TEXT, booking_end TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL,
+    source_order_at TEXT NOT NULL, source_order_id INTEGER NOT NULL
+  );
+  CREATE INDEX promotions_filters ON promotions(group_id,status,booking_end,id);
+  CREATE TABLE promotion_rates (
+    id INTEGER PRIMARY KEY, promotion_id INTEGER NOT NULL REFERENCES promotions(id),
+    room TEXT, price INTEGER, original_price INTEGER, currency TEXT, unit TEXT,
+    stay_start TEXT, stay_end TEXT, conditions TEXT NOT NULL
+  );
+  CREATE INDEX rates_promotion ON promotion_rates(promotion_id,price);
+  CREATE TABLE promotion_sources (
+    id INTEGER PRIMARY KEY, promotion_id INTEGER NOT NULL REFERENCES promotions(id),
+    message_id INTEGER NOT NULL REFERENCES messages(id), revision INTEGER NOT NULL,
+    attachment_id INTEGER REFERENCES attachments(id), excerpt TEXT NOT NULL
+  );
+  CREATE UNIQUE INDEX promotion_source_identity
+    ON promotion_sources(promotion_id,message_id,revision,COALESCE(attachment_id,0),excerpt);
+  CREATE TABLE promotion_versions (
+    promotion_id INTEGER NOT NULL REFERENCES promotions(id), version INTEGER NOT NULL,
+    recorded_at TEXT NOT NULL, run_id TEXT REFERENCES processing_runs(id),
+    change_type TEXT NOT NULL, snapshot TEXT NOT NULL,
+    PRIMARY KEY(promotion_id,version)
+  );
+  CREATE INDEX promotion_versions_date ON promotion_versions(recorded_at);
+  CREATE TABLE review_items (
+    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES processing_runs(id), message_id INTEGER,
+    promotion_id INTEGER REFERENCES promotions(id), reason TEXT NOT NULL,
+    proposal TEXT, created_at TEXT NOT NULL
+  );
+  `,
+  `
+  CREATE TABLE promotion_archives (
+    promotion_id INTEGER PRIMARY KEY REFERENCES promotions(id),
+    archived_at TEXT NOT NULL
+  );
+  `,
+  `
+  CREATE TABLE weekly_local_offers (
+    property TEXT NOT NULL,
+    location TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    discount_percent REAL NOT NULL CHECK(discount_percent > 0 AND discount_percent <= 100),
+    source_group TEXT NOT NULL,
+    source_local_time TEXT NOT NULL,
+    observed_status TEXT NOT NULL,
+    expires_on TEXT,
+    room_type TEXT,
+    property_reference TEXT NOT NULL,
+    scan_from TEXT NOT NULL,
+    scan_through TEXT NOT NULL,
+    PRIMARY KEY(property, basis, source_group, source_local_time)
+  );
+  `,
+  `
+  CREATE TABLE supplier_mail (
+    id INTEGER PRIMARY KEY, mailbox TEXT NOT NULL, message_key TEXT NOT NULL, sender TEXT NOT NULL,
+    subject TEXT NOT NULL, received_at TEXT NOT NULL, source_url TEXT,
+    UNIQUE(mailbox,message_key)
+  );
+  CREATE TABLE supplier_mail_files (
+    id INTEGER PRIMARY KEY, mail_id INTEGER NOT NULL REFERENCES supplier_mail(id), attachment_key TEXT NOT NULL,
+    name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, sha256 TEXT NOT NULL,
+    UNIQUE(mail_id,attachment_key)
+  );
+  CREATE TABLE supplier_mail_records (
+    id INTEGER PRIMARY KEY, mail_id INTEGER NOT NULL REFERENCES supplier_mail(id),
+    record_key TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('rate_sheet','promotion','policy')), payload TEXT NOT NULL,
+    UNIQUE(mail_id,record_key)
+  );
+  `,
+  `
+  ALTER TABLE supplier_mail_records ADD COLUMN created_at TEXT;
+  `,
+];
+
+export function openStore(dirs) {
+  privateDirectory(dirs.root);
+  const db = new DatabaseSync(dirs.db, { timeout: 5000 });
+  try {
+    db.exec('PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL');
+    transaction(db, () => {
+      const version = db.prepare('PRAGMA user_version').get().user_version;
+      if (version > migrations.length) throw new Error('DATABASE_VERSION_TOO_NEW');
+      for (let index = version; index < migrations.length; index++) {
+        db.exec(migrations[index]);
+        db.exec('PRAGMA user_version=' + (index + 1));
+      }
+      db.prepare('INSERT OR IGNORE INTO settings VALUES (?,?)').run('mode', json(dirs.mode));
+      if (setting(db, 'mode') !== dirs.mode) throw new Error('DATA_DIRECTORY_MODE_MISMATCH');
+    });
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+export function transaction(db, callback) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = callback();
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+export function setting(db, key, fallback = null) {
+  const row = db.prepare('SELECT value FROM settings WHERE key=?').get(key);
+  return row ? parse(row.value) : fallback;
+}
+
+export function setSetting(db, key, value) {
+  db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run(key, json(value));
+}
+
+export function groups(db, activeOnly = false) {
+  return db.prepare(`
+    SELECT g.id,g.name,g.supplier,g.metadata,g.state,g.created_at,g.updated_at,g.last_collected_at,
+      (SELECT COUNT(*) FROM messages m WHERE m.group_id=g.id) AS messages,
+      EXISTS(SELECT 1 FROM collection_gaps c WHERE c.group_id=g.id AND c.ended_at IS NULL) AS open_gap
+    FROM groups g WHERE ${activeOnly ? "g.state='active'" : "g.state!='removed'"} ORDER BY g.name,g.id
+  `).all().map(row => ({...row, metadata: parse(row.metadata)}));
+}
+
+export function addGroup(db, { id, name, supplier, metadata, openApproved }) {
+  const time = now();
+  db.prepare(`
+    INSERT INTO groups(id,name,supplier,metadata,state,created_at,updated_at,open_approved)
+    VALUES(?,?,?,?,'active',?,?,?)
+    ON CONFLICT(id) DO UPDATE SET name=excluded.name, supplier=excluded.supplier,
+      metadata=excluded.metadata, updated_at=excluded.updated_at, open_approved=excluded.open_approved,
+      state=CASE WHEN groups.state='removed' THEN 'paused' ELSE groups.state END
+  `).run(id, name, supplier ?? null, json(metadata ?? {}), time, time, Number(!!openApproved));
+}
+
+export function changeGroup(db, id, state) {
+  const time = now();
+  return transaction(db, () => {
+    const previous = db.prepare('SELECT state FROM groups WHERE id=?').get(id)?.state;
+    if (!previous || previous === 'removed') throw new Error('GROUP_NOT_AVAILABLE');
+    if (state === previous) return;
+    db.prepare("UPDATE groups SET state=?,updated_at=?,checkpoint=NULL WHERE id=?").run(state, time, id);
+    if (state !== 'active') beginGap(db, id, time, 'group_' + state);
+    else endGap(db, id, time);
+  });
+}
+
+export function beginGap(db, groupId, start, reason) {
+  db.prepare('INSERT OR IGNORE INTO collection_gaps(group_id,started_at,reason) VALUES(?,?,?)')
+    .run(groupId, start, reason);
+}
+
+export function endGap(db, groupId, end) {
+  db.prepare('UPDATE collection_gaps SET ended_at=MAX(started_at,?) WHERE group_id IS ? AND ended_at IS NULL')
+    .run(end, groupId);
+}
+
+export function readGaps(db, { from, until, groupId, after = 0, limit = 100 } = {}) {
+  return db.prepare(`SELECT id,group_id,started_at,ended_at,reason FROM collection_gaps c
+    WHERE id>? AND (? IS NULL OR COALESCE(ended_at,'9999')>=?) AND (? IS NULL OR started_at<?)
+    AND (? IS NULL OR group_id IS NULL OR group_id=?)
+    AND (group_id IS NULL OR EXISTS(SELECT 1 FROM groups g WHERE g.id=c.group_id AND g.state='active'))
+    ORDER BY id LIMIT ?`).all(after, from ?? null, from ?? null, until ?? null, until ?? null,
+      groupId ?? null, groupId ?? null, limit);
+}
+
+export function blobPath(dirs, hash) {
+  if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('INVALID_ATTACHMENT_HASH');
+  return join(dirs.attachments, hash);
+}
+
+export function saveBlob(dirs, bytes) {
+  const hash = sha256(bytes);
+  privateDirectory(dirs.attachments);
+  const target = blobPath(dirs, hash);
+  if (!existsSync(target)) {
+    const temp = target + '.' + randomUUID() + '.part';
+    try {
+      writeFileSync(temp, bytes, { mode: 0o600, flag: 'wx' });
+      renameSync(temp, target);
+    } finally {
+      rmSync(temp, { force: true });
+    }
+  }
+  return hash;
+}
+
+function attachmentRecord(dirs, item, slot) {
+  const stored = Buffer.isBuffer(item.bytes) && item.bytes.length > 0 && item.bytes.length <= maxAttachment;
+  return {
+    slot, kind: item.kind, name: item.name ?? null, mime: item.mime ?? null,
+    bytes: stored ? item.bytes.length : null, sha256: stored ? saveBlob(dirs, item.bytes) : null,
+    // "stored" always means the bytes are in the blob store; a cached description without bytes is resolved below.
+    download_status: stored ? 'stored' : item.downloadStatus === 'stored' ? 'unavailable' : (item.downloadStatus ?? 'unavailable'),
+  };
+}
+
+function storeEvent(db, dirs, groupId, event, collectedAt) {
+  if (event.groupId !== groupId || event.source !== (dirs.mode === 'mock' ? 'mock' : 'zalo-web')) {
+    throw new Error('MESSAGE_SCOPE_MISMATCH');
+  }
+  if (!event.sourceId && !event.occurrence) throw new Error('MESSAGE_ID_UNAVAILABLE');
+  const sourceKey = event.sourceId ? 'id:' + event.sourceId : 'occurrence:' + event.occurrence;
+  const previous = db.prepare(`SELECT id,revision,content_hash,metadata,sent_at FROM messages
+    WHERE source=? AND account_id=? AND group_id=? AND source_key=?`)
+    .get(event.source, event.accountId, groupId, sourceKey);
+  const observedAttachments = (event.attachments ?? []).map((item, slot) => attachmentRecord(dirs, item, slot));
+  const previousMetadata = previous ? parse(previous.metadata) : {};
+  const sameAttachments = previous && previousMetadata.attachment_version === event.metadata?.attachment_version;
+  const attachments = sameAttachments ? observedAttachments.map(item => {
+    if (item.download_status === 'stored' || event.recalled) return item;
+    const old = db.prepare(`SELECT kind,name,mime,bytes,sha256,download_status FROM attachments
+      WHERE message_id=? AND revision=? AND slot=?`).get(previous.id, previous.revision, item.slot);
+    if (old?.download_status === 'stored' && old.sha256 && old.kind === item.kind && old.name === item.name) {
+      return { slot: item.slot, ...old };
+    }
+    return item;
+  }) : observedAttachments;
+  const value = {
+    sentAt: event.sentAt ?? previous?.sent_at ?? null, sender: event.sender ?? null, kind: event.kind,
+    body: event.text ?? null, replyId: event.replyId ?? null, edited: event.edited ?? null,
+    recalled: event.recalled ?? null, metadata: {
+      ...(previousMetadata.historical_evidence ? { historical_evidence: true } : {}),
+      ...event.metadata,
+    }, attachments,
+  };
+  const snapshot = json(value);
+  const hash = sha256(snapshot);
+  if (previous?.content_hash === hash) return 0;
+  const revision = (previous?.revision ?? 0) + 1;
+  const bindings = [
+    value.sentAt, collectedAt, value.sender, value.kind, value.body, fold(value.body ?? ''),
+    value.replyId, value.edited === null ? null : Number(value.edited),
+    value.recalled === null ? null : Number(value.recalled), json(value.metadata), hash, revision,
+  ];
+  let id = previous?.id;
+  if (id) {
+    db.prepare(`UPDATE messages SET sent_at=?,updated_at=?,sender=?,kind=?,body=?,body_search=?,reply_id=?,
+      edited=?,recalled=?,metadata=?,content_hash=?,revision=?,processing_status='pending',processed_at=NULL WHERE id=?`)
+      .run(...bindings, id);
+  } else {
+    id = Number(db.prepare(`INSERT INTO messages(sent_at,updated_at,sender,kind,body,body_search,reply_id,
+      edited,recalled,metadata,content_hash,revision,group_id,source,account_id,source_id,source_key,collected_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(...bindings, groupId, event.source, event.accountId, event.sourceId ?? null, sourceKey, collectedAt).lastInsertRowid);
+  }
+  db.prepare('INSERT INTO message_versions VALUES (?,?,?)').run(id, revision, snapshot);
+  const insert = db.prepare(`INSERT INTO attachments(message_id,revision,slot,kind,name,mime,bytes,sha256,download_status)
+    VALUES (?,?,?,?,?,?,?,?,?)`);
+  for (const item of attachments) {
+    insert.run(id, revision, item.slot, item.kind, item.name, item.mime, item.bytes, item.sha256, item.download_status);
+  }
+  return 1;
+}
+
+export function ingest(db, dirs, group, result, collectedAt = now()) {
+  return transaction(db, () => {
+    const current = db.prepare('SELECT state,checkpoint,open_approved FROM groups WHERE id=?').get(group.id);
+    if (current?.state !== 'active' || current.checkpoint !== group.checkpoint ||
+      (dirs.mode === 'live' && !current.open_approved)) return 0;
+    if (result.gap) {
+      beginGap(db, group.id, group.last_collected_at ?? collectedAt, result.gap);
+      db.prepare('INSERT INTO collection_errors(group_id,occurred_at,code) VALUES(?,?,?)')
+        .run(group.id, collectedAt, result.gap);
+    }
+    let count = 0;
+    for (const event of result.events) {
+      if (event.accountId !== setting(db, 'account_id', dirs.mode === 'mock' ? 'synthetic' : null)) {
+        throw new Error('MESSAGE_ACCOUNT_MISMATCH');
+      }
+      count += storeEvent(db, dirs, group.id, event, collectedAt);
+    }
+    if (!result.preserveCollectionMark) {
+      db.prepare('UPDATE groups SET checkpoint=?,last_collected_at=? WHERE id=?')
+        .run(result.preserveCheckpoint ? current.checkpoint : json(result.checkpoint), collectedAt, group.id);
+      endGap(db, group.id, collectedAt);
+    }
+    return count;
+  });
+}
+
+export function importHistoricalEvidence(db, dirs, { groupId, day, sourceId, sentAt, text }) {
+  const [from, until] = dateWindow(day);
+  const timestamp = new Date(sentAt).toISOString();
+  if (dirs.mode !== 'live' || timestamp < from || timestamp >= until ||
+    !sourceId.endsWith('_' + groupId) || !text.trim() || text.length > 16000) {
+    throw new Error('HISTORICAL_EVIDENCE_SCOPE_MISMATCH');
+  }
+  return transaction(db, () => {
+    const group = db.prepare("SELECT open_approved FROM groups WHERE id=? AND state='active'").get(groupId);
+    const accountId = setting(db, 'account_id');
+    if (!group?.open_approved || !accountId) throw new Error('HISTORICAL_EVIDENCE_SCOPE_MISMATCH');
+    const lookup = db.prepare(`SELECT id,body FROM messages
+      WHERE source='zalo-web' AND account_id=? AND group_id=? AND source_key=?`);
+    const sourceKey = 'id:' + sourceId;
+    const existing = lookup.get(accountId, groupId, sourceKey);
+    if (existing) {
+      if (existing.body !== text) throw new Error('HISTORICAL_EVIDENCE_CHANGED');
+      return existing.id;
+    }
+    storeEvent(db, dirs, groupId, { source: 'zalo-web', accountId, groupId, sourceId,
+      sentAt: timestamp, kind: 'text', text, metadata: { historical_evidence: true } }, now());
+    return lookup.get(accountId, groupId, sourceKey).id;
+  });
+}
+
+const messageFields = `m.id,m.group_id,g.name AS group_name,g.supplier,m.source,m.source_id,m.sent_at,
+ m.collected_at,m.updated_at,m.kind,m.body,m.reply_id,m.edited,m.recalled,m.revision,m.processing_status`;
+
+export function messages(db, { groupId, from, until, kind, term, after = 0, limit = 50 } = {}) {
+  const lower = term ? fold(term) : null;
+  return db.prepare(`SELECT ${messageFields}
+    FROM messages m JOIN groups g ON m.group_id=g.id
+    WHERE g.state='active' AND m.id>? AND (? IS NULL OR m.group_id=?)
+      AND (? IS NULL OR m.kind=?) AND (? IS NULL OR m.sent_at>=?)
+      AND (? IS NULL OR m.sent_at<?) AND (? IS NULL OR instr(m.body_search,?)>0)
+    ORDER BY m.id LIMIT ?`).all(after, groupId ?? null, groupId ?? null, kind ?? null, kind ?? null,
+      from ?? null, from ?? null, until ?? null, until ?? null, lower, lower, limit);
+}
+
+export function messageById(db, id) {
+  return db.prepare(`SELECT ${messageFields} FROM messages m JOIN groups g ON g.id=m.group_id
+    WHERE m.id=? AND g.state='active'`).get(id);
+}
+
+export function messageRevision(db, id, revision) {
+  const message = messageById(db, id);
+  const row = message && db.prepare('SELECT snapshot FROM message_versions WHERE message_id=? AND revision=?')
+    .get(id, revision);
+  if (!row) throw new Error('MESSAGE_REVISION_NOT_AVAILABLE');
+  const { sender, metadata, attachments, ...value } = parse(row.snapshot);
+  return { id, group_id: message.group_id, revision, ...value };
+}
+
+export function messageContext(db, id, radius) {
+  const target = messageById(db, id);
+  if (!target) throw new Error('MESSAGE_NOT_AVAILABLE');
+  const query = `SELECT ${messageFields} FROM messages m JOIN groups g ON g.id=m.group_id
+    WHERE g.state='active' AND m.group_id=? AND m.id`;
+  const before = db.prepare(query + '<? ORDER BY m.id DESC LIMIT ?').all(target.group_id, id, radius);
+  const after = db.prepare(query + '>? ORDER BY m.id LIMIT ?').all(target.group_id, id, radius);
+  const reply = target.reply_id && db.prepare(query.replace(/m\.id$/, 'm.source_id') + '=?')
+    .get(target.group_id, target.reply_id);
+  return { target, reply: reply || null, nearby: [...before.reverse(), ...after] };
+}
+
+export function attachmentsFor(db, id, revision) {
+  if (!messageById(db, id)) throw new Error('MESSAGE_NOT_AVAILABLE');
+  return db.prepare(`SELECT a.id,a.message_id,a.revision,a.kind,a.name,a.mime,a.bytes,a.sha256,
+    a.download_status,a.ocr_status,substr(a.ocr_text,1,12000) AS ocr_text
+    FROM attachments a JOIN messages m ON m.id=a.message_id
+    WHERE m.id=? AND a.revision=COALESCE(?,m.revision) ORDER BY a.slot LIMIT 20`).all(id, revision ?? null);
+}
+
+export function loadAttachment(db, dirs, id) {
+  const row = db.prepare(`SELECT a.* FROM attachments a JOIN messages m ON m.id=a.message_id
+    JOIN groups g ON g.id=m.group_id WHERE g.state='active' AND a.id=? AND a.download_status='stored'`).get(id);
+  if (!row || row.bytes > maxAttachment) throw new Error('ATTACHMENT_NOT_AVAILABLE');
+  const bytes = readFileSync(blobPath(dirs, row.sha256));
+  if (bytes.length !== row.bytes || sha256(bytes) !== row.sha256) throw new Error('ATTACHMENT_INTEGRITY_ERROR');
+  return { row, bytes };
+}

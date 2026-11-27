@@ -1,0 +1,97 @@
+# DIMO Zalo Intelligence
+
+Hệ thống cục bộ thu thập và lưu tin nhắn từ nhóm được duyệt. Codex dùng MCP để đọc tin, chuẩn hóa chương trình khuyến mãi thành dữ liệu có nguồn và tạo báo cáo theo giờ Việt Nam.
+
+**Trạng thái** · Bộ lõi đã qua kiểm thử tổng hợp trên Windows. Collector nền hỗ trợ nhiều nhóm Zalo đã được duyệt. Xem phạm vi đang theo dõi trong dashboard và tiến độ kiểm thử trong [ROADMAP.md](ROADMAP.md).
+
+## Thiết lập lần đầu
+
+Bản clone tạo kho cục bộ trống. Cần Node.js 24.14 trở lên thuộc dòng 24.x và Google Chrome.
+
+```sh
+git clone https://github.com/EXHung/zl-dimo.git
+cd zl-dimo
+npm ci --ignore-scripts --no-fund
+```
+
+- **Zalo**. Chạy `node src/cli.mjs login --live --confirmed`, quét QR trong Chrome riêng rồi đóng cửa sổ. Thêm từng nhóm bạn đồng ý cho hệ thống đọc bằng `node src/cli.mjs groups enroll --live --name "Tên nhóm của bạn" --confirmed --approve-read`. Bước này thiết lập tài khoản Zalo và cấu hình Collector cho kho mới. Để bật quét nền, làm theo hướng dẫn live cho [Windows và macOS](docs/CROSS_PLATFORM.md).
+- **Gmail**. Chạy `node src/cli.mjs mail account --live --account you@example.com --confirmed` với địa chỉ của bạn. Chạy `node src/cli.mjs mail open --live` và tự đăng nhập trong Chrome riêng. Đóng cửa sổ Gmail DIMO, rồi xác minh bằng `node src/cli.mjs mail check --live`.
+- **Dashboard**. Chạy `node src/cli.mjs dashboard --live` và mở liên kết cục bộ được in trong Terminal. Giữ cửa sổ Terminal mở khi dùng dashboard.
+
+## Chạy thử
+
+Cần Node.js 24.14 trở lên thuộc nhánh 24.x. Kiểm thử headless cần Chrome. npm cài OCR cục bộ cùng dữ liệu tiếng Việt và tiếng Anh.
+
+```sh
+npm ci --ignore-scripts --no-fund
+node src/cli.mjs setup
+node src/cli.mjs groups add --id demo-hotel --name "Khach san Mau" --supplier "Nha cung cap Mau" --confirmed
+node src/cli.mjs collect --once --fixture tests/fixtures/mock-initial.json
+node src/cli.mjs collect --once --fixture tests/fixtures/mock-next.json
+node src/cli.mjs messages list --term "deluxe"
+node src/cli.mjs report --format md
+npm test
+```
+
+Lần thu đầu tiên đặt checkpoint theo tin cuối đang thấy. Lần thứ hai đọc tin mới trong nhóm demo đã chọn. Có thể dùng `--data-dir` với một thư mục tuyệt đối nằm ngoài repo để chạy thử độc lập.
+
+## Dashboard quản lý ưu đãi
+
+Chạy `node src/cli.mjs dashboard --live` để mở kho dữ liệu đã quét, hoặc bỏ `--live` để dùng kho thử nghiệm đã thiết lập. Mở liên kết riêng được in trong Terminal và giữ lệnh chạy trong lúc sử dụng. Dùng `Ctrl+C` để dừng dashboard. Liên kết chỉ hoạt động trên máy chạy lệnh.
+
+Tại **Ưu đãi phòng**, chọn hai ưu đãi của cùng một khách sạn từ hai nhà cung cấp để đối chiếu giá và điều kiện. Dùng **Xem nguồn** để đọc tin đã lưu và **Hết hạn** để quản lý mục lưu trữ. [Tài liệu giao diện](docs/ui/UI_REDESIGN_REPORT.md)
+
+Tại **Giá TA**, mở bảng giá đối tác, chính sách và kết quả đối chiếu theo từng cơ sở. Dùng **Thêm nguồn giá** để lưu link Google Sheets và các tên thường gặp. Trong lượt phân tích, AI tìm nguồn bằng `find_rate_sources`, đọc tab hiện hành và lưu kết quả bằng `save_rate_comparison`. Mỗi kết quả giữ giá hai bên, vùng ô và thời điểm tra cứu.
+
+Giá và ưu đãi nhận qua mail dùng chung dashboard. DIMO giữ bản gốc theo mã tệp và SHA-256, liên kết với email và bản ghi chuẩn hóa. Xem [quy trình nhập mail](prompts/SUPPLIER_MAIL_INTAKE.md).
+
+Shortcut **Dimo Travel** ở chế độ live và lệnh `node src/cli.mjs mail open --live` dùng chung profile Chrome công việc của DIMO. Đăng nhập Gmail công việc một lần trong cửa sổ đó. Profile nằm ở `work-browser-profile` trong kho live, tách khỏi Chrome cá nhân và profile Zalo của Collector.
+
+Bước đầu tiên của **Kiểm tra hệ thống** là **Môi trường máy**. Bước này kiểm tra các mục sau:
+
+- phiên bản Node.js và thư viện DIMO;
+- Google Chrome;
+- Codex CLI và Gemini (lệnh `agy`);
+- thư mục dữ liệu và dung lượng trống;
+- ở chế độ live: tác vụ quét nền Zalo và cấu hình Zalo Web.
+
+Phải có ít nhất một trong hai công cụ phân tích. Mục nào cài được bằng lệnh có nút **Cài**. Bấm nút sẽ hiện lệnh chính thức để xác nhận, rồi mở một cửa sổ PowerShell (Windows) hoặc Terminal (macOS) chạy lệnh đó:
+
+- Codex CLI: `npm install -g @openai/codex`.
+- Gemini trên Windows: `irm https://antigravity.google/cli/install.ps1 | iex`.
+- Gemini trên macOS: `curl -fsSL https://antigravity.google/cli/install.sh | bash`.
+- Thư viện DIMO: `npm ci --ignore-scripts --no-fund`.
+
+Cài xong, quay lại bấm **Thử lại**. DIMO tìm công cụ cả ở vị trí cài mặc định, nên không cần khởi động lại dashboard. Chỉ dữ liệu thật mới mở được cửa sổ cài đặt.
+
+Trong **Kiểm tra hệ thống**, bước **Đăng nhập Gmail** xác minh địa chỉ hộp thư đã cấu hình bằng giao diện Gmail trong Chrome DIMO. Có thể chạy riêng `node src/cli.mjs mail check --live`. Gmail lỗi vẫn có thể dùng luồng Zalo theo điều kiện kiểm tra Zalo và AI hiện có. Chỉ bắt đầu quét Gmail sau khi bước xác minh đúng hộp thư đã đạt.
+
+Dashboard mở mặc định ở **Thao tác** (mục đầu tiên). Khối **Thông báo ưu đãi hôm nay** ở đầu trang soạn sẵn tin về các ưu đãi Zalo và email DIMO lưu được trong ngày theo giờ Việt Nam, có nút **Sao chép thông báo**. Nếu hôm nay chưa quét, khối này nhắc quét trước. Nếu đã quét mà không có gì, nội dung là “Hôm nay không có ưu đãi mới.” Zalo chỉ nhận chữ thuần khi dán từ bên ngoài, nên tin dùng biểu tượng (🔔 🏨 💰 📅) và tiêu đề in hoa để nổi bật ở mọi nơi, kể cả điện thoại. Nút sao chép ghi kèm bản có định dạng theo cấu trúc rich text của chính Zalo (mỗi dòng một khối, chữ đậm, nghiêng, màu và cỡ chữ theo bảng của Zalo) để ô soạn tin Zalo có thể giữ màu khi dán; nếu không, bản chữ thuần có biểu tượng được dùng. Giờ quét, nguồn từng ưu đãi và tổng số chỉ hiển thị để đọc, không nằm trong nội dung sao chép.
+
+Lần đầu mở dashboard, sau màn hình Kiểm tra hệ thống, **hướng dẫn làm quen** tự hiện ngay trên giao diện thật. Trang được làm tối, từng khu vực lần lượt được chiếu sáng, có mũi tên và thẻ giải thích. Hướng dẫn gồm 11 bước, đi qua Thao tác, Ưu đãi phòng, Tin đã quét, Báo cáo và thanh đầu trang. Điều khiển được bằng chuột hoặc bàn phím: ← → chuyển bước, Enter chọn, Tab đi giữa các nút, Esc bỏ qua.
+
+Khi đã hoàn thành hoặc bỏ qua, hướng dẫn không tự hiện lại. Trạng thái lưu trong SQLite của kho, ở khóa `dashboard_tours` của bảng `settings`, nên vẫn giữ sau khi tắt và mở lại dashboard (mỗi lần mở dashboard dùng một cổng mới). Nút **Hướng dẫn** ở đầu trang mở lại phần giới thiệu, kèm hướng dẫn **Sao chép thông báo ưu đãi**.
+
+Nội dung các bước nằm trong `frontend/tours.mjs`. Để thêm bước, gắn `data-tour="tên"` cho phần tử cần chỉ, rồi thêm một mục `{ target, view, title, text }` vào danh sách. Muốn giới thiệu tính năng mới cho người đã xem hướng dẫn, tăng `version` của hướng dẫn và đặt `since` cho các bước mới; khi đó chỉ những bước này hiện lại.
+
+Tại **Thao tác**, **Quét nhóm** đọc danh sách hội thoại và mở hộp chọn nhóm mới. **Quét tin tất cả** đọc lịch sử Zalo Web còn mở được của các nhóm đang theo dõi và đã được duyệt. **Quét tin nhóm đã lưu** tiếp tục từ checkpoint. Các nút cần Collector đang chạy. Tiến độ và lỗi hiển thị trên trang. Khi quyền phân tích nhóm đủ, lượt quét tin có thể chạy Codex CLI cục bộ qua MCP sau khi lưu dữ liệu.
+
+Mở **Xem nhóm gặp lỗi** để dùng **Quét lại nhóm lỗi**. Lượt chạy lại giữ chế độ của lượt trước và bỏ các nhóm đã tạm dừng. Chấp thuận phân tích cho các nhóm đã duyệt theo dõi có thể lưu một lần bằng `node src/cli.mjs privacy approve-tracked-ai --live --confirmed`.
+
+Dùng `node src/cli.mjs groups exclude --live --name "Tên nhóm nội bộ" --confirmed` để loại nhóm khỏi danh sách gợi ý, thao tác quét trên dashboard và lần nhập kết quả quét tuần sau này. Dùng `groups unexclude` với các tùy chọn tương tự để gỡ loại trừ. Nếu nhóm đã được bật quét nền, dùng thêm `groups pause --live --id ID --confirmed`.
+
+**Quét tin tiếp** lưu tin từ giây liền sau thời điểm quét gần nhất của từng nhóm. Ví dụ, nhóm quét lúc `10:00:00` chỉ lưu thêm tin từ `10:00:01` trong lượt này.
+
+Khi phân tích qua MCP, Codex gọi `get_processing_reference` theo nhóm để tra kinh nghiệm tham khảo, bảng giá hợp tác và chính sách phòng. Quy trình và cách phân loại nằm trong [hướng dẫn phân tích](prompts/DAILY_EXTRACTION.md).
+
+## Cài đặt và vận hành
+
+- [Windows và macOS](docs/CROSS_PLATFORM.md)
+- [Collector, Zalo Web và PoC](docs/BROWSER_COLLECTOR.md)
+- [Chạy nền, tự khởi động và dừng](docs/BACKGROUND_SERVICE.md)
+- [MCP, phân tích và báo cáo](docs/DAILY_WORKFLOW.md)
+- [Dot và lịch chạy](docs/DOT_INTEGRATION.md)
+- [Backup và khôi phục](docs/BACKUP_RESTORE.md)
+- [Xử lý sự cố](docs/TROUBLESHOOTING.md)
+
+`node src/cli.mjs help` liệt kê các lệnh. Các lệnh mặc định dùng kho synthetic. `--live` chọn kho riêng. Hồ sơ nguồn, dữ liệu, ảnh, báo cáo và backup nằm ngoài Git.

@@ -1,0 +1,531 @@
+import { readFileSync } from 'node:fs';
+import { chromium } from 'playwright';
+import { z } from 'zod';
+import { fault, formatMessage, identifier, timestamp } from './collector.mjs';
+import { dateWindow, maxAttachment, parse, privateDirectory, sha256 } from './runtime.mjs';
+
+export const zaloUrl = 'https://chat.zalo.me/';
+const origin = new URL(zaloUrl).origin;
+const groupLabel = value => (value ?? '').normalize('NFKC').replace(/\s+/gu,' ').trim();
+const css = z.string().min(1).max(250);
+const attribute = z.string().regex(/^[a-zA-Z][a-zA-Z0-9:_-]{0,49}$/);
+const cdnOrigin = z.string().refine(value => {
+  try {
+    const url = new URL(value);
+    return url.origin === value && url.protocol === 'https:' &&
+      /\.(zalo\.me|zalo\.app|zaloapp\.com|zalo\.cloud|zadn\.vn)$/.test(url.hostname);
+  } catch { return false; }
+});
+
+export const webSelectors = z.strictObject({
+  ready: css,
+  restricted: css,
+  login: css,
+  disconnected: css.optional(),
+  account: css,
+  accountIdAttribute: attribute,
+  groupRow: css,
+  groupIdAttribute: attribute,
+  groupName: css,
+  messagePanel: css,
+  panelGroupIdAttribute: attribute.optional(),
+  zaloMessageIds: z.boolean().default(false),
+  activeGroup: css.optional(),
+  panelTitle: css.optional(),
+  messageRow: css,
+  messageIdAttribute: attribute,
+  time: css.optional(),
+  timeAttribute: attribute.optional(),
+  text: css.optional(),
+  edited: css.optional(),
+  recalled: css.optional(),
+  replyIdAttribute: attribute.optional(),
+  image: css.optional(),
+  document: css.optional(),
+  attachmentOrigins: z.array(cdnOrigin).max(8).default([]),
+}).refine(s => s.zaloMessageIds ? !!s.activeGroup && !!s.panelTitle && s.messageIdAttribute === 'data-qid'
+  : !!s.panelGroupIdAttribute, 'Group identity selectors are required');
+
+export function loadWebSelectors(dirs) {
+  try {
+    return webSelectors.parse(parse(readFileSync(dirs.config, 'utf8')));
+  } catch {
+    throw fault('WEB_SELECTORS_REQUIRED');
+  }
+}
+
+export function defaultWebSelectors() {
+  return webSelectors.parse(parse(readFileSync(new URL('../config/zalo-web.json', import.meta.url), 'utf8')));
+}
+
+export async function launchProfile(dirs, headless) {
+  privateDirectory(dirs.profile);
+  try {
+    return await chromium.launchPersistentContext(dirs.profile, {
+      channel: 'chrome', headless, acceptDownloads: false, timeout: 15000,
+    });
+  } catch {
+    throw fault('BROWSER_UNAVAILABLE');
+  }
+}
+
+async function loadHome(page) {
+  try {
+    await page.goto(zaloUrl, { waitUntil: 'commit', timeout: 25000 });
+  } catch {
+    throw fault(page.isClosed() ? 'BROWSER_CLOSED' : 'OFFLINE');
+  }
+}
+
+export async function interactiveLogin(dirs) {
+  const context = await launchProfile(dirs, false);
+  try {
+    const page = context.pages()[0] ?? await context.newPage();
+    const closed = Promise.race([
+      context.waitForEvent('close', { timeout: 0 }),
+      page.waitForEvent('close', { timeout: 0 }),
+    ]);
+    await loadHome(page);
+    process.stderr.write('Đăng nhập trong cửa sổ Chrome của DIMO rồi đóng cửa sổ để lưu phiên.\n');
+    await closed;
+  } finally {
+    await context.close();
+  }
+}
+
+export async function identifyGroup(dirs, s, label) {
+  const context = await launchProfile(dirs, true);
+  try {
+    const page = context.pages()[0] ?? await context.newPage();
+    await loadHome(page);
+    if (new URL(page.url()).origin !== origin) throw fault('LOGIN_REQUIRED');
+    const exact = page.getByText(label, { exact: true });
+    const group = page.locator(s.groupRow).filter({ has: exact });
+    await group.first().waitFor({ state: 'visible', timeout: 12000 }).catch(() => {});
+    if (new URL(page.url()).origin !== origin || await page.locator(s.login).first().isVisible()) {
+      throw fault('LOGIN_REQUIRED');
+    }
+    if (await page.locator(s.restricted).first().isVisible()) throw fault('ACCOUNT_RESTRICTED');
+    if (await group.count() !== 1) throw fault('GROUP_UNAVAILABLE');
+    const account = page.locator(s.account);
+    if (await account.count() !== 1) throw fault('ACCOUNT_MISMATCH');
+    const groupId = identifier.parse(await group.getAttribute(s.groupIdAttribute));
+    const accountId = identifier.parse(await account.getAttribute(s.accountIdAttribute));
+    return { groupId, accountId };
+  } finally { await context.close(); }
+}
+
+export class WebCollector {
+  constructor(dirs, config, accountId) {
+    this.dirs = dirs;
+    this.config = config;
+    this.accountId = accountId;
+    this.groupOffsets = new Map();
+  }
+
+  async connect() {
+    if (this.page?.isClosed()) throw fault('BROWSER_CLOSED');
+    if (this.page) return;
+    this.context = await launchProfile(this.dirs, true);
+    this.page = this.context.pages()[0] ?? await this.context.newPage();
+    await loadHome(this.page);
+  }
+
+  async ensureSession() {
+    await this.connect();
+    let url = new URL(this.page.url());
+    if (url.origin !== origin) {
+      if (url.protocol === 'https:' && ['id.zalo.me','account.zalo.me'].includes(url.hostname)) {
+        throw fault('LOGIN_REQUIRED');
+      }
+      throw fault('WEB_ORIGIN_UNEXPECTED');
+    }
+    const s = this.config;
+    const located = key => this.page.locator(s[key]).first();
+    const visible = key => s[key] ? located(key).isVisible() : false;
+    await this.page.waitForFunction(({ ready, restricted, login, disconnected }) => {
+      return [ready, restricted, login, disconnected].filter(Boolean)
+        .some(selector => document.querySelector(selector)?.getClientRects().length);
+    }, s, { timeout: 25000 }).catch(() => {});
+    url = new URL(this.page.url());
+    if (url.origin !== origin) {
+      if (url.protocol === 'https:' && ['id.zalo.me','account.zalo.me'].includes(url.hostname)) {
+        throw fault('LOGIN_REQUIRED');
+      }
+      throw fault('WEB_ORIGIN_UNEXPECTED');
+    }
+    if (await visible('restricted')) throw fault('ACCOUNT_RESTRICTED');
+    if (await visible('login')) throw fault('LOGIN_REQUIRED');
+    if (await visible('disconnected') || !(await this.page.evaluate(() => navigator.onLine))) throw fault('OFFLINE');
+    if (!(await visible('ready'))) {
+      if (s.zaloMessageIds && !(await this.page.locator('#sidebarNav .nav__tabs__zalo').isVisible())) {
+        throw fault('WEB_APP_NOT_READY');
+      }
+      throw fault('WEB_LAYOUT_CHANGED');
+    }
+    const identity = await located('account').getAttribute(s.accountIdAttribute, { timeout: 2000 })
+      .catch(() => null);
+    if (identity !== this.accountId) throw fault('ACCOUNT_MISMATCH');
+  }
+
+  // Fresh load of Zalo Web, used when several groups in a row cannot be opened: tells a lost or broken session
+  // apart from a few unreachable groups. Throws the session fault, or WEB_APP_NOT_READY when no chat list shows.
+  async probeSession() {
+    await this.close();
+    await this.ensureSession();
+    const { groupRow, login } = this.config;
+    await this.page.waitForFunction(({ groupRow, login }) => document.querySelector(login)?.getClientRects().length ||
+      [...document.querySelectorAll(groupRow)].some(row => row.getClientRects().length), { groupRow, login }, { timeout: 12000 })
+      .catch(() => {});
+    await this.ensureSession(); // again, for a login page or redirect that appears after the first paint
+    if (!(await this.catalogVisible()).length) throw fault('WEB_APP_NOT_READY');
+  }
+
+  async catalogVisible() {
+    const found = await this.page.locator(this.config.groupRow).evaluateAll((rows, s) => rows
+      .filter(row => row.getClientRects().length).slice(0, 200).map(row => ({
+        id: row.getAttribute(s.groupIdAttribute),
+        name: row.querySelector(s.groupName)?.textContent?.trim().slice(0, 250),
+      })), this.config);
+    return found.filter(row => identifier.safeParse(row.id).success && row.name);
+  }
+
+  async catalog({full=false,shouldRun=()=>true}={}) {
+    await this.ensureSession();
+    if(!full || !this.config.zaloMessageIds) return this.catalogVisible();
+    const rows=new Map();
+    let top=0, lastBottom=null;
+    for(let pass=0;pass<500;pass++) {
+      if(!shouldRun()) throw fault('SCAN_INTERRUPTED');
+      const bounds=await this.groupPage(top);
+      for(const row of await this.catalogVisible()) rows.set(row.id,row);
+      if(!bounds.view) throw fault('WEB_APP_NOT_READY');
+      if(bounds.top+bounds.view>=bounds.height-3) {
+        if(lastBottom===bounds.height) return [...rows.values()];
+        lastBottom=bounds.height;
+        continue;
+      }
+      top=bounds.top+Math.max(1,Math.floor(bounds.view*.72));
+    }
+    throw fault('SCAN_CATALOG_INCOMPLETE');
+  }
+
+  async groupPage(top) {
+    const s=this.config;
+    const bounds=await this.page.locator(s.ready).evaluate((list,nextTop)=>{
+      let container=list;
+      while(container.parentElement && !/^(auto|scroll)$/.test(getComputedStyle(container).overflowY)) container=container.parentElement;
+      container.scrollTop=nextTop;
+      return {top:container.scrollTop,height:container.scrollHeight,view:container.clientHeight};
+    },top);
+    await this.page.waitForTimeout(250);
+    const rows=await this.catalogVisible();
+    for(const row of rows) this.groupOffsets.set(row.id,bounds.top);
+    return bounds;
+  }
+
+  async locateGroup(id) {
+    const s = this.config;
+    const row = this.page.locator(s.groupRow).and(this.page.locator('[' + s.groupIdAttribute + '="' + id + '"]'));
+    if (await row.count() === 1 || !s.zaloMessageIds) return row;
+    if (this.groupOffsets.has(id)) {
+      await this.groupPage(this.groupOffsets.get(id));
+      if (await row.count() === 1) return row;
+    }
+    let top = 0;
+    for (let pass = 0; pass < 500; pass++) {
+      const bounds = await this.groupPage(top);
+      if (await row.count() === 1) return row;
+      if (!bounds.view || bounds.top + bounds.view >= bounds.height - 3) break;
+      top = bounds.top + Math.max(1, Math.floor(bounds.view * .72));
+    }
+    return row;
+  }
+
+  async history(group,{shouldRun,onRows,since}) {
+    const initial=await this.snapshot(group);
+    if(!this.config.zaloMessageIds) { await onRows(initial.rows); return {tail:initial.rows.at(-1)?.sourceId ?? null,complete:true}; }
+    if(!initial.rows.length) {
+      if(initial.webHistory?.limited) {
+        const cutoffMs=Date.parse(initial.webHistory.cutoffAt);
+        if(since!==undefined && Number.isFinite(cutoffMs) && since>=cutoffMs) {
+          await onRows([]);
+          return {tail:null,complete:true};
+        }
+        throw fault('GROUP_WEB_HISTORY_LIMIT');
+      }
+      throw fault('GROUP_HISTORY_NOT_VISIBLE');
+    }
+    const container=this.page.locator('#messageViewContainer');
+    const bottom=()=>container.evaluate(node=>{node.scrollTop=node.scrollHeight;});
+    const seen=new Set();
+    let complete=false, tail=null, previous='', stagnant=0;
+    try {
+      await bottom();
+      await this.page.waitForTimeout(400);
+      for(let pass=0;;pass++) {
+        if(!shouldRun()) throw fault('SCAN_INTERRUPTED');
+        const rows=await readVisible(this.page,this.config,group.id,this.searchedTitle);
+        if(pass===0) tail=rows.at(-1)?.sourceId ?? null;
+        const firstTime=[];
+        for(const row of rows) {
+          if(seen.has(row.sourceId)) continue;
+          seen.add(row.sourceId);
+          const sent=Number(/^\d{13}@(\d{13})_/.exec(row.sourceId)?.[1]);
+          firstTime.push({...row,sentAt:row.sentAt ?? (Number.isSafeInteger(sent) ? new Date(sent).toISOString() : null)});
+        }
+        await onRows(firstTime);
+        if(since!==undefined && firstTime.some(row=>Date.parse(row.sentAt)<since)) { complete=true; break; }
+        const shape=await container.evaluate(node=>({y:node.scrollTop,h:node.scrollHeight}));
+        const signature=JSON.stringify([shape,rows.map(row=>row.sourceId)]);
+        stagnant=signature===previous ? stagnant+1 : 0;
+        previous=signature;
+        if(stagnant>=4) { complete=shape.y<2; break; }
+        await container.evaluate(node=>{node.scrollTop=Math.max(0,node.scrollTop-Math.max(120,node.clientHeight*.75));});
+        await this.page.waitForTimeout(600);
+      }
+    } finally { await bottom().catch(()=>{}); }
+    return {tail,complete};
+  }
+
+  async openFromSearch(group) {
+    const s=this.config;
+    const search=this.page.locator('#contact-search-input');
+    const result=this.page.locator('[id="group-item-'+group.id+'"]');
+    if(!s.zaloMessageIds || !group.name || await search.count()!==1 || !await search.isVisible()) throw fault('GROUP_UNAVAILABLE');
+    try {
+      await search.fill(groupLabel(group.name));
+      await result.waitFor({state:'visible',timeout:4500});
+      const title=await result.locator(s.groupName).first().textContent({timeout:1000});
+      if(groupLabel(title)!==groupLabel(group.name) || new URL(this.page.url()).origin!==origin) throw fault('GROUP_UNAVAILABLE');
+      await result.click({timeout:3500});
+      return group.name;
+    } catch { throw fault('GROUP_UNAVAILABLE'); }
+    finally {
+      if(await search.isVisible().catch(()=>false)) await search.press('Escape').catch(()=>{});
+    }
+  }
+
+  async snapshot(group) {
+    if (!group.open_approved || !identifier.safeParse(group.id).success) throw fault('READ_APPROVAL_REQUIRED');
+    await this.ensureSession();
+    this.searchedTitle=null;
+    const s = this.config;
+    const row = await this.locateGroup(group.id);
+    if(await row.count()===1) {
+      const panelMatches = s.zaloMessageIds ? await row.locator(s.activeGroup).count() === 1
+        : await this.page.locator(s.messagePanel).count() === 1 &&
+          await this.page.locator(s.messagePanel).getAttribute(s.panelGroupIdAttribute,{timeout:2000})===group.id;
+      if(!panelMatches) {
+        try { await row.click({timeout:4000}); }
+        catch { this.searchedTitle=await this.openFromSearch(group); }
+      }
+    } else {
+      this.searchedTitle=await this.openFromSearch(group);
+    }
+    const check={s,id:group.id,origin,expectedTitle:this.searchedTitle,checkOnly:true};
+    try { await this.page.waitForFunction(browserSnapshot,check,{timeout:7000}); }
+    catch {
+      if(await this.page.evaluate(browserSnapshot,{...check,checkOnly:'empty'}).catch(()=>false)) {
+        throw fault('GROUP_HISTORY_NOT_VISIBLE');
+      }
+      throw fault('GROUP_ID_MISMATCH');
+    }
+    let cutoff=s.zaloMessageIds ? await this.page.evaluate(browserSnapshot,{...check,checkOnly:'cutoff'}).catch(()=>null) : null;
+    if(cutoff?.empty) {
+      await this.page.waitForFunction(({s})=>{
+        const panel=document.querySelector(s.messagePanel);
+        return !!panel && (panel.querySelectorAll('.chat-message').length>0 || panel.querySelectorAll('[data-qid]').length>0);
+      },{s},{timeout:1800}).catch(()=>{});
+      try { await this.page.waitForFunction(browserSnapshot,check,{timeout:3000}); }
+      catch {
+        if(await this.page.evaluate(browserSnapshot,{...check,checkOnly:'empty'}).catch(()=>false)) {
+          throw fault('GROUP_HISTORY_NOT_VISIBLE');
+        }
+        throw fault('GROUP_ID_MISMATCH');
+      }
+      cutoff=await this.page.evaluate(browserSnapshot,{...check,checkOnly:'cutoff'}).catch(()=>null);
+    }
+    if (s.zaloMessageIds && s.image) {
+      const photo = this.page.locator(s.messagePanel).locator('.card--group-photo__row__item').last();
+      if (await photo.count()) await photo.locator(s.image).first().waitFor({ state: 'attached', timeout: 1800 }).catch(() => {});
+    }
+    let rows=await readVisible(this.page, s, group.id, this.searchedTitle);
+    const savedTail=group.checkpoint ? (() => { try { return parse(group.checkpoint)?.tail ?? null; } catch { return null; } })() : null;
+    if(s.zaloMessageIds && rows.length && rows.length<80 && !cutoff?.limited && savedTail && !rows.some(item=>item.sourceId===savedTail)) {
+      await this.page.waitForFunction(browserSnapshot,{...check,checkOnly:'cutoff'},{timeout:2500}).catch(()=>{});
+      cutoff=await this.page.evaluate(browserSnapshot,{...check,checkOnly:'cutoff'}).catch(()=>null);
+      rows=await readVisible(this.page, s, group.id, this.searchedTitle);
+    }
+    let webHistory;
+    if(cutoff?.limited) {
+      let cutoffAt=null;
+      if(cutoff.cutoffDay) {
+        try {
+          const [start]=dateWindow(cutoff.cutoffDay);
+          if(Date.parse(start)<=Date.now()) cutoffAt=start;
+        } catch {}
+      }
+      webHistory={limited:true,cutoffAt};
+    }
+    return webHistory ? { rows, webHistory } : { rows };
+  }
+
+  async close() {
+    const context = this.context;
+    this.page = null;
+    this.context = null;
+    this.searchedTitle=null;
+    this.groupOffsets.clear();
+    if (context) await context.close();
+  }
+}
+
+function browserSnapshot({ s, id, origin, checkOnly, expectedTitle }) {
+  if (location.origin !== origin) return null;
+  const panels = document.querySelectorAll(s.messagePanel);
+  if (panels.length !== 1) return null;
+  const panel = panels[0];
+  if (!panel.getClientRects().length) return null;
+  const get = (row, selector) => selector ? row?.querySelector(selector) : null;
+  const visible = [...panel.querySelectorAll(s.messageRow)].filter(row => row.getClientRects().length).slice(-80);
+  const qid = /^(\d{13})@(\d{13})_\d{5,24}_([a-z]\d{8,24})$/;
+  if (s.zaloMessageIds) {
+    const selected = [...document.querySelectorAll(s.groupRow)].filter(row =>
+      row.getAttribute(s.groupIdAttribute) === id && get(row, s.activeGroup));
+    const label = value => value?.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+    const title = label(document.querySelector(s.panelTitle)?.textContent);
+    const reference=expectedTitle ?? (selected.length===1 ? get(selected[0],s.groupName)?.textContent : null);
+    if(!title || title!==label(reference)) return null;
+    const cutoffNodes=[...panel.querySelectorAll('.tds-bubble-info-ecard-web__container [id^="roll-msg-suggest-container-"]')]
+      .filter(node=>node.getClientRects().length);
+    if(cutoffNodes.some(node=>node.id!=='roll-msg-suggest-container-'+id)) return null;
+    const cutoffNode=cutoffNodes.length===1 && cutoffNodes[0].id==='roll-msg-suggest-container-'+id ? cutoffNodes[0] : null;
+    const chatMessages=[...panel.querySelectorAll('.chat-message')].filter(row=>row.getClientRects().length);
+    const emptyCutoff=!visible.length && !!cutoffNode && chatMessages.length===0 && panel.querySelectorAll('[data-qid]').length===0;
+    if(checkOnly==='empty') return visible.length===0;
+    if(checkOnly==='cutoff') {
+      if(!cutoffNode) return null;
+      const matched=cutoffNode.textContent?.match(/trước ngày\s+(\d{1,2})\/(\d{1,2})\/(\d{4})/u);
+      const cutoffDay=matched ? `${matched[3]}-${matched[2].padStart(2,'0')}-${matched[1].padStart(2,'0')}` : null;
+      return {limited:true,cutoffDay,empty:emptyCutoff};
+    }
+    if(visible.length) {
+      if(visible.some(row=>row.getAttribute(s.messageIdAttribute)?.match(qid)?.[3]!==id)) return null;
+    } else if(!emptyCutoff) return null;
+  } else if (panel.getAttribute(s.panelGroupIdAttribute) !== id) return null;
+  if (checkOnly) return true;
+  if (!visible.length) return [];
+  const clock = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  return visible.map(row => {
+      const time = get(row, s.time) || (s.zaloMessageIds ? get(row.closest('.chat-message'), s.time) : null);
+      const sourceId = row.getAttribute(s.messageIdAttribute);
+      let sentAt = time && s.timeAttribute ? time.getAttribute(s.timeAttribute) : null;
+      if (s.zaloMessageIds && !sentAt) {
+        const displayedClock = time?.textContent?.trim().match(/^\d{1,2}:\d{2}$/)?.[0]?.padStart(5, '0');
+        const candidateTimes = sourceId.match(qid).slice(1, 3).reverse().map(Number)
+          .filter(epoch => epoch >= Date.UTC(2015, 0, 1) && epoch <= Date.now() + 86400000);
+        const observed = displayedClock && candidateTimes
+          .map(value => new Date(value)).filter(value => clock.format(value) === displayedClock);
+        if (observed?.length && new Set(observed.map(value => Math.floor(+value / 60000))).size === 1) {
+          sentAt = observed[0].toISOString();
+        }
+      }
+      const text = get(row, s.text);
+      const recalled = s.recalled ? !!get(row, s.recalled) : null;
+      const images = s.image && !recalled ? [...row.querySelectorAll(s.image)].slice(0, 8).map(element => ({
+        kind: 'image', url: element.currentSrc || element.src || null, elementId: element.id || null,
+      })) : [];
+      if (s.zaloMessageIds && !recalled && !images.length && row.matches('.card--group-photo__row__item')) {
+        images.push({ kind: 'image', url: null, elementId: null });
+      }
+      const documents = s.document && !recalled ? [...row.querySelectorAll(s.document)]
+        .slice(0, 8 - images.length).map(element => ({
+          kind: 'document', name: element.textContent?.trim().slice(0, 250) || null,
+        })) : [];
+      return {
+        sourceId,
+        sentAt,
+        text: recalled || !text ? null : text.innerText.slice(0, 16000),
+        edited: s.edited ? !!get(row, s.edited) : null,
+        recalled,
+        replyId: s.replyIdAttribute ? row.getAttribute(s.replyIdAttribute) : null,
+        attachments: [...images, ...documents],
+      };
+  });
+}
+
+export async function readVisible(page, s, id, expectedTitle) {
+  const result = await page.evaluate(browserSnapshot, { s, id, origin, checkOnly: false, expectedTitle });
+  if (!result) throw fault('GROUP_ID_MISMATCH');
+  return result.map(({ attachments, ...row }) => {
+    const time = timestamp.safeParse(row.sentAt);
+    const hasDocument = attachments.some(item => item.kind === 'document');
+    const hasImage = attachments.some(item => item.kind === 'image');
+    const kind = (hasDocument && hasImage) || (attachments.length && row.text) ? 'mixed'
+      : hasDocument ? 'document' : hasImage ? 'image' : row.text ? 'text' : 'other';
+    const parsed = formatMessage.safeParse({ ...row, kind, sentAt: time.success ? time.data : null });
+    if (!parsed.success) throw fault('MESSAGE_ID_UNAVAILABLE');
+    const attachmentVersion = attachments.length ? sha256(JSON.stringify(attachments.map(({ url, ...item }) =>
+      ({ ...item, url: url?.startsWith('blob:') ? 'blob' : url?.split('?')[0], edited: row.edited })))) : undefined;
+    return { ...parsed.data, attachmentVersion, attachmentCount: attachments.length,
+      loadAttachments: (limit = 8) => Promise.all(attachments.map((item, index) => index < limit
+        ? readAttachment(page, s, item, id, row.sourceId) : { kind: item.kind, name: item.name })) };
+  });
+}
+
+async function readAttachment(page, config, item, groupId, sourceId) {
+  if (item.kind !== 'image' || (!item.url && !config.zaloMessageIds) || item.url?.length > 4000) {
+    return { kind: item.kind, name: item.name };
+  }
+  const image = await page.evaluate(async ({ url, origins, max, s, groupId, sourceId }) => {
+    const panel = document.querySelector(s.messagePanel);
+    if (location.origin !== origins[0] || !panel) return null;
+    if (s.zaloMessageIds) {
+      const row = [...panel.querySelectorAll(s.messageRow)].find(item =>
+        item.getClientRects().length && item.getAttribute(s.messageIdAttribute) === sourceId);
+      if (!sourceId.endsWith('_' + groupId) || !row) return null;
+      if (!url && s.image) {
+        const element = row.querySelector(s.image);
+        url = element?.currentSrc || element?.src;
+      }
+    } else if (panel.getAttribute(s.panelGroupIdAttribute) !== groupId) return null;
+    if (!url || url.length > 4000) return null;
+    const resolved = new URL(url, location.href);
+    const approvedBlob = resolved.protocol === 'blob:' && resolved.origin === origins[0];
+    if (!(approvedBlob || resolved.protocol === 'https:' && origins.includes(resolved.origin)) ||
+      resolved.username || resolved.password) return null;
+    try {
+      const response = await fetch(resolved.href, {
+        credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(5000),
+      });
+      const mime = response.headers.get('content-type')?.split(';')[0];
+      if (!response.ok || !/^image\/(png|jpeg|webp|gif)$/.test(mime) ||
+          Number(response.headers.get('content-length')) > max || !response.body) return null;
+      const reader = response.body.getReader();
+      const output = [];
+      let length = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        length += value.length;
+        if (length > max) {
+          await reader.cancel();
+          return null;
+        }
+        let binary = '';
+        for (const byte of value) binary += String.fromCharCode(byte);
+        output.push(btoa(binary));
+      }
+      return { mime, output };
+    } catch {
+      return null;
+    }
+  }, { url: item.url, origins: [origin, ...config.attachmentOrigins], max: maxAttachment,
+    s: config, groupId, sourceId });
+  return image ? {
+    kind: 'image', mime: image.mime, bytes: Buffer.concat(image.output.map(chunk => Buffer.from(chunk, 'base64'))),
+  } : { kind: 'image' };
+}

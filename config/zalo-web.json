@@ -1,0 +1,20 @@
+{
+  "ready": "#conversationList",
+  "restricted": "[role=\"alertdialog\"]",
+  "login": ".qrcode-login",
+  "account": "#sidebarNav .nav__tabs__zalo img[data-ava-uid]",
+  "accountIdAttribute": "data-ava-uid",
+  "groupRow": "#conversationList .msg-item[anim-data-id^=\"g\"]",
+  "groupIdAttribute": "anim-data-id",
+  "groupName": ".conv-item-title__name .truncate",
+  "messagePanel": "#messageViewScroll",
+  "zaloMessageIds": true,
+  "activeGroup": ".conv-item.selected",
+  "panelTitle": "#chatViewContainer .header-title",
+  "messageRow": ".chat-message .message-frame[data-qid], .chat-message .card--group-photo__row__item[data-qid], .chat-message .message-non-frame [data-qid]",
+  "messageIdAttribute": "data-qid",
+  "time": ".card-send-time__sendTime",
+  "text": ".text-message__container",
+  "image": "img.zimg-el",
+  "attachmentOrigins": []
+}

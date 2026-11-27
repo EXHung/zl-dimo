@@ -1,0 +1,12 @@
+{
+  "groups": {
+    "demo-hotel": [
+      {"sourceId":"baseline","sentAt":"2026-11-26T00:00:00Z","text":"Dữ liệu tổng hợp trước checkpoint"},
+      {"sourceId":"promo-1","sentAt":"2026-11-26T03:00:00Z","text":"Khách sạn Mẫu Phú Quốc, chương trình Mẫu tháng 12. Deluxe BB 1tr2 VND/phòng/đêm. Đặt đến 30/11/2026, lưu trú 01–15/12/2026."},
+      {"sourceId":"info-2","sentAt":"2026-11-26T03:05:00Z","text":"Cảm ơn cả nhà!"}
+    ],
+    "outside-group": [
+      {"sourceId":"outside-1","sentAt":"2026-11-26T03:05:00Z","text":"Nhóm synthetic nằm ngoài allowlist"}
+    ]
+  }
+}

@@ -1,0 +1,68 @@
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+
+export const project = fileURLToPath(new URL('../', import.meta.url));
+export const timeZone = 'Asia/Ho_Chi_Minh';
+export const now = () => new Date().toISOString();
+export const json = JSON.stringify;
+export const parse = JSON.parse;
+export const sha256 = value => createHash('sha256').update(value).digest('hex');
+export const maxAttachment = 8 * 1024 * 1024;
+
+function canonicalPath(path) {
+  if (existsSync(path)) return realpathSync(path);
+  const parent = dirname(path);
+  if (path === parent) return path;
+  return join(canonicalPath(parent), basename(path));
+}
+
+export function paths(mode, override) {
+  if (!['mock', 'live'].includes(mode)) throw new Error('INVALID_MODE');
+  const base = process.platform === 'win32'
+    ? join(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'), 'DIMO Zalo Intelligence')
+    : join(homedir(), 'Library', 'Application Support', 'DIMO Zalo Intelligence');
+  if (override && !isAbsolute(override)) throw new Error('ABSOLUTE_DATA_DIRECTORY_REQUIRED');
+  const root = canonicalPath(resolve(override || join(base, mode)));
+  const fromRepo = relative(realpathSync(project), root);
+  if (!fromRepo || (!isAbsolute(fromRepo) && fromRepo !== '..' && !fromRepo.startsWith('..' + sep))) {
+    throw new Error('RUNTIME_MUST_BE_OUTSIDE_PROJECT');
+  }
+  return {
+    mode, root, db: join(root, 'dimo.sqlite'), lock: join(root, 'collector.sqlite'),
+    attachments: join(root, 'attachments'), profile: join(root, 'browser-profile'),
+    reports: join(root, 'reports'), backups: join(root, 'backups'),
+    logs: join(root, 'logs'), config: join(root, 'web-selectors.json'),
+  };
+}
+
+export function privateDirectory(path) {
+  mkdirSync(path, { recursive: true, mode: 0o700 });
+}
+
+export function dateWindow(from, through = from) {
+  const localMidnight = date => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('INVALID_DATE');
+    const utc = new Date(date + 'T00:00:00.000Z');
+    if (!Number.isFinite(+utc) || utc.toISOString().slice(0, 10) !== date) throw new Error('INVALID_DATE');
+    return +utc - 7 * 3600000;
+  };
+  const start = localMidnight(from);
+  const last = localMidnight(through);
+  if (last < start || last - start > 366 * 86400000) throw new Error('INVALID_DATE_RANGE');
+  return [new Date(start).toISOString(), new Date(last + 86400000).toISOString()];
+}
+
+export function localDate(timestamp = new Date()) {
+  const parts = new Intl.DateTimeFormat('en', {
+    timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(timestamp);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return [values.year, values.month, values.day].join('-');
+}
+
+export function fold(value) {
+  return value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('đ', 'd');
+}

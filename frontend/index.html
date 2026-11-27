@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DIMO Travel – Sổ giá phòng</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/fonts/400.css">
+  <link rel="stylesheet" href="/fonts/500.css">
+  <link rel="stylesheet" href="/fonts/600.css">
+  <link rel="stylesheet" href="/fonts/700.css">
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/app.mjs" type="module"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Đến nội dung</a>
+  <div class="layout">
+    <header class="mast">
+      <span class="brand-mark" aria-hidden="true">D</span>
+      <div class="brand"><strong>DIMO TRAVEL</strong><span>Quản lý giá phòng</span></div>
+      <div class="mast-data">
+        <div class="mast-status" data-tour="system">
+          <span id="collector" class="badge info">Đang kết nối</span>
+          <button id="open-preflight" class="button outline" type="button">Kiểm tra hệ thống</button>
+          <button id="refresh" class="button secondary" type="button">Làm mới</button>
+        </div>
+        <div class="help" data-tour="help">
+          <button id="help-toggle" class="button outline" type="button" aria-expanded="false" aria-controls="help-menu">Hướng dẫn</button>
+          <div id="help-menu" class="help-menu" hidden>
+            <p class="help-menu-title">Hướng dẫn sử dụng</p>
+            <ul id="help-tours"></ul>
+          </div>
+        </div>
+      </div>
+    </header>
+    <aside class="rail">
+      <nav id="navigation" aria-label="Quản lý DIMO" data-tour="nav">
+        <button type="button" data-view="operations" aria-current="page"><span aria-hidden="true">▸</span> Thao tác</button>
+        <button type="button" data-view="offers"><span aria-hidden="true">▤</span> Ưu đãi phòng</button>
+        <button type="button" data-view="rates"><span aria-hidden="true">▦</span> Giá TA</button>
+        <button type="button" data-view="messages"><span aria-hidden="true">▱</span> Tin đã quét</button>
+        <button type="button" data-view="expired"><span aria-hidden="true">◷</span> Hết hạn</button>
+        <button type="button" data-view="groups"><span aria-hidden="true">▦</span> Nhóm &amp; lượt quét</button>
+        <button type="button" data-view="report"><span aria-hidden="true">≡</span> Báo cáo</button>
+      </nav>
+      <p id="sidebar-date" class="rail-date"></p>
+    </aside>
+    <main id="main" tabindex="-1">
+      <header class="screen-heading">
+        <div><h1 id="heading">Thao tác</h1><p id="subtitle">Quét Zalo, Gmail và sao chép thông báo ưu đãi trong ngày.</p></div>
+        <div id="page-action"></div>
+      </header>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <div id="content" aria-busy="true"><p class="empty">Đang tải dữ liệu cục bộ…</p></div>
+      <noscript><p class="notice error">Cần bật JavaScript để mở sổ giá.</p></noscript>
+    </main>
+  </div>
+  <section id="preflight-screen" class="preflight-screen" aria-label="Kiểm tra hệ thống trước khi vào Dimo Travel" hidden>
+    <div class="preflight-card">
+      <div class="preflight-hero">
+        <div id="preflight-mascot" class="preflight-mascot" data-mood="checking" aria-hidden="true">
+          <div class="mascot-ring"></div>
+          <div class="mascot-body">
+            <span class="mascot-handle"></span>
+            <span class="mascot-face"><i></i><i></i></span>
+            <span class="mascot-smile"></span>
+          </div>
+          <span class="mascot-spark s1">✦</span>
+          <span class="mascot-spark s2">✦</span>
+          <span class="mascot-spark s3">•</span>
+        </div>
+        <div class="preflight-heading">
+          <span class="badge info">Dimo Travel</span>
+          <h1 id="preflight-title">Đang kiểm tra hệ thống</h1>
+          <p id="preflight-caption" class="preflight-caption" role="status">Đang chuẩn bị khởi chạy các bước kiểm tra…</p>
+        </div>
+      </div>
+      <ol id="preflight-steps" class="preflight-steps"></ol>
+      <p id="preflight-rule" class="subtle preflight-rule"></p>
+      <div class="preflight-actions">
+        <button id="preflight-skip" type="button" class="button secondary" disabled>Bỏ qua</button>
+        <button id="preflight-retry" type="button" class="button" hidden>Thử lại</button>
+        <button id="preflight-zalo-login" type="button" class="button outline" hidden>Mở đăng nhập Zalo</button>
+        <button id="preflight-gmail-login" type="button" class="button outline" hidden>Mở Gmail DIMO</button>
+        <button id="preflight-readonly" type="button" class="button outline" hidden>Chỉ xem dữ liệu đã lưu</button>
+      </div>
+    </div>
+  </section>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <div class="panel-head"><h2 id="confirm-title">Xác nhận thao tác</h2></div>
+    <p id="confirm-text"></p>
+    <form method="dialog" class="actions">
+      <button class="button outline" value="cancel" autofocus>Quay lại</button>
+      <button id="confirm-button" class="button" value="confirm">Xác nhận</button>
+    </form>
+  </dialog>
+  <dialog id="scan-groups-dialog" aria-labelledby="scan-groups-title">
+    <div class="panel-head"><h2 id="scan-groups-title">Nhóm chưa theo dõi</h2></div>
+    <form id="scan-groups-form">
+      <p>Chọn nhóm cho phép hệ thống mở và đọc định kỳ. Mở nhóm có thể đổi trạng thái đã đọc.</p>
+      <div id="scan-groups-options"></div>
+      <div class="actions"><button id="scan-groups-cancel" class="button outline" type="button">Đóng</button>
+        <button id="scan-groups-add" class="button" type="submit" disabled>Thêm nhóm đã chọn</button></div>
+    </form>
+  </dialog>
+  <dialog id="mail-custom-scan-dialog" aria-labelledby="mail-custom-scan-title">
+    <div class="panel-head"><h2 id="mail-custom-scan-title">Quét Gmail tùy chỉnh</h2></div>
+    <form id="mail-custom-scan-form">
+      <p class="subtle">Quét ngược từ hiện tại, tối đa 30 ngày (720 giờ).</p>
+      <div class="mail-presets" role="group" aria-label="Chọn nhanh khoảng quét">
+        <button type="button" class="button outline" data-mail-preset="hours:6">6 giờ</button>
+        <button type="button" class="button outline" data-mail-preset="hours:24">24 giờ</button>
+        <button type="button" class="button outline" data-mail-preset="days:7">7 ngày</button>
+        <button type="button" class="button outline" data-mail-preset="days:14">14 ngày</button>
+        <button type="button" class="button outline" data-mail-preset="days:30">30 ngày (tối đa)</button>
+      </div>
+      <div class="mail-custom-grid">
+        <label>Đơn vị
+          <select id="mail-custom-unit" name="unit">
+            <option value="hours">Giờ (tối đa 720)</option>
+            <option value="days" selected>Ngày (tối đa 30)</option>
+          </select>
+        </label>
+        <label>Số lượng
+          <input id="mail-custom-value" name="value" type="number" min="1" max="30" step="1" value="7" required>
+        </label>
+      </div>
+      <p id="mail-custom-warning" class="notice info" role="status"></p>
+      <label id="mail-custom-ack-wrap" class="mail-custom-ack" hidden>
+        <input id="mail-custom-ack" type="checkbox">
+        <span>Tôi hiểu lượt quét dài này tiêu tốn một lượng token rất lớn và vẫn muốn tiếp tục.</span>
+      </label>
+      <div class="actions">
+        <button id="mail-custom-cancel" class="button outline" type="button">Hủy</button>
+        <button id="mail-custom-submit" class="button" type="submit">Bắt đầu quét</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
