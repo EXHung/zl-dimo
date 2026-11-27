@@ -10,6 +10,13 @@ Yêu cầu Node.js 24.14+ thuộc dòng 24.x và npm. Chrome bản desktop cần
 
 ## Windows
 
+Mở PowerShell, tải mã nguồn và chuyển vào thư mục dự án.
+
+```powershell
+git clone https://github.com/EXHung/zl-dimo.git
+cd zl-dimo
+```
+
 ```powershell
 ./deploy/windows/install.ps1
 ./deploy/windows/install.ps1 -RegisterMcp
@@ -22,6 +29,13 @@ Các dòng trên có thể chọn theo nhu cầu. Thao tác cùng lúc có thể
 Sau khi [thiết lập tài khoản và nhóm](../README.md#thiết-lập-lần-đầu), cài và bật dịch vụ live bằng `./deploy/windows/install.ps1 -Live -InstallTask` và `./deploy/windows/start.ps1 -Live`.
 
 ## macOS
+
+Mở Terminal, tải mã nguồn và chuyển vào thư mục dự án.
+
+```sh
+git clone https://github.com/EXHung/zl-dimo.git
+cd zl-dimo
+```
 
 ```sh
 bash deploy/macos/install.sh
