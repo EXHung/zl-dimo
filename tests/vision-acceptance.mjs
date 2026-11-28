@@ -3,8 +3,8 @@
 //   node tests/vision-acceptance.mjs setup                 create the synthetic live-mode store
 //   node tests/vision-acceptance.mjs shortcut BASE         create the DIMO shortcut for that store inside BASE
 //   node tests/vision-acceptance.mjs add-waiting BASE     add one more image message left waiting by Gemini (restart test)
-//   node tests/vision-acceptance.mjs check BASE [ENGINE] [IMAGE_PRICE]  verify the store and the Codex image pass.
-//                                                                      For codex, pass imagePrice printed by setup.
+//   node tests/vision-acceptance.mjs check-image BASE IMAGE_PRICE  verify the Codex price against imagePrice printed by setup
+//   node tests/vision-acceptance.mjs check BASE [ENGINE]           verify the store after the analysis and the Codex image pass
 //   node tests/vision-acceptance.mjs cleanup BASE          stop what the run started and remove BASE
 // Between "shortcut" and "check": open the shortcut, choose Gemini, run
 //   node src/cli.mjs analyze --live --data-dir "BASE/store"
@@ -102,7 +102,24 @@ function shortcut(base) {
   out({ shortcut: result.trim(), open: 'open "' + result.trim() + '"' });
 }
 
-function check(base, engine = 'gemini', imagePrice) {
+function checkImage(base, imagePrice) {
+  const db = openStore(store(base));
+  try {
+    const image = db.prepare(`SELECT m.id AS message_id, a.id AS attachment_id, r.submission
+      FROM messages m JOIN attachments a ON a.message_id=m.id
+      JOIN batch_messages b ON b.message_id=m.id JOIN processing_runs r ON b.run_id=r.id
+      WHERE m.source_id='vision-3' AND a.kind='image' AND r.extractor='codex' AND r.queue='pending' AND r.status='complete'`).get();
+    assert.ok(image, 'Codex completed an analysis batch containing the picture');
+    const proposals = JSON.parse(image.submission).promotions.filter(item => item.sources.some(source =>
+      source.message_id === image.message_id && source.attachment_id === image.attachment_id));
+    const rate = proposals.flatMap(item => item.fields.rates ?? []).find(item =>
+      /villa sen/iu.test(item.room ?? '') && item.price === imagePrice && item.currency === 'VND');
+    assert.ok(rate, 'Codex must submit the exact price shown only in the original image and cite that image');
+    out({ sourceId: 'vision-3', room: rate.room, price: rate.price, currency: rate.currency });
+  } finally { db.close(); }
+}
+
+function check(base, engine = 'gemini') {
   const dirs = store(base);
   const db = openStore(dirs);
   try {
@@ -137,19 +154,6 @@ function check(base, engine = 'gemini', imagePrice) {
     if (engine === 'gemini') assert.equal(model?.provider, 'gemini', 'Gemini stays the saved choice');
     else assert.notEqual(model?.provider, 'gemini', 'no Gemini choice where Gemini is locked');
     assert.deepEqual(leftovers, []);
-    if (engine === 'codex') {
-      const image = db.prepare(`SELECT m.id AS message_id, a.id AS attachment_id, r.submission
-        FROM messages m JOIN attachments a ON a.message_id=m.id
-        JOIN batch_messages b ON b.message_id=m.id JOIN processing_runs r ON b.run_id=r.id
-        WHERE m.source_id='vision-3' AND a.kind='image' AND r.extractor='codex' AND r.queue='pending' AND r.status='complete'`).get();
-      assert.ok(image, 'Codex completed an analysis batch containing the picture');
-      const proposals = JSON.parse(image.submission).promotions.filter(item => item.sources.some(source =>
-        source.message_id === image.message_id && source.attachment_id === image.attachment_id));
-      const rate = proposals.flatMap(item => item.fields.rates ?? []).find(item =>
-        /villa sen/iu.test(item.room ?? '') && item.price === imagePrice && item.currency === 'VND');
-      assert.ok(rate, 'Codex must submit the exact price shown only in the original image and cite that image');
-      report.imageEvidence = { sourceId: 'vision-3', room: rate.room, price: rate.price, currency: rate.currency };
-    }
     out(report);
     process.stdout.write('vision acceptance check passed\n');
   } finally { db.close(); }
@@ -180,6 +184,7 @@ function cleanup(base) {
 if (command === 'setup') await setup();
 else if (command === 'shortcut' && baseArg) shortcut(baseArg);
 else if (command === 'add-waiting' && baseArg) await addWaiting(baseArg);
-else if (command === 'check' && baseArg) check(baseArg, process.argv[4] ?? 'gemini', Number(process.argv[5]));
+else if (command === 'check-image' && baseArg) checkImage(baseArg, Number(process.argv[4]));
+else if (command === 'check' && baseArg) check(baseArg, process.argv[4] ?? 'gemini');
 else if (command === 'cleanup' && baseArg) cleanup(baseArg);
-else { process.stderr.write('usage: node tests/vision-acceptance.mjs setup | shortcut BASE | add-waiting BASE | check BASE [ENGINE] [IMAGE_PRICE] | cleanup BASE\n'); process.exitCode = 2; }
+else { process.stderr.write('usage: node tests/vision-acceptance.mjs setup | shortcut BASE | add-waiting BASE | check-image BASE IMAGE_PRICE | check BASE [ENGINE] | cleanup BASE\n'); process.exitCode = 2; }

@@ -783,9 +783,11 @@ function codexModelsMarkup(codex, { open = false } = {}) {
   const summaryLine = '<div class="model-summary"><p>Model đang dùng khi phân tích: ' +
     badge(info.selected ? 'active' : 'info', activeLabel) +
     (info.scannedAt ? ' <span class="subtle">· Quét lúc ' + escape(at(info.scannedAt)) + '</span>' : '') + '</p>' +
-    '<div class="actions">' + button('Quét model', 'scan-codex-models', 'secondary', 'id="scan-codex-models"') + '</div></div>';
+    '<div class="actions">' + button('Quét model', 'scan-codex-models', 'secondary', 'id="scan-codex-models"') + '</div></div>' +
+    (locked ? '<p class="subtle" data-gemini-locked>Gemini (lệnh agy) tạm khóa trên macOS. Phân tích và lượt đọc ảnh trên máy này dùng Codex.</p>' : '');
   if (!models.length) {
-    return summaryLine + '<p class="subtle">Chưa có danh sách model. Bấm Quét model để lấy danh sách model Gemini và Codex hiện có trên máy.</p>';
+    return summaryLine + '<p class="subtle">Chưa có danh sách model. Bấm Quét model để lấy danh sách model ' +
+      (locked ? 'Codex' : 'Gemini và Codex') + ' hiện có trên máy.</p>';
   }
   const renderOption = item => {
     const disabled = locked && item.provider === 'gemini';
@@ -808,7 +810,6 @@ function codexModelsMarkup(codex, { open = false } = {}) {
     defaultOption,
     geminiModels.length ? '<div class="model-group"><h3 class="model-group-title">Gemini (' + geminiModels.length + ')' +
       (locked ? ' · Tạm khóa trên macOS' : '') + '</h3>' +
-      (locked ? '<p class="subtle" data-gemini-locked>Gemini (lệnh agy) tạm khóa trên macOS. Phân tích và lượt đọc ảnh trên máy này dùng Codex.</p>' : '') +
       '<div class="model-list">' + geminiModels.map(renderOption).join('') + '</div></div>' : '',
     codexModels.length ? '<div class="model-group"><h3 class="model-group-title">Codex (' + codexModels.length + ')</h3><div class="model-list">' +
       codexModels.map(renderOption).join('') + '</div></div>' : '',

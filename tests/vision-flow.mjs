@@ -201,9 +201,10 @@ try {
     }
     assert.equal(result.outcome, 'processed');
     assert.equal(result.image.waiting, 0);
+    const imageEvidence = json(['check-image', base, String(imagePrice)]);
     // A store prepared where Gemini runs can still hold messages waiting for an image reader.
     json(['add-waiting', base]);
-    return { outcome: result.outcome, pending: result.pending, deferredForImagePass: 1 };
+    return { outcome: result.outcome, pending: result.pending, imageEvidence, deferredForImagePass: 1 };
   });
   const continueWithCodex = async ({ doubleClick = false } = {}) => {
     const control = page.getByRole('button', { name: 'Tiếp tục bằng Codex' });
@@ -258,13 +259,8 @@ try {
     return { childProcesses: started.length, resumed: await completedPass(page, dataDir, resumed.id) };
   });
   await step('store check', () => {
-    const output = execFileSync(process.execPath, [helper, 'check', base, engine, String(imagePrice)], { encoding: 'utf8' });
-    const marker = 'vision acceptance check passed';
+    const output = execFileSync(process.execPath, [helper, 'check', base, engine], { encoding: 'utf8' });
     assert.match(output, /vision acceptance check passed/u);
-    if (engine === 'codex') {
-      const { imageEvidence } = JSON.parse(output.slice(0, output.lastIndexOf(marker)));
-      return { imageEvidence };
-    }
   });
 } catch {
   process.exitCode = 1;
