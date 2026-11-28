@@ -102,7 +102,7 @@ Có thể chọn model phân tích Codex hoặc Gemini trong dashboard. Trên ma
 
 DIMO tìm Codex CLI theo thứ tự: đường dẫn đã lưu, `PATH`, gói npm, rồi bản đi kèm ứng dụng Codex desktop (Windows: gói Store, tra tên gói trong registry của người dùng; macOS: Homebrew và `Codex.app`, vì ứng dụng mở từ Finder hoặc LaunchAgent không có `PATH` của Terminal).
 
-`node src/cli.mjs analyze --live` chạy cùng bước phân tích mà lượt quét gọi sau khi lưu tin, với model đã chọn. `node tests/vision-acceptance.mjs` dựng kho tổng hợp và kiểm tra luồng Gemini → Tiếp tục bằng Codex trên Windows và macOS (xem ROADMAP, mục AI-VISION).
+`node src/cli.mjs analyze --live` chạy cùng bước phân tích mà lượt quét gọi sau khi lưu tin, với model đã chọn. `node tests/vision-acceptance.mjs` dựng kho tổng hợp cho luồng Gemini → Tiếp tục bằng Codex trên Windows và luồng chỉ Codex trên Windows hoặc macOS.
 
 `node tests/vision-flow.mjs` tự chạy trọn luồng đó trên dữ liệu tổng hợp:
 - mở shortcut và Kiểm tra hệ thống;
@@ -116,7 +116,7 @@ Lệnh này dùng quota model thật. `DIMO_FLOW_ENGINE=gemini` là mặc địn
 Mở [workflow nghiệm thu macOS](https://github.com/EXHung/zl-dimo/actions/workflows/macos-acceptance.yml) và bấm **Run workflow**. Workflow chạy trên runner macOS của GitHub:
 - bộ test Chrome, có kiểm tra khóa Gemini;
 - `codex-smoke`;
-- `vision-flow` chế độ Codex, gồm phân tích chạy từ một LaunchAgent tạm.
+- `vision-flow` chế độ Codex, gồm phân tích chạy từ một LaunchAgent tạm và đối chiếu giá Codex đọc được với giá chỉ có trong ảnh mẫu.
 
 Phần có AI cần secret `OPENAI_API_KEY` trong [Actions secrets](https://github.com/EXHung/zl-dimo/settings/secrets/actions). Trên runner, Codex CLI đăng nhập bằng khóa API này; trên máy người dùng, Codex CLI dùng phiên đăng nhập sẵn có. Workflow không cài agy.
 
