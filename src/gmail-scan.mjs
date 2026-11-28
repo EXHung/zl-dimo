@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,7 +8,7 @@ import { setting, setSetting } from './database.mjs';
 export { readLastMailScanMark };
 import { rateSources, saveRateSource } from './rate-sources.mjs';
 import { fold, now, sha256 } from './runtime.mjs';
-import { importSupplierMail, mailFileTypes, mailLastMarkKey, mailScanKey, readLastMailScanMark } from './supplier-mail.mjs';
+import { importSupplierMail, mailFileTypes, mailImageTypes, mailLastMarkKey, mailScanKey, readLastMailScanMark } from './supplier-mail.mjs';
 import { verifyGmailIdentity } from './work-browser.mjs';
 
 const vnOffsetMs = 7 * 60 * 60 * 1000;
@@ -38,7 +38,12 @@ export function mailScanLabel(spec = {}) {
   return `Quét tùy chỉnh (${value} ${unit === 'days' ? 'ngày' : 'giờ'})`;
 }
 const extMime = mailFileTypes;
-const supportedDocExt = new Set(Object.keys(extMime));
+// Documents are kept from any relevant mail; images only inside DIMO price-request threads, where they are rate tables.
+const supportedDocExt = new Set(Object.keys(extMime).filter(ext => !mailImageTypes.has(ext)));
+const keptExt = (name, priceRequest) => {
+  const ext = extname(name ?? '').toLowerCase();
+  return supportedDocExt.has(ext) || (priceRequest && mailImageTypes.has(ext));
+};
 const englishMonths = {
   jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
   may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
@@ -184,6 +189,15 @@ const ignoredDomains = [
   'googlemail.com', 'mailer-daemon', 'noreply.github.com',
 ];
 
+// Price requests DIMO sends to partners, usually "Dimo travel - <tên> - Xin giá lữ hành" or "... - Xin giá đoàn".
+// The partner's answer arrives in the same thread, so replies in these threads are read as quotes.
+export function isPriceRequestSubject(subject) {
+  const text = fold(String(subject ?? '')).replace(/^(?:(?:re|fw|fwd|tl|tr|aw)\s*:\s*)+/u, '');
+  return /\bdimo\b/u.test(text) && /\bxin (?:bao )?gia\b/u.test(text);
+}
+
+const priceFigure = /\d{1,3}(?:[.,]\d{3})+|\b\d+(?:[.,]\d+)?\s*(?:k|tr|trieu|vnd|vnđ|usd|đ|d)\b|\b(?:vnd|usd|net|gia|rate)\b[^\n]{0,24}\d{3,}/u;
+
 export function classifyEmailMessage(msg) {
   const sender = String(msg.senderEmail ?? '').toLowerCase();
   const domain = sender.includes('@') ? sender.split('@').at(-1) : '';
@@ -198,7 +212,17 @@ export function classifyEmailMessage(msg) {
   if (ignoredDomains.some(d => domain === d || domain.endsWith('.' + d))) {
     return { relevant: false, category: 'non_travel', reason: 'Thư hệ thống / dịch vụ ngoài mảng khách sạn' };
   }
-  const hasHotelRateSignal = /\b(hotel|resort|villa|suites?|khach san|khu nghi duong|contract rate|rate sheet|bang gia|gia ta|gia lu hanh|khuyen mai|uu dai|ctkm|hang phong|luu tru|check-in|check-out|booking period|stay period|danh muc san pham|vinpearl|altara|hyatt|fusion|traveloka|trani|ihg|voco|anamandara)\b/u.test(combined);
+  if (isPriceRequestSubject(msg.subject)) {
+    const body = fold(String(msg.bodyText ?? '').slice(0, 8000));
+    if ((msg.attachments ?? []).some(a => keptExt(a.name, true))) {
+      return { relevant: true, category: 'rate_sheet_or_promo', reason: 'Thư trong chuỗi xin giá kèm tệp hoặc ảnh bảng giá' };
+    }
+    if (priceFigure.test(body) || (msg.links ?? []).some(l => /docs\.google\.com\/spreadsheets/iu.test(l.href ?? ''))) {
+      return { relevant: true, category: 'quote_reply', reason: 'Thư trong chuỗi xin giá có số liệu giá' };
+    }
+    return { relevant: false, category: 'price_request_reply_no_price', reason: 'Thư trả lời xin giá chưa có số liệu giá' };
+  }
+  const hasHotelRateSignal = /\b(hotel|resort|villa|suites?|khach san|khu nghi duong|du thuyen|cruise|contract rate|rate sheet|bang gia|gia ta|gia lu hanh|gia doan|xin gia|khuyen mai|uu dai|ctkm|hang phong|luu tru|check-in|check-out|booking period|stay period|danh muc san pham|vinpearl|altara|hyatt|fusion|traveloka|trani|ihg|voco|anamandara)\b/u.test(combined);
   if (!hasHotelRateSignal) {
     return { relevant: false, category: 'non_travel', reason: 'Không có tín hiệu giá phòng, ưu đãi hoặc chính sách lưu trú' };
   }
@@ -313,19 +337,48 @@ export async function inspectAndIndexGoogleSheet(context, url, { signal, forceIn
   }
 }
 
-async function listThreadsInSearch(page, query, minTimestampMs, { signal, referenceNow } = {}) {
-  const searchUrl = `https://mail.google.com/mail/u/0/#search/${encodeURIComponent(query)}`;
+// Waits until the visible result list has stopped changing. Gmail keeps the previous view's rows on screen for a
+// moment and fills long result lists in steps, so the first rows seen are not necessarily the search results.
+export async function waitForListing(page, { timeoutMs = 25000, stableMs = 1200, stepMs = 300 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  let stableSince = 0;
+  while (Date.now() < deadline) {
+    const state = await page.evaluate(() => {
+      const shown = node => node.getClientRects().length > 0;
+      const rows = [...document.querySelectorAll('div[role="main"] tr.zA')].filter(shown);
+      const empty = [...document.querySelectorAll('div[role="main"] td.TC')].some(shown);
+      return JSON.stringify([rows.length, rows[0]?.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') ?? '',
+        rows.at(-1)?.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') ?? '', empty]);
+    }).catch(() => null);
+    const [count, , , empty] = state ? JSON.parse(state) : [0, '', '', false];
+    if (state && state === last && (count > 0 || empty)) {
+      if (Date.now() - stableSince >= stableMs) return;
+    } else {
+      last = state;
+      stableSince = Date.now();
+    }
+    await delay(stepMs);
+  }
+  throw new Error('READ_FAILED');
+}
+
+export async function listThreadsInSearch(page, query, minTimestampMs, { signal, referenceNow,
+  baseUrl = 'https://mail.google.com/mail/u/0/' } = {}) {
+  const searchUrl = `${baseUrl}#search/${encodeURIComponent(query)}`;
+  // A fresh page load: navigating inside Gmail would briefly show the previous view's rows as if they were results.
+  await page.goto('about:blank');
   await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
-  await page.waitForFunction(() => document.querySelector('div[role="main"] tr.zA, div[role="main"] td.TC'), null, { timeout: 20000 });
-  await delay(800);
+  await waitForListing(page);
 
   const threads = [];
   const seen = new Set();
-  for (let pageNum = 1; pageNum <= 25; pageNum++) {
+  let finished = false;
+  for (let pageNum = 1; pageNum <= 40; pageNum++) {
     if (signal?.aborted) throw new Error('PREFLIGHT_ABORTED');
     const snapshot = await page.evaluate(() => {
       const main = document.querySelector('div[role="main"]');
-      const rows = [...(main?.querySelectorAll('tr.zA') ?? [])];
+      const rows = [...(main?.querySelectorAll('tr.zA') ?? [])].filter(tr => tr.getClientRects().length > 0);
       const olderBtn = document.querySelector(
         'div[role="button"][aria-label*="Cũ hơn"], div[role="button"][aria-label*="Older"], div[data-tooltip*="Cũ hơn"], div[data-tooltip*="Older"]',
       );
@@ -351,22 +404,25 @@ async function listThreadsInSearch(page, query, minTimestampMs, { signal, refere
       if (!parsed || parsed.ms >= minTimestampMs) allOlderThanFloor = false;
       threads.push({ ...item, parsedMs: parsed?.ms ?? null });
     }
-    if (snapshot.olderDisabled || !snapshot.items.length || allOlderThanFloor) break;
+    if (snapshot.olderDisabled || !snapshot.items.length || allOlderThanFloor) { finished = true; break; }
     const firstId = snapshot.items[0]?.threadId;
     const olderBtn = page.locator(
       'div[role="button"][aria-label*="Cũ hơn"], div[role="button"][aria-label*="Older"], div[data-tooltip*="Cũ hơn"], div[data-tooltip*="Older"]',
     ).first();
     await olderBtn.click();
     await page.waitForFunction(prev => {
-      const nextFirst = document.querySelector('div[role="main"] tr.zA [data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id');
+      const nextFirst = [...document.querySelectorAll('div[role="main"] tr.zA')].find(tr => tr.getClientRects().length)
+        ?.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id');
       return nextFirst && nextFirst !== prev;
     }, firstId, { timeout: 12000 }).catch(() => {});
-    await delay(700);
+    await waitForListing(page, { timeoutMs: 15000 });
   }
+  // Stopped at the page limit with older results left: the caller must not treat the list as complete.
+  if (!finished) threads.truncated = true;
   return threads;
 }
 
-async function readThreadMessages(page, threadId, { signal, referenceNow } = {}) {
+export async function readThreadMessages(page, threadId, { signal, referenceNow } = {}) {
   if (signal?.aborted) throw new Error('PREFLIGHT_ABORTED');
   // Navigate via about:blank to avoid Gmail SPA stale DOM leakage between consecutive threads
   await page.goto('about:blank');
@@ -424,7 +480,11 @@ async function readThreadMessages(page, threadId, { signal, referenceNow } = {})
         alt: img.getAttribute('alt') ?? '',
         w: img.naturalWidth || img.width || 0,
         h: img.naturalHeight || img.height || 0,
+        src: img.currentSrc || img.getAttribute('src') || '',
       })).filter(i => i.w >= 120 || i.h >= 80);
+      // Pictures pasted into the body that can hold a rate table: large, and not a flat banner, logo or icon.
+      const inlineImages = images.filter(i => /^https:\/\//u.test(i.src) && i.w >= 500 && i.h >= 300 && i.h / i.w >= 0.25)
+        .slice(0, 6).map(({ src, w, h }) => ({ src, w, h }));
       const attachEls = [...container.querySelectorAll('.aQH .aZo')];
       const attachments = [];
       const seenAtt = new Set();
@@ -445,6 +505,7 @@ async function readThreadMessages(page, threadId, { signal, referenceNow } = {})
         bodyText: bodyEl?.innerText?.trim() ?? '',
         links,
         imagesCount: images.length,
+        inlineImages,
         attachments,
       });
     }
@@ -621,11 +682,18 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
       }).catch(() => []);
 
       const candidateThreads = candidates.filter(t => t.parsedMs === null || t.parsedMs >= filterFloorMs - 24 * 3600 * 1000);
+      const listingIssues = [candidates, spamTrash].some(list => list.truncated)
+        ? [{ threadId: null, subject: null, reason: 'LISTING_TRUNCATED' }] : [];
       let threadsInWindow = 0;
       let incomingThreadsInWindow = 0;
       let messagesInWindow = 0;
       let incomingMessagesInWindow = 0;
       let sentMessagesInWindow = 0;
+      let priceRequestsSent = 0;
+      let undatedMessages = 0;
+      let driveLinks = 0;
+      const priceRequestThreads = new Set();
+      const repliedPriceRequests = new Set();
       let messagesRead = 0;
       let relevantMessages = 0;
       let newMessages = 0;
@@ -663,12 +731,11 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
           failedReads.push({ threadId: thread.threadId, subject: thread.subject, reason: error.message || 'READ_FAILED' });
           continue;
         }
-        const inWindow = detail.messages.filter(m =>
-          m.parsedMs !== null &&
-          m.parsedMs >= filterFloorMs &&
-          m.parsedMs <= windowEndMs &&
-          !skipMessageIds.has(m.messageId),
-        );
+        // A message whose date cannot be read is kept (and reported) when its thread is in range, never dropped silently.
+        const threadInRange = thread.parsedMs === null || thread.parsedMs >= filterFloorMs;
+        const inWindow = detail.messages.filter(m => !skipMessageIds.has(m.messageId) &&
+          (m.parsedMs === null ? threadInRange : m.parsedMs >= filterFloorMs && m.parsedMs <= windowEndMs));
+        undatedMessages += inWindow.filter(m => m.parsedMs === null).length;
         if (!inWindow.length) continue;
         threadsInWindow++;
         const hasIncoming = inWindow.some(m => m.senderEmail.toLowerCase() !== expected.toLowerCase());
@@ -679,12 +746,21 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
           messagesInWindow++;
           messagesRead++;
           const isSent = msg.senderEmail.toLowerCase() === expected.toLowerCase();
+          const priceRequest = isPriceRequestSubject(msg.subject);
+          if (priceRequest) priceRequestThreads.add(thread.threadId);
           if (isSent) {
             sentMessagesInWindow++;
-            continue;
+            // Other sent mail is skipped. DIMO's own price requests are read like incoming mail: they often carry
+            // rates already received (quoted text, photos of rate tables, files) as well as the request itself.
+            if (!priceRequest) continue;
+            priceRequestsSent++;
+          } else {
+            if (priceRequest) repliedPriceRequests.add(thread.threadId);
+            incomingMessagesInWindow++;
           }
-          incomingMessagesInWindow++;
-          const classification = classifyEmailMessage(msg);
+          const checked = classifyEmailMessage(msg);
+          const classification = isSent && !checked.relevant
+            ? { relevant: false, category: 'price_request', reason: 'Thư xin giá DIMO đã gửi, chưa có số liệu giá' } : checked;
           const existingRow = lookupMail.get(expected.toLowerCase(), msg.messageId);
           const beforeRecords = existingRow ? countMailRecords.get(existingRow.id).c : 0;
           const beforeFiles = existingRow ? countMailFiles.get(existingRow.id).c : 0;
@@ -717,18 +793,18 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
               }
             }
 
-            // 2. Download relevant document attachments if message is not yet stored in DIMO
-            if (!existingRow && msg.attachments.length) {
-              const docAttachments = msg.attachments.filter(att => {
-                const ext = extname(att.name ?? '').toLowerCase();
-                return supportedDocExt.has(ext) && !/factsheet|brochure|logo|signature/iu.test(att.name ?? '');
-              });
+            driveLinks += msg.links.filter(l => /^https:\/\/(?:drive\.google\.com\/(?:file|open|drive)|docs\.google\.com\/(?:document|presentation))/u
+              .test(l.href ?? '')).length;
+            // 2. Download relevant document attachments (and large pictures pasted in the body) if not yet stored in DIMO
+            if (!existingRow && (msg.attachments.length || msg.inlineImages?.length)) {
+              const docAttachments = msg.attachments.filter(att =>
+                keptExt(att.name, priceRequest) && !/factsheet|brochure|logo|signature/iu.test(att.name ?? ''));
               const downloadedFiles = [];
               for (const att of docAttachments) {
                 try {
                   const dl = await downloadAttachmentFromOpenThread(page, msg.messageId, att.name, tempDir);
                   const ext = extname(dl.name).toLowerCase();
-                  if (!supportedDocExt.has(ext)) continue;
+                  if (!keptExt(dl.name, priceRequest)) continue;
                   downloadedFiles.push({
                     key: slugify(dl.name.replace(/\.[^.]+$/u, '')) || `att-${att.idx}`,
                     name: dl.name,
@@ -741,6 +817,34 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
                   failedDownloads.push({
                     threadId: thread.threadId, messageId: msg.messageId, file: att.name, reason: error.message || 'DOWNLOAD_FAILED',
                   });
+                }
+              }
+              for (const [index, image] of (msg.inlineImages ?? []).entries()) {
+                try {
+                  // Pasted pictures are served by mail.google.com itself: read them inside the signed-in page first.
+                  const inPage = await page.evaluate(async src => {
+                    try {
+                      const response = await fetch(src, { credentials: 'include' });
+                      if (!response.ok) return null;
+                      const bytes = new Uint8Array(await response.arrayBuffer());
+                      if (bytes.length > 15 * 1024 * 1024) return null;
+                      let text = '';
+                      for (let at = 0; at < bytes.length; at += 0x8000) text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+                      return btoa(text);
+                    } catch { return null; }
+                  }, image.src);
+                  const data = inPage ? Buffer.from(inPage, 'base64')
+                    : await context.request.get(image.src, { timeout: 20000 }).then(async response => response.ok() ? Buffer.from(await response.body()) : null);
+                  const ext = !data ? null : data.subarray(0, 3).toString('hex') === 'ffd8ff' ? '.jpg'
+                    : data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' ? '.png' : null;
+                  if (!ext) continue;
+                  const name = 'Ảnh trong thư ' + (index + 1) + ext;
+                  const path = join(tempDir, slugify(msg.messageId) + '-inline-' + (index + 1) + ext);
+                  writeFileSync(path, data);
+                  downloadedFiles.push({ key: 'inline-' + (index + 1), name, mime: extMime[ext], path, bytes: data.length, sha256: sha256(data) });
+                } catch (error) {
+                  failedDownloads.push({ threadId: thread.threadId, messageId: msg.messageId, file: 'Ảnh trong thư ' + (index + 1),
+                    reason: error.message?.startsWith('PREFLIGHT') ? error.message : 'DOWNLOAD_FAILED' });
                 }
               }
               if (downloadedFiles.length) {
@@ -764,6 +868,21 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
                     reason: error.message || 'IMPORT_FAILED',
                   });
                 }
+              }
+            }
+
+            // 2b. Every relevant email is kept, even when its data is only in the body (a quote, a policy, a sheet link):
+            // it is listed under Tin đã quét with its Gmail link, ready to be normalised into rate records.
+            if (!lookupMail.get(expected.toLowerCase(), msg.messageId)) {
+              try {
+                importSupplierMail(db, dirs, {
+                  mailbox: expected, messageId: msg.messageId, sender: msg.senderEmail || msg.senderName,
+                  subject: msg.subject, receivedAt: msg.receivedAt, url: detail.url, files: [], records: [],
+                });
+                if (!existingRow && lookupMail.get(expected.toLowerCase(), msg.messageId)) newMessages++;
+              } catch (error) {
+                failedReads.push({ threadId: thread.threadId, messageId: msg.messageId, subject: msg.subject,
+                  reason: msg.receivedAt ? error.message || 'IMPORT_FAILED' : 'MAIL_DATE_UNREADABLE' });
               }
             }
 
@@ -826,6 +945,7 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
             receivedAt: msg.receivedAt,
             sender: msg.senderEmail || msg.senderName,
             subject: msg.subject,
+            ...(isSent ? { sent: true } : {}),
             relevant: classification.relevant,
             category: classification.category,
             storedInDimo: Boolean(lookupMail.get(expected.toLowerCase(), msg.messageId)),
@@ -850,6 +970,11 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
         messagesInWindow,
         incomingMessagesInWindow,
         sentMessagesInWindow,
+        priceRequestsSent,
+        undatedMessages,
+        driveLinks,
+        priceRequestThreads: priceRequestThreads.size,
+        priceRequestsAnswered: repliedPriceRequests.size,
         messagesRead,
         relevantMessages,
         spamTrashCount: spamTrash.length,
@@ -859,11 +984,11 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
         newFiles,
         updatedRateSources,
         sheets,
-        failedReads,
+        failedReads: [...listingIssues, ...failedReads],
         failedDownloads,
         items,
       };
-      if (!failedReads.length) {
+      if (!result.failedReads.length) {
         setSetting(db, mailLastMarkKey, { at: result.windowEnd, seenMessageIds: [...boundaryMessageIds] });
       }
       return result;

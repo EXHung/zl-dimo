@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { attachmentsFor, messageById, setting, transaction } from './database.mjs';
+import { attachmentText, attachmentsFor, messageById, setting, transaction } from './database.mjs';
 import { dateWindow, json, localDate, now, parse } from './runtime.mjs';
 import { matchesGroupProperty, priceEvidenceIssue } from './price-evidence.mjs';
 
 export const idSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+// Engines that can look at an original image. Gemini runs over agy, which only hands images to the model as files,
+// so it works from message text and OCR and leaves image-dependent messages for a vision engine.
+export const visionEngines = new Set(['codex']);
+export const canSeeImages = engine => visionEngines.has(engine ?? 'codex');
+export const analysisQueue = z.enum(['pending', 'image']);
 export const dateSchema = z.iso.date();
 const short = z.string().trim().min(1).max(250);
 const detail = z.string().trim().min(1).max(1200);
@@ -22,6 +27,9 @@ const conditionFields = z.strictObject({
   weekend_surcharge: detail.nullable().optional(),
   holiday_surcharge: detail.nullable().optional(),
   guest_count: z.number().int().positive().max(100).nullable().optional(),
+  // Which days a rate line is for when the source prices them apart (for example weekday vs Friday-Saturday).
+  day_type: z.enum(['weekday', 'weekend', 'holiday', 'all']).nullable().optional(),
+  days: short.nullable().optional(),
   children: detail.nullable().optional(),
   extra_bed: detail.nullable().optional(),
   cancellation: detail.nullable().optional(),
@@ -64,7 +72,7 @@ const proposal = z.strictObject({
 });
 const result = z.strictObject({
   message_id: idSchema,
-  disposition: z.enum(['relevant','irrelevant','needs_review']),
+  disposition: z.enum(['relevant','irrelevant','needs_review','needs_image']),
   reason: short.optional(),
 });
 export const batchId = z.uuid();
@@ -75,40 +83,66 @@ export const submissionSchema = z.strictObject({
 });
 
 function batchData(db, id) {
-  const run = db.prepare('SELECT id,status,expires_at FROM processing_runs WHERE id=?').get(id);
-  const rows = db.prepare('SELECT message_id,revision FROM batch_messages WHERE run_id=? ORDER BY message_id').all(id);
+  const run = db.prepare('SELECT id,status,expires_at,extractor,queue FROM processing_runs WHERE id=?').get(id);
+  const rows = db.prepare(`SELECT b.message_id,b.revision FROM batch_messages b JOIN messages m ON m.id=b.message_id
+    WHERE b.run_id=? ORDER BY COALESCE(m.sent_at,m.collected_at),m.id`).all(id);
+  const request = db.prepare("SELECT reason,requested_by FROM image_requests WHERE message_id=? AND revision=? AND status='waiting'");
   const messages = rows.map(row => {
     const message = messageById(db, row.message_id);
     if (!message || message.revision !== row.revision) return null;
+    // A lease from the image queue stays valid only while the wait still applies to this revision.
+    const waiting = run?.queue === 'image' ? request.get(row.message_id, row.revision) : null;
+    if (run?.queue === 'image' && run.status !== 'complete' && (!waiting || message.processing_status !== 'awaiting_image')) return null;
     return { ...message, attachments: attachmentsFor(db, message.id).map(item => ({
-      id: item.id, kind: item.kind, download_status: item.download_status, ocr_status: item.ocr_status,
-    })) };
+      id: item.id, kind: item.kind, name: item.name, download_status: item.download_status, ocr_status: item.ocr_status,
+    })), ...(waiting ? { image_request: waiting } : {}) };
   });
   return { ...run, messages };
 }
 
-export function claimBatch(db, { limit = 8, extractor = 'codex' } = {}) {
+// `queue` is 'pending' for the normal backlog or 'image' for messages waiting for a model that can read images.
+// Each engine resumes only its own lease for that queue; a message leased by another engine is never handed out twice.
+export function claimBatch(db, { limit = 8, extractor = 'codex', queue = 'pending' } = {}) {
+  analysisQueue.parse(queue);
   return transaction(db, () => {
     const time = now();
     db.prepare(`UPDATE processing_runs SET status='expired',finished_at=? WHERE
       status IN ('open','staged') AND expires_at<=?`).run(time, time);
-    let active = db.prepare("SELECT id FROM processing_runs WHERE status IN ('open','staged') LIMIT 1").get();
+    let active = db.prepare(`SELECT id FROM processing_runs WHERE status IN ('open','staged') AND extractor IS ? AND queue=?
+      ORDER BY started_at LIMIT 1`).get(extractor, queue);
     if (active) {
       const data = batchData(db, active.id);
-      if (data.messages.every(Boolean)) return data;
+      if (data.messages.length && data.messages.every(Boolean)) return data;
       db.prepare("UPDATE processing_runs SET status='invalidated',finished_at=? WHERE id=?").run(time, active.id);
       active = null;
     }
-    const pending = db.prepare(`SELECT m.id,m.revision FROM messages m JOIN groups g ON g.id=m.group_id
-      WHERE g.state='active' AND m.processing_status='pending' ORDER BY m.id LIMIT ?`).all(limit);
+    const leased = `m.id NOT IN (SELECT b.message_id FROM batch_messages b JOIN processing_runs r ON r.id=b.run_id
+      WHERE r.status IN ('open','staged'))`;
+    const source = queue === 'pending'
+      ? `FROM messages m JOIN groups g ON g.id=m.group_id WHERE g.state='active' AND m.processing_status='pending' AND ${leased}`
+      : `FROM messages m JOIN groups g ON g.id=m.group_id JOIN image_requests q ON q.message_id=m.id AND q.revision=m.revision
+        AND q.status='waiting' WHERE g.state='active' AND m.processing_status='awaiting_image' AND ${leased}`;
+    // One group per batch, in sending order, so a program spread over a photo, its text and later edits stays together.
+    const first = db.prepare(`SELECT m.group_id ${source} ORDER BY COALESCE(m.sent_at,m.collected_at),m.id LIMIT 1`).get();
+    const pending = first ? db.prepare(`SELECT m.id,m.revision ${source} AND m.group_id=?
+      ORDER BY COALESCE(m.sent_at,m.collected_at),m.id LIMIT ?`).all(first.group_id, limit) : [];
     if (!pending.length) return { id: null, messages: [] };
     const id = randomUUID();
     const expiry = new Date(Date.now() + 30 * 60000).toISOString();
-    db.prepare(`INSERT INTO processing_runs(id,started_at,expires_at,status,extractor)
-      VALUES (?,?,?,'open',?)`).run(id, time, expiry, extractor);
+    db.prepare(`INSERT INTO processing_runs(id,started_at,expires_at,status,extractor,queue)
+      VALUES (?,?,?,'open',?,?)`).run(id, time, expiry, extractor, queue);
     for (const row of pending) db.prepare('INSERT INTO batch_messages VALUES (?,?,?)').run(id, row.id, row.revision);
     return batchData(db, id);
   });
+}
+
+// Does the text name this calendar day (1/12, 01-12, 1.12, 1 tháng 12, 2026-12-01 ...)?
+function mentionsDate(text, day) {
+  if (!text) return false;
+  const [, month, date] = day.split('-').map(Number);
+  const folded = String(text).normalize('NFC').toLowerCase();
+  return folded.includes(day) || new RegExp('(^|[^0-9])0?' + date + '\\s*[/.-]\\s*0?' + month + '(?![0-9])', 'u').test(folded) ||
+    new RegExp('(^|[^0-9])0?' + date + '\\s*tháng\\s*0?' + month + '(?![0-9])', 'u').test(folded);
 }
 
 function validateSubmission(db, input) {
@@ -118,6 +152,12 @@ function validateSubmission(db, input) {
   const results = new Map(input.results.map(item => [item.message_id, item]));
   if (results.size !== input.results.length || results.size !== members.size ||
       [...results.keys()].some(id => !members.has(id))) throw new Error('BATCH_RESULTS_MISMATCH');
+  const vision = canSeeImages(batch.extractor);
+  // A message reported as needing its original image is not evidence for anything in the same submission.
+  const awaitingImage = new Set(input.results.filter(item => item.disposition === 'needs_image').map(item => {
+    if (!item.reason) throw new Error('NEEDS_IMAGE_REASON_REQUIRED');
+    return item.message_id;
+  }));
   const used = new Set();
   const targets = new Set();
   const flat = text => (text ?? '').normalize('NFC').replace(/\s+/gu, ' ').trim();
@@ -127,24 +167,49 @@ function validateSubmission(db, input) {
     if (item.promotion_id) targets.add(item.promotion_id);
     if (Object.keys(item.fields).length === 0) throw new Error('EMPTY_PROMOTION');
     const sources = item.sources.map(source => {
+      if (awaitingImage.has(source.message_id)) throw new Error('IMAGE_PENDING_EVIDENCE');
       const message = messageById(db, source.message_id);
       if (!message || message.recalled) throw new Error('EVIDENCE_NOT_AVAILABLE');
       const attachment = source.attachment_id &&
         attachmentsFor(db, message.id).find(file => file.id === source.attachment_id);
       if (source.attachment_id && !attachment) throw new Error('EVIDENCE_ATTACHMENT_MISMATCH');
-      const body = attachment ? attachment.ocr_text : message.body;
-      // Untranscribed images can be referenced, but their excerpts always require human review.
-      if (attachment && !body && (attachment.kind !== 'image' || attachment.download_status !== 'stored')) {
+      const body = attachment ? attachmentText(db, attachment.id) : message.body;
+      const unverifiedImage = !!attachment && attachment.kind === 'image' && attachment.download_status === 'stored' &&
+        attachment.ocr_status !== 'complete';
+      // Quoting what an image shows beyond its OCR needs an engine that saw the image; others report needs_image.
+      if (unverifiedImage && !vision) throw new Error('IMAGE_REQUIRES_VISION_ENGINE');
+      // Untranscribed or low-confidence images can be referenced visually, and stay flagged for human review.
+      if (attachment && !body && !unverifiedImage) {
         throw new Error('EVIDENCE_NOT_AVAILABLE');
       }
-      if (body ? !flat(body).includes(flat(source.excerpt)) : !attachment) throw new Error('EVIDENCE_EXCERPT_MISMATCH');
+      if (!unverifiedImage && (body ? !flat(body).includes(flat(source.excerpt)) : !attachment)) {
+        throw new Error('EVIDENCE_EXCERPT_MISMATCH');
+      }
       if (members.has(message.id)) {
         if (results.get(message.id).disposition === 'irrelevant') throw new Error('EVIDENCE_DISPOSITION_MISMATCH');
         used.add(message.id);
       }
-      return { ...source, message, unverified_image: !!attachment && attachment.ocr_status !== 'complete' };
+      return { ...source, message, body, attachment_kind: attachment?.kind ?? null,
+        unverified_image: !!attachment && attachment.ocr_status !== 'complete' };
     });
     const groupId = sources[0].message.group_id;
+    // The day a message was sent is not the day booking opens: accept it only when the source itself names that date.
+    const bookingStart = item.fields.booking_start;
+    if (bookingStart && sources.some(source => source.message.sent_at && localDate(new Date(source.message.sent_at)) === bookingStart) &&
+      !sources.some(source => mentionsDate(source.unverified_image ? source.excerpt : (source.body ?? source.excerpt), bookingStart))) {
+      throw new Error('BOOKING_START_FROM_SEND_DATE');
+    }
+    // Two prices for the same room, unit and stay need a label telling them apart (day_type/days, guests, inclusions...).
+    const variants = new Map();
+    for (const rate of item.fields.rates ?? []) {
+      const key = json(canonical({ room: rate.room, unit: rate.unit, currency: rate.currency, stay_start: rate.stay_start,
+        stay_end: rate.stay_end, conditions: rate.conditions ?? {} }));
+      if (variants.has(key) && variants.get(key) !== rate.price) throw new Error('RATE_VARIANT_UNLABELED');
+      variants.set(key, rate.price);
+      // Holiday prices apply to named holidays; one row spanning months reads as if they applied to the whole period.
+      if (rate.conditions?.day_type === 'holiday' && rate.stay_start && rate.stay_end &&
+          (Date.parse(rate.stay_end) - Date.parse(rate.stay_start)) / 86400000 + 1 > 16) throw new Error('HOLIDAY_RATE_SPAN_TOO_LONG');
+    }
     if (sources.some(source => source.message.group_id !== groupId) ||
         !sources.some(source => members.has(source.message_id))) throw new Error('EVIDENCE_SCOPE_MISMATCH');
     return { ...item, groupId, sources };
@@ -156,11 +221,13 @@ function validateSubmission(db, input) {
   return proposals;
 }
 
-export function submitBatch(db, input) {
+// `engine` is the identity the analysis runner gave this MCP process; only the engine that claimed a batch may submit it.
+export function submitBatch(db, input, { engine = null } = {}) {
   return transaction(db, () => {
     const payload = json(input);
-    const run = db.prepare('SELECT status,submission,expires_at FROM processing_runs WHERE id=?').get(input.batch_id);
+    const run = db.prepare('SELECT status,submission,expires_at,extractor FROM processing_runs WHERE id=?').get(input.batch_id);
     if (!run || !['open','staged','complete'].includes(run.status)) throw new Error('BATCH_NOT_AVAILABLE');
+    if (engine && run.extractor && engine !== run.extractor) throw new Error('BATCH_ENGINE_MISMATCH');
     if (run.submission === payload && run.status === 'complete') return { status: 'complete', id: input.batch_id };
     if (run.expires_at <= now()) throw new Error('BATCH_EXPIRED');
     if (run.status !== 'open' && run.submission !== payload) throw new Error('BATCH_SUBMISSION_CONFLICT');
@@ -208,7 +275,9 @@ function canonical(value) {
 }
 const equal = (a, b) => json(canonical(a)) === json(canonical(b));
 
-function writePromotion(db, run, item, time, batchIds) {
+// With `deferImages` (an engine that cannot see images), a price or condition that the OCR text does not prove sends the
+// image messages behind it to the image queue instead of a review item: a vision engine can still read them.
+function writePromotion(db, run, item, time, batchIds, { deferImages = false } = {}) {
   let previous = item.promotion_id && db.prepare('SELECT * FROM promotions WHERE id=?').get(item.promotion_id);
   const signal = item.sources.filter(source => batchIds.has(source.message_id)).map(source => source.message)
     .sort((a, b) => (b.sent_at ?? b.collected_at).localeCompare(a.sent_at ?? a.collected_at) || b.id - a.id)[0];
@@ -237,7 +306,11 @@ function writePromotion(db, run, item, time, batchIds) {
     fields.conditions.offer_valid_through < fields.conditions.offer_valid_from) return mark('invalid_offer_period');
   if (!previous && !fields.property && !fields.title) return mark('promotion_identity_missing');
   const evidenceIssue = priceEvidenceIssue(fields, previous && old, item.sources, property);
-  if (evidenceIssue) return mark(evidenceIssue);
+  if (evidenceIssue) {
+    const images = deferImages ? item.sources.filter(source => source.attachment_kind === 'image' && batchIds.has(source.message_id)) : [];
+    if (images.length) return { defer: images.map(source => [source.message_id, 'evidence:' + evidenceIssue]) };
+    return mark(evidenceIssue);
+  }
   if (matchesGroupProperty(fields.property, property)) {
     fields.property = property.name;
     fields.location ??= typeof property.location === 'string' ? property.location : null;
@@ -302,29 +375,58 @@ function writePromotion(db, run, item, time, batchIds) {
   return change;
 }
 
-export function completeBatch(db, id) {
+export function completeBatch(db, id, { engine = null } = {}) {
   return transaction(db, () => {
     const run = db.prepare('SELECT * FROM processing_runs WHERE id=?').get(id);
+    if (engine && run?.extractor && engine !== run.extractor) throw new Error('BATCH_ENGINE_MISMATCH');
     if (run?.status === 'complete') return parse(run.summary);
     if (run?.status !== 'staged' || run.expires_at <= now()) throw new Error('BATCH_NOT_STAGED');
     const input = parse(run.submission);
     const proposals = validateSubmission(db, input);
+    const vision = canSeeImages(run.extractor);
     const batchIds = new Set(input.results.map(item => item.message_id));
+    const revisions = new Map(db.prepare('SELECT message_id,revision FROM batch_messages WHERE run_id=?').all(id)
+      .map(row => [row.message_id, row.revision]));
     const time = now();
-    const summary = { id, processed: input.results.length, new: 0, updated: 0, reviews: 0 };
+    const summary = { id, processed: 0, new: 0, updated: 0, reviews: 0, awaiting_image: 0 };
+    // Messages this engine could not settle without the original image: they wait for a vision engine.
+    const deferred = new Map(input.results.filter(item => item.disposition === 'needs_image' && !vision)
+      .map(item => [item.message_id, item.reason]));
     for (const item of proposals) {
-      const outcome = writePromotion(db, id, item, time, batchIds);
-      if (outcome === 'created') summary.new++;
+      const outcome = writePromotion(db, id, item, time, batchIds, { deferImages: !vision });
+      if (outcome?.defer) {
+        for (const [messageId, reason] of outcome.defer) if (!deferred.has(messageId)) deferred.set(messageId, reason);
+      } else if (outcome === 'created') summary.new++;
       else if (outcome === 'review') summary.reviews++;
       else if (outcome !== 'unchanged') summary.updated++;
     }
     const mark = db.prepare("UPDATE messages SET processing_status='processed',processed_at=? WHERE id=?");
+    const wait = db.prepare("UPDATE messages SET processing_status='awaiting_image',processed_at=NULL WHERE id=?");
+    const request = db.prepare(`INSERT INTO image_requests(message_id,revision,reason,requested_by,request_run,requested_at,status)
+      VALUES (?,?,?,?,?,?,'waiting') ON CONFLICT(message_id,revision) DO UPDATE SET reason=excluded.reason,
+      requested_by=excluded.requested_by,request_run=excluded.request_run,requested_at=excluded.requested_at,status='waiting',
+      resolved_by=NULL,resolve_run=NULL,resolved_at=NULL`);
+    const settle = db.prepare(`UPDATE image_requests SET status=?,resolved_by=?,resolve_run=?,resolved_at=?
+      WHERE message_id=? AND revision=? AND status='waiting'`);
     for (const item of input.results) {
-      if (item.disposition === 'needs_review') {
-        review(db, id, item.reason, { message: item.message_id }, time);
+      if (deferred.has(item.message_id)) {
+        wait.run(item.message_id);
+        request.run(item.message_id, revisions.get(item.message_id), deferred.get(item.message_id).slice(0, 250), run.extractor, id, time);
+        summary.awaiting_image++;
+        continue;
+      }
+      // A vision engine that still cannot read the image hands the message to a person.
+      const unreadable = item.disposition === 'needs_image';
+      if (item.disposition === 'needs_review' || unreadable) {
+        review(db, id, unreadable ? 'image_unreadable: ' + item.reason : (item.reason ?? 'needs_review'), { message: item.message_id }, time);
         summary.reviews++;
       }
       mark.run(time, item.message_id);
+      summary.processed++;
+      if (run.queue === 'image') {
+        settle.run(item.disposition === 'needs_review' || unreadable ? 'needs_review' : 'resolved', run.extractor, id, time,
+          item.message_id, revisions.get(item.message_id));
+      }
     }
     db.prepare("UPDATE processing_runs SET status='complete',finished_at=?,summary=? WHERE id=?")
       .run(time, json(summary), id);
@@ -435,4 +537,24 @@ export function bounds(from, through) {
   if (!from) return {};
   const [start, until] = dateWindow(from, through ?? from);
   return { from: start, until };
+}
+
+// Messages waiting for a model that can read images, for the dashboard and the analysis loop. A store opened before
+// migration 7 has no image queue yet.
+export function imageQueueSummary(db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='image_requests'").get()) {
+    return { available: false, waiting: 0, reasons: [], needsReview: 0 };
+  }
+  const rows = db.prepare(`SELECT q.reason FROM image_requests q JOIN messages m ON m.id=q.message_id AND m.revision=q.revision
+    JOIN groups g ON g.id=m.group_id WHERE q.status='waiting' AND m.processing_status='awaiting_image' AND g.state='active'`).all();
+  const counts = new Map();
+  for (const { reason } of rows) {
+    const label = reason.startsWith('evidence:') ? 'evidence' : reason.trim().slice(0, 160);
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  return {
+    available: true, waiting: rows.length,
+    reasons: [...counts].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([reason, count]) => ({ reason, count })),
+    needsReview: db.prepare("SELECT COUNT(*) AS n FROM image_requests WHERE status='needs_review'").get().n,
+  };
 }

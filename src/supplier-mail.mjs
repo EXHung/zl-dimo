@@ -42,7 +42,10 @@ export const mailFileTypes = {
   '.pdf':'application/pdf', '.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   '.xls':'application/vnd.ms-excel', '.xlsm':'application/vnd.ms-excel.sheet.macroenabled.12',
   '.csv':'text/csv', '.docx':'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  // Partners often answer a price request with a photo or screenshot of the rate table.
+  '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.png':'image/png',
 };
+export const mailImageTypes = new Set(['.jpg', '.jpeg', '.png']);
 
 function localFileSize(file) {
   if(!isAbsolute(file.path) || /[\\/\u0000-\u001f]/u.test(file.name)) throw new Error('MAIL_FILE_INVALID');
@@ -62,7 +65,9 @@ function prepareFile(file,size) {
   const data=readFileSync(file.path);
   const digest=sha256(data);
   if(data.length!==size || (file.sha256 && file.sha256!==digest)) throw new Error('MAIL_FILE_INTEGRITY_ERROR');
-  const formatMatches=ext==='.pdf' ? data.subarray(0,1024).includes(Buffer.from('%PDF-')) : ext==='.xls' ?
+  const formatMatches=ext==='.pdf' ? data.subarray(0,1024).includes(Buffer.from('%PDF-')) :
+    ext==='.jpg' || ext==='.jpeg' ? data.subarray(0,3).toString('hex')==='ffd8ff' :
+    ext==='.png' ? data.subarray(0,8).toString('hex')==='89504e470d0a1a0a' : ext==='.xls' ?
     data.subarray(0,8).toString('hex')==='d0cf11e0a1b11ae1' : ext==='.csv' ? !data.includes(0) :
     data.subarray(0,4).toString('hex')==='504b0304' && data.includes(Buffer.from(ext==='.docx'?'word/document.xml':'xl/workbook.xml'));
   if(!formatMatches) throw new Error('MAIL_FILE_TYPE_MISMATCH');

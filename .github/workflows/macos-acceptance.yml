@@ -1,0 +1,94 @@
+# Nghiệm thu macOS cho AI-VISION (Gemini → Tiếp tục bằng Codex) trên dữ liệu tổng hợp.
+# Chỉ chạy khi bấm "Run workflow" trên GitHub. Không có lịch tự động.
+# Cần hai secret của repo nếu muốn chạy phần có AI: OPENAI_API_KEY (Codex) và GEMINI_API_KEY (agy).
+# Thiếu secret thì vẫn chạy bộ test và bỏ qua các bước gọi model.
+name: macOS acceptance (AI-VISION)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Apple Silicon. Thêm nhãn runner Intel đang được GitHub hỗ trợ nếu cần nghiệm thu x64.
+        os: [macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      DIMO_TEST_BROWSER: '1'
+      HAS_AI_KEYS: ${{ secrets.OPENAI_API_KEY != '' && secrets.GEMINI_API_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Máy chạy
+        run: |
+          sw_vers
+          uname -m
+          node --version
+          ls "/Applications/Google Chrome.app" >/dev/null && echo "Google Chrome có sẵn"
+
+      - name: Cài thư viện
+        run: npm ci --ignore-scripts --no-fund
+
+      - name: Bộ test với Chrome
+        run: npm test
+
+      - name: Ghi phạm vi nghiệm thu khi thiếu khóa AI
+        if: env.HAS_AI_KEYS != 'true'
+        run: echo 'Đã chạy bộ test với Chrome. Luồng Gemini → Codex cần cả hai secret của repo.' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cài Codex CLI và Gemini (agy)
+        if: env.HAS_AI_KEYS == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          npm install -g @openai/codex
+          printenv OPENAI_API_KEY | codex login --with-api-key
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          mkdir -p "$HOME/.gemini/antigravity-cli"
+          printf '%s\n' '{"modelProvider":"gemini"}' > "$HOME/.gemini/antigravity-cli/settings.json"
+          # Ứng dụng mở bằng LaunchServices (như Finder) và LaunchAgent không nhận biến của shell này.
+          # Đặt khóa Gemini cho phiên launchd của runner; PATH vẫn giữ mặc định của launchd.
+          launchctl setenv GEMINI_API_KEY "$GEMINI_API_KEY"
+
+      - name: Codex MCP smoke
+        if: env.HAS_AI_KEYS == 'true'
+        run: node tests/codex-smoke.mjs
+
+      - name: Gemini (agy) smoke, lô hỗn hợp
+        if: env.HAS_AI_KEYS == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: node tests/agy-smoke.mjs
+
+      - name: Luồng qua shortcut, LaunchAgent và dashboard
+        if: env.HAS_AI_KEYS == 'true'
+        env:
+          DIMO_REPORT: ${{ runner.temp }}/vision-flow-report.json
+          # Runner là máy tạm; LaunchAgent của lượt chạy được gỡ ngay sau khi phân tích xong.
+          DIMO_ALLOW_LAUNCHAGENT: '1'
+        run: node tests/vision-flow.mjs
+
+      - name: Lưu báo cáo
+        if: always() && env.HAS_AI_KEYS == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vision-flow-report-${{ matrix.os }}
+          path: ${{ runner.temp }}/vision-flow-report.json
+          if-no-files-found: ignore
+
+      - name: Gỡ khóa khỏi phiên launchd
+        if: always()
+        run: launchctl unsetenv GEMINI_API_KEY || true

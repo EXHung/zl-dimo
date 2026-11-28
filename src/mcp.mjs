@@ -5,10 +5,11 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { z } from 'zod';
 import { identifier, messageKind, systemStatus } from './collector.mjs';
 import { attachmentsFor, groups, loadAttachment, messageContext, messageRevision, messages, readGaps } from './database.mjs';
-import { batchId, bounds, claimBatch, completeBatch, dateSchema, ensureAiAllowed, idSchema,
+import { batchId, bounds, canSeeImages, claimBatch, completeBatch, dateSchema, ensureAiAllowed, idSchema,
   promotionHistory, promotionStatus, queryPromotions, submissionSchema, submitBatch } from './extraction.mjs';
 import { buildReport } from './reporting.mjs';
 import { runOcr } from './ocr.mjs';
+import { readAttachmentDocument } from './documents.mjs';
 import { experienceCategory, experienceInput, listExperiences, saveExperience } from './experiences.mjs';
 import { listSupplierUpdates, saveSupplierUpdate, supplierUpdate } from './supplier-updates.mjs';
 import { indexRateSource, matchRateSources, publishRateCatalog, rateComparison, rateSourceIndex, rateSources, saveRateComparison, sheetUrl } from './rate-sources.mjs';
@@ -17,6 +18,13 @@ import { fold, json } from './runtime.mjs';
 const maxFrame = 256 * 1024;
 const maxOutput = 196 * 1024;
 const string = z.string().trim().min(1).max(250);
+// The analysis runner names its engine for this MCP process (for example `gemini`). That name wins over any value
+// the model passes, so the extractor recorded on each batch always matches the engine that ran it.
+const runnerExtractor = () => /^[a-z][a-z0-9-]{0,39}$/.test(process.env.DIMO_EXTRACTOR ?? '') ? process.env.DIMO_EXTRACTOR : null;
+// The runner also says which queue this process works on: the normal backlog, or messages waiting for an image reader.
+const runnerQueue = () => process.env.DIMO_QUEUE === 'image' ? 'image' : 'pending';
+// An MCP client started without a runner (for example Codex opened by hand) keeps the previous behaviour: it can see images.
+const engine = () => runnerExtractor() ?? 'codex';
 const range = {
   from: dateSchema.optional(),
   through: dateSchema.optional(),
@@ -62,8 +70,9 @@ function definitions(db, dirs) {
   const call = (description, schema, handler, annotations = readOnly) => ({ description, schema, handler, annotations });
   const list = (args, extra) => page(messages(db, { ...args, ...bounds(args.from, args.through), ...extra, limit: args.limit + 1 }), args.limit);
   return new Map(Object.entries({
-    get_system_status: call('Read local collector and database health without message contents.', z.strictObject({}),
-      () => systemStatus(db)),
+    get_system_status: call('Read local collector and database health without message contents, and which engine and queue this session runs.',
+      z.strictObject({}), () => ({ ...systemStatus(db),
+        runner: { engine: engine(), queue: runnerQueue(), can_read_images: canSeeImages(engine()) } })),
     list_monitored_groups: call('List active groups and collection status, filtered by stable group ID cursor.',
       z.strictObject({ after: identifier.optional(), limit: pagination.limit }), args => {
       const rows = groups(db, true).filter(item => !args.after || item.id > args.after)
@@ -75,7 +84,7 @@ function definitions(db, dirs) {
     get_unprocessed_messages: call('Lease the pending batch or resume the current lease. If staged, complete it. Pending includes prior days.',
       z.strictObject({ limit: z.number().int().min(1).max(8).default(8), extractor: string.default('codex') }),
       args => {
-        const batch = claimBatch(db, args);
+        const batch = claimBatch(db, { ...args, extractor: runnerExtractor() ?? args.extractor, queue: runnerQueue() });
         const sources=rateSources(dirs);
         const hints=batch.messages.flatMap(message=>{
           const matches=matchRateSources(sources,[message.group_name,message.body].filter(Boolean).join(' ')).slice(0,8);
@@ -127,8 +136,14 @@ function definitions(db, dirs) {
       const rows = attachmentsFor(db, args.messageId, args.revision).filter(item => item.id > (args.after ?? 0));
       return page(rows, args.limit);
     }),
-    get_attachment_image: call('Read one validated PNG, JPEG, GIF or WebP as MCP image content up to 2 MiB.',
-      z.strictObject({ attachmentId: idSchema }), args => attachmentImage(db, dirs, args.attachmentId)),
+    get_attachment_image: call('Read one validated PNG, JPEG, GIF or WebP as MCP image content up to 2 MiB. Engines that cannot see images get IMAGE_REQUIRES_VISION_ENGINE and report needs_image instead.',
+      z.strictObject({ attachmentId: idSchema }), args => {
+        if (!canSeeImages(engine())) throw new Error('IMAGE_REQUIRES_VISION_ENGINE');
+        return attachmentImage(db, dirs, args.attachmentId);
+      }),
+    read_attachment_document: call('Read the text of one stored partner file (PDF, Excel, Word, PowerPoint, CSV), 12000 characters per call; pass next_offset to continue. The text becomes quotable evidence with attachment_id.',
+      z.strictObject({ attachmentId: idSchema, offset: z.number().int().min(0).max(10_000_000).default(0) }),
+      args => readAttachmentDocument(db, dirs, args.attachmentId, { offset: args.offset }), write),
     run_attachment_ocr: call('Transcribe one locally stored image using offline Vietnamese and English models.',
       z.strictObject({ attachmentId: idSchema }), async args => {
         if (recognizing) throw new Error('OCR_BUSY');
@@ -151,9 +166,9 @@ function definitions(db, dirs) {
         limit: z.number().int().min(1).max(3).default(2) }),
       args => promotionHistory(db, args.id, args)),
     submit_promotions: call('Validate and stage structured promotions and dispositions for every message in the leased batch.',
-      submissionSchema, args => submitBatch(db, args), write),
+      submissionSchema, args => submitBatch(db, args, { engine: runnerExtractor() }), write),
     complete_processing_batch: call('Atomically persist staged proposals, evidence, versions and processing state.',
-      z.strictObject({ batchId }), args => completeBatch(db, args.batchId), write),
+      z.strictObject({ batchId }), args => completeBatch(db, args.batchId, { engine: runnerExtractor() }), write),
     get_collection_gaps: call('Read periods that may have incomplete data.',
       z.strictObject({ ...range, ...pagination }), args => page(readGaps(db, {
         ...args, ...bounds(args.from, args.through), limit: args.limit + 1,

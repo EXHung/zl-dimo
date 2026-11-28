@@ -82,7 +82,29 @@ Dùng `node src/cli.mjs groups exclude --live --name "Tên nhóm nội bộ" --c
 
 **Quét tin tiếp** lưu tin từ giây liền sau thời điểm quét gần nhất của từng nhóm. Ví dụ, nhóm quét lúc `10:00:00` chỉ lưu thêm tin từ `10:00:01` trong lượt này.
 
+Tệp đối tác gửi qua Zalo (PDF, Excel, Word, PowerPoint, CSV) được tải bản gốc vào kho. Khi phân tích, Codex đọc nội dung tệp bằng công cụ MCP `read_attachment_document` và trích dẫn nguyên văn làm bằng chứng. PDF được đọc bằng gói `pdfjs-dist`; các loại tệp khác đọc bằng thư viện có sẵn của Node. Mỗi lô phân tích chỉ gồm tin của một nhóm, và backend chạy Codex thành nhiều phiên ngắn, mỗi phiên tối đa 5 lô.
+
 Khi phân tích qua MCP, Codex gọi `get_processing_reference` theo nhóm để tra kinh nghiệm tham khảo, bảng giá hợp tác và chính sách phòng. Quy trình và cách phân loại nằm trong [hướng dẫn phân tích](prompts/DAILY_EXTRACTION.md).
+
+Có thể chọn model phân tích Codex hoặc Gemini trong dashboard. Gemini (lệnh `agy`) chạy qua Agent Client Protocol (`agy acp`), không qua chế độ `-p`. Với mỗi phiên:
+
+- DIMO tạo một thư mục làm việc tạm rỗng và gắn MCP `dimo-zalo` cho riêng phiên đó, không sửa cấu hình MCP chung của `agy`. Dữ liệu `agy` ghi cho phiên (hội thoại, transcript, ảnh và kết quả dài) nằm trong thư mục riêng `~/.gemini/dimo-acp-<mã>`. DIMO xóa thư mục này khi phiên kết thúc, và dọn thư mục sót của phiên bị ngắt sau 6 giờ.
+- DIMO chọn model trong phiên, ví dụ `gemini-4-neon-medium`, và gửi kèm toàn văn hướng dẫn phân tích, nên model không cần đọc tệp trong dự án.
+- DIMO tự trả lời mọi yêu cầu cấp quyền: chỉ cho phép một lần với công cụ của `dimo-zalo`. DIMO không chọn "luôn cho phép" nên không ghi quy tắc vào cài đặt `agy`.
+- `agy` lưu kết quả công cụ dài hơn khoảng 10 KB thành tệp trong thư mục của phiên, model chỉ thấy bản bị cắt đoạn giữa. Vì vậy model được mở đúng các tệp trong thư mục đó để đọc đủ tài liệu. Lệnh đọc tệp của `agy` không hỏi quyền, nên DIMO tự theo dõi: đọc tệp ngoài thư mục phiên, lệnh shell, ghi tệp, trình duyệt, web hay công cụ của plugin khác đều làm DIMO hủy lượt ngay.
+- Gemini không xem ảnh gốc. Tin có ảnh vẫn do Gemini xử lý khi chữ trong tin và OCR đã đủ. Khi phải nhìn ảnh gốc mới xác định được giá, hạng phòng, khoảng ngày đóng bán hay điều kiện, kể cả khi OCR báo hoàn tất nhưng thiếu số liệu, Gemini báo `needs_image`. Tin đó chuyển sang trạng thái **Chờ model đọc ảnh** (`awaiting_image`, bảng `image_requests`, gắn với đúng phiên bản tin). MCP từ chối `get_attachment_image` và trích dẫn ngoài OCR với engine không xem được ảnh (`IMAGE_REQUIRES_VISION_ENGINE`). Các tin khác trong lô vẫn hoàn tất bình thường. Khi chỉ còn tin cần đọc ảnh, vòng phân tích dừng với lý do `image_required` và không gọi Gemini thêm.
+- Lượt kết thúc khi `agy` trả `stopReason`. DIMO đóng phiên, đóng tiến trình và xóa các thư mục tạm. Quá 15 phút thì DIMO hủy lượt rồi dừng tiến trình (Codex: 10 phút).
+- Lô do Gemini xử lý mang nhãn `extractor = gemini`, do bộ chạy đặt; giá trị model tự truyền bị bỏ qua. Khóa `analysis_last_session` trong bảng `settings` lưu tóm tắt phiên gần nhất: lý do dừng, số token, số lần gọi công cụ, số tệp đã mở và tên công cụ bị chặn. Tóm tắt không chứa nội dung tin.
+
+`node tests/agy-smoke.mjs` chạy thử Gemini qua ACP và MCP trên kho tổng hợp (mặc định `gemini-4-neon-medium`). Lệnh này dùng quota model.
+
+Ở **Thao tác**, mục **Tin chờ đọc ảnh gốc** báo số tin chờ và lý do, ví dụ “Có 3 tin cần đọc ảnh gốc. Đổi sang Codex để xử lý tiếp.” Nút **Tiếp tục bằng Codex** chỉ chạy sau khi bấm và xác nhận, chỉ lấy các tin đang chờ đọc ảnh, và không đổi model mặc định. Codex dùng model Codex đã chọn, nếu không có thì dùng model mặc định từ lần quét model gần nhất. Trước khi chạy, DIMO kiểm tra Codex như bước Kiểm tra Codex. Nếu Codex chưa cài, chưa đăng nhập hoặc chưa có model, hàng chờ giữ nguyên và trang chỉ sang **Kiểm tra hệ thống**. Sau lượt chạy, trang báo số tin đã xử lý và số còn chờ. Ảnh Codex vẫn không đọc rõ chuyển sang cần người duyệt; đề xuất chỉ dựa trên phần Codex đọc từ ảnh (OCR không xác minh được) cũng chờ người xác nhận như trước. Bấm hai lần, tải lại trang hay khởi động lại dashboard đều nhập vào cùng một lượt; lượt bị ngắt được báo là dừng giữa chừng và chạy tiếp từ lô Codex đang mở.
+
+DIMO tìm Codex CLI theo thứ tự: đường dẫn đã lưu, `PATH`, gói npm, rồi bản đi kèm ứng dụng Codex desktop (Windows: gói Store, tra tên gói trong registry của người dùng; macOS: Homebrew và `Codex.app`, vì ứng dụng mở từ Finder hoặc LaunchAgent không có `PATH` của Terminal).
+
+`node src/cli.mjs analyze --live` chạy cùng bước phân tích mà lượt quét gọi sau khi lưu tin, với model đã chọn. `node tests/vision-acceptance.mjs` dựng kho tổng hợp và kiểm tra luồng Gemini → Tiếp tục bằng Codex trên Windows và macOS (xem ROADMAP, mục AI-VISION).
+
+`node tests/vision-flow.mjs` tự chạy trọn luồng đó trên dữ liệu tổng hợp. Script mở shortcut, kiểm tra Kiểm tra hệ thống, chọn Gemini, chạy phân tích, bấm Tiếp tục bằng Codex (kể cả bấm đúp và tải lại), dừng đột ngột dashboard rồi chạy tiếp, kiểm tra kho và dọn sạch. Lệnh này dùng quota Codex và Gemini. Trên macOS, workflow `.github/workflows/macos-acceptance.yml` chạy bộ test, hai smoke test và script này trên runner macOS của GitHub. Workflow chỉ chạy khi bấm **Run workflow** và cần hai secret `OPENAI_API_KEY`, `GEMINI_API_KEY`.
 
 ## Cài đặt và vận hành
 

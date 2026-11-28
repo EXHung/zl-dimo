@@ -18,6 +18,7 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "@tesseract.js-data/eng": "1.0.0",
     "@tesseract.js-data/vie": "1.0.0",
+    "pdfjs-dist": "6.5.438",
     "playwright": "1.65.1",
     "tesseract.js": "7.0.0",
     "zod": "4.6.7"

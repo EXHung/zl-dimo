@@ -269,3 +269,81 @@ test('Zalo DOM fixture matches the qualified group ID and reads a same-origin bl
     rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });
+
+test('Zalo files, captioned photos, link previews and lazy photos are read with their content', {
+  skip: process.env.DIMO_TEST_BROWSER !== '1' && 'Run with DIMO_TEST_BROWSER=1 and desktop Chrome installed',
+  timeout: 60000,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-zalo-files-'));
+  let context;
+  try {
+    const id = 'g1234567890123456789';
+    const base = Date.parse('2026-11-26T02:35:00.000Z');
+    const qid = n => '8999999999999@' + (base + n * 60000) + '_123456789012345678' + n + '_' + id;
+    const pdf = Buffer.from('%PDF-1.4\n% bảng giá mẫu\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n');
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aSx8AAAAASUVORK5CYII=', 'base64');
+    context = await launchProfile(paths('mock', root), true, { acceptDownloads: true });
+    await context.route('**/*', route => {
+      const url = route.request().url();
+      if (url === 'https://chat.zalo.me/') return route.fulfill({ body: '<!doctype html><meta charset="utf-8">', contentType: 'text/html' });
+      return route.abort();
+    });
+    const page = context.pages()[0] ?? await context.newPage();
+    await page.goto('https://chat.zalo.me/');
+    await page.evaluate(({ id, ids, png, pdf }) => {
+      const file = (row, name, body) => `<div class="chat-message"><div class="message-frame" data-qid="${row}"><div class="file-message-v2">
+        <div class="file-message__content-title truncate" title="${name}">${name.slice(0, 12)}…</div>
+        <span class="file-message__content-info-size">203.99 KB</span>
+        <a class="clickable file-message__actions download" title="Lưu về máy" data-body="${body}" data-name="${name}">tải</a></div></div></div>`;
+      // Like Zalo Web, "Lưu về máy" hands the file over as a blob download.
+      document.addEventListener('click', event => {
+        const button = event.target.closest('.file-message__actions.download');
+        if (!button) return;
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([Uint8Array.from(atob(button.dataset.body), c => c.charCodeAt(0))]));
+        link.download = button.dataset.name;
+        document.body.append(link);
+        link.click();
+        link.remove();
+      });
+      document.body.innerHTML = `
+        <div id="conversationList"><div class="msg-item" anim-data-id="${id}">
+          <div class="conv-item selected"><span class="conv-item-title__name"><span class="truncate">Nhóm mẫu</span></span></div>
+        </div></div>
+        <div id="chatViewContainer"><div class="header-title">Nhóm mẫu</div><div id="messageViewScroll">
+          ${file(ids[0], 'Bảng giá TA 2027 - Khách sạn mẫu.pdf', pdf)}
+          ${file(ids[1], 'Tệp giả mạo.pdf', btoa('not a pdf'))}
+          ${file(ids[2], 'Ghi âm.m4a', btoa('audio'))}
+          <div class="chat-message"><div class="message-non-frame"><div data-qid="${ids[3]}"><div class="img-msg-v2 photo-message-v2">
+            <div class="img-msg-v2__bub"></div><div class="img-msg-v2__cap"><span class="text">Ưu đãi Deluxe 950.000 VND</span></div></div></div></div></div>
+          <div class="chat-message"><div class="message-frame" data-qid="${ids[4]}"><div class="link-message">
+            <div class="link-message__text-wrapper">https://example.com/uu-dai</div>
+            <div class="link-message__link-title">Ưu đãi mùa đông</div></div></div></div>
+        </div></div>`;
+      // The photo appears a moment after its bubble is shown, as Zalo Web loads it lazily.
+      setTimeout(() => {
+        const image = document.createElement('img');
+        image.className = 'zimg-el';
+        image.src = URL.createObjectURL(new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))], { type: 'image/png' }));
+        document.querySelector('.img-msg-v2__bub').append(image);
+      }, 600);
+    }, { id, ids: [0, 1, 2, 3, 4].map(qid), png: png.toString('base64'), pdf: pdf.toString('base64') });
+    const s = defaultWebSelectors();
+    const rows = await readVisible(page, s, id);
+    assert.deepEqual(rows.map(row => row.kind), ['document', 'document', 'document', 'mixed', 'text']);
+    const [rate] = await rows[0].loadAttachments();
+    assert.deepEqual({ ...rate, bytes: rate.bytes.toString() }, { kind: 'document', name: 'Bảng giá TA 2027 - Khách sạn mẫu.pdf',
+      mime: 'application/pdf', bytes: pdf.toString() });
+    // A download whose bytes are not the declared type is not kept; an unsupported type is not downloaded at all.
+    assert.deepEqual(await rows[1].loadAttachments(), [{ kind: 'document', name: 'Tệp giả mạo.pdf', downloadStatus: 'unsupported' }]);
+    assert.deepEqual(await rows[2].loadAttachments(), [{ kind: 'document', name: 'Ghi âm.m4a', downloadStatus: 'unsupported' }]);
+    assert.equal(rows[3].text, 'Ưu đãi Deluxe 950.000 VND');
+    const [photo] = await rows[3].loadAttachments();
+    assert.equal(photo.mime, 'image/png');
+    assert.deepEqual(photo.bytes, png);
+    assert.equal(rows[4].text, 'https://example.com/uu-dai\nƯu đãi mùa đông');
+  } finally {
+    await context?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});

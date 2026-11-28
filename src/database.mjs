@@ -134,6 +134,27 @@ const migrations = [
   `
   ALTER TABLE supplier_mail_records ADD COLUMN created_at TEXT;
   `,
+  // Zalo messages read without a visible clock were stored undated; their id carries the send time (ms) after the "@".
+  `
+  UPDATE messages SET sent_at=strftime('%Y-%m-%dT%H:%M:%fZ', CAST(substr(source_key,18,13) AS INTEGER) / 1000.0, 'unixepoch')
+  WHERE sent_at IS NULL AND source='zalo-web' AND substr(source_key,1,3)='id:' AND substr(source_key,17,1)='@'
+    AND substr(source_key,31,1)='_' AND substr(source_key,4,13) NOT GLOB '*[^0-9]*' AND substr(source_key,18,13) NOT GLOB '*[^0-9]*'
+    AND CAST(substr(source_key,18,13) AS INTEGER) BETWEEN 1420070400000 AND 4102444800000;
+  `,
+  // An engine that cannot see images (Gemini) leaves messages that need the original image for a vision engine (Codex).
+  // Each request is tied to the message revision it was made for; leases record which queue they were claimed from.
+  `
+  ALTER TABLE processing_runs ADD COLUMN queue TEXT NOT NULL DEFAULT 'pending';
+  CREATE TABLE image_requests (
+    message_id INTEGER NOT NULL REFERENCES messages(id), revision INTEGER NOT NULL,
+    reason TEXT NOT NULL, requested_by TEXT NOT NULL, request_run TEXT NOT NULL REFERENCES processing_runs(id),
+    requested_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'waiting'
+      CHECK(status IN ('waiting','resolved','needs_review','superseded')),
+    resolved_by TEXT, resolve_run TEXT REFERENCES processing_runs(id), resolved_at TEXT,
+    PRIMARY KEY(message_id, revision)
+  );
+  CREATE INDEX image_requests_status ON image_requests(status, message_id);
+  `,
 ];
 
 export function openStore(dirs) {
@@ -305,6 +326,8 @@ function storeEvent(db, dirs, groupId, event, collectedAt) {
     db.prepare(`UPDATE messages SET sent_at=?,updated_at=?,sender=?,kind=?,body=?,body_search=?,reply_id=?,
       edited=?,recalled=?,metadata=?,content_hash=?,revision=?,processing_status='pending',processed_at=NULL WHERE id=?`)
       .run(...bindings, id);
+    // A new revision goes back to the normal queue; a wait for the image of an older revision no longer applies.
+    db.prepare("UPDATE image_requests SET status='superseded' WHERE message_id=? AND revision<? AND status='waiting'").run(id, revision);
   } else {
     id = Number(db.prepare(`INSERT INTO messages(sent_at,updated_at,sender,kind,body,body_search,reply_id,
       edited,recalled,metadata,content_hash,revision,group_id,source,account_id,source_id,source_key,collected_at)
@@ -417,6 +440,11 @@ export function attachmentsFor(db, id, revision) {
     a.download_status,a.ocr_status,substr(a.ocr_text,1,12000) AS ocr_text
     FROM attachments a JOIN messages m ON m.id=a.message_id
     WHERE m.id=? AND a.revision=COALESCE(?,m.revision) ORDER BY a.slot LIMIT 20`).all(id, revision ?? null);
+}
+
+// Full transcribed text of one attachment (OCR or file text); evidence is checked against all of it.
+export function attachmentText(db, id) {
+  return db.prepare('SELECT ocr_text FROM attachments WHERE id=?').get(id)?.ocr_text ?? null;
 }
 
 export function loadAttachment(db, dirs, id) {

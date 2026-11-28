@@ -100,10 +100,11 @@ export class MockCollector {
   async close() {}
 }
 
-async function backfillGroup(db,dirs,adapter,group,accountId,shouldRun,period) {
+export async function backfillGroup(db,dirs,adapter,group,accountId,shouldRun,period) {
   const source=dirs.mode==='mock' ? 'mock' : 'zalo-web';
-  const known=db.prepare('SELECT 1 FROM messages WHERE group_id=? AND source=? AND account_id=? AND source_key=?');
-  let downloads=12;
+  const known=db.prepare('SELECT id,revision,body,metadata FROM messages WHERE group_id=? AND source=? AND account_id=? AND source_key=?');
+  const keptFiles=db.prepare('SELECT download_status AS status FROM attachments WHERE message_id=? AND revision=?');
+  let downloads=40;
   let saved=0;
   let completeAttachments=true;
   let completeDates=true;
@@ -111,7 +112,12 @@ async function backfillGroup(db,dirs,adapter,group,accountId,shouldRun,period) {
     const events=[];
     for(const row of rows) {
       if(!shouldRun()) throw fault('SCAN_INTERRUPTED');
-      if(known.get(group.id,source,accountId,'id:'+row.sourceId)) continue;
+      const previous=known.get(group.id,source,accountId,'id:'+row.sourceId);
+      // A message saved before DIMO could read its file, photo or caption is read again so its record is completed.
+      if(previous) {
+        const files=keptFiles.all(previous.id,previous.revision);
+        if(files.length>=(row.attachmentCount ?? 0) && files.every(file=>settledFile(file.status)) && !(row.text && !previous.body)) continue;
+      }
       if(period) {
         const sent=Date.parse(row.sentAt);
         if(!Number.isFinite(sent)) { completeDates=false; continue; }
@@ -120,9 +126,10 @@ async function backfillGroup(db,dirs,adapter,group,accountId,shouldRun,period) {
       const {loadAttachments,attachmentCount,attachmentVersion,...data}=row;
       const attachments=loadAttachments && attachmentCount ? await loadAttachments(downloads) : data.attachments;
       downloads=Math.max(0,downloads-(attachmentCount ?? 0));
-      events.push({...data,attachments,source,accountId,groupId:group.id,metadata:{historical_evidence:true,
+      const earlier=previous ? parse(previous.metadata) : null;
+      events.push({...data,attachments,source,accountId,groupId:group.id,metadata:{...(earlier ?? {historical_evidence:true}),
         ...(attachmentVersion && {attachment_version:attachmentVersion})}});
-      if(attachments?.some(file=>file.kind==='image' && !file.bytes)) completeAttachments=false;
+      if(attachments?.some(file=>!file.bytes && (file.kind==='image' || !settledFile(file.downloadStatus)))) completeAttachments=false;
     }
     if(events.length) saved+=ingest(db,dirs,group,{events,preserveCollectionMark:true});
   };
@@ -138,6 +145,9 @@ async function backfillGroup(db,dirs,adapter,group,accountId,shouldRun,period) {
   else if(history.complete && completeDates) ingest(db,dirs,group,{events:[],preserveCheckpoint:true},new Date(period.until).toISOString());
   return {saved,complete:history.complete && completeDates && completeAttachments};
 }
+
+// Attachment states that need no further download: kept in the blob store, or permanently not kept (too large, other type).
+const settledFile = status => ['stored', 'too_large', 'unsupported'].includes(status);
 
 const zaloMessageTime = sourceId => {
   const epoch = Number(/^\d{13}@(\d{13})_\d{5,24}_[a-z]\d{8,24}$/.exec(sourceId ?? '')?.[1]);
@@ -166,15 +176,24 @@ export async function collectGroup(db, dirs, adapter, group, accountId) {
   if (!rows.length && webHistory?.limited && !tailExpiredByWebCutoff) {
     throw fault('GROUP_WEB_HISTORY_LIMIT');
   }
-  const gap = tail && anchor < 0 && !tailExpiredByWebCutoff
+  let gap = tail && anchor < 0 && !tailExpiredByWebCutoff
     ? (rows.length ? 'checkpoint_outside_viewport' : 'empty_viewport_with_checkpoint')
     : null;
+  // Zalo Web opens a chat on its last ~15 messages. When more arrived since the last visit, scroll back to the previous
+  // checkpoint and save everything in between instead of skipping it; the gap is kept only if that is not possible.
+  let recovered = 0;
+  const since = tailMs ?? (Number.isFinite(lastCollectedMs) ? lastCollectedMs : null);
+  if (gap === 'checkpoint_outside_viewport' && adapter.history && since !== null) {
+    const result = await backfillGroup(db, dirs, adapter, group, accountId, () => true, { since, until: Date.now() });
+    recovered = result.saved;
+    if (result.complete) gap = null;
+  }
   const source = dirs.mode === 'mock' ? 'mock' : 'zalo-web';
   const known = db.prepare('SELECT id,revision,kind,body,edited,recalled,metadata FROM messages WHERE group_id=? AND source=? AND account_id=? AND source_key=?');
   const savedFiles = db.prepare(`SELECT kind,name,mime,download_status AS downloadStatus,sha256 FROM attachments
     WHERE message_id=? AND revision=? ORDER BY slot`);
   const events = [];
-  let downloads = 12;
+  let downloads = 20;
   for (const [index, row] of rows.entries()) {
     const previous = checkpoint && known.get(group.id, source, accountId, 'id:' + row.sourceId);
     const shouldIngest = checkpoint && (!gap && index > anchor || previous);
@@ -203,14 +222,25 @@ export async function collectGroup(db, dirs, adapter, group, accountId) {
         const saved = unchanged ? savedFiles.all(previous.id, previous.revision) : [];
         // Only rows whose bytes are really in the blob store count as cached; anything else is downloaded again.
         const cached = saved.length === attachmentCount && saved.every(item =>
-          item.downloadStatus === 'stored' && item.sha256 || item.kind === 'document');
+          item.downloadStatus === 'stored' && item.sha256 || ['too_large', 'unsupported'].includes(item.downloadStatus));
         attachments = cached ? saved.map(({ sha256: _hash, ...item }) => item) : await loadAttachments(downloads);
         if (!cached) downloads = Math.max(0, downloads - attachmentCount);
+        // A photo that did not load this time (Zalo loads it only on screen) is the same picture as the one already kept:
+        // when nothing new could be read and the text is unchanged, keep the stored files instead of a new revision.
+        const nothingRead = !cached && attachments.every(item => !item.bytes);
+        const kept = nothingRead && previous && !previous.recalled && (normalized.text ?? null) === previous.body
+          ? savedFiles.all(previous.id, previous.revision) : [];
+        if (kept.length && kept.length >= attachmentCount && kept.every(item => item.downloadStatus === 'stored' && item.sha256)) {
+          attachments = kept.map(({ sha256: _hash, ...item }) => item);
+          metadata = previousMetadata.attachment_version ? { attachment_version: previousMetadata.attachment_version } : normalized.metadata;
+          kind = previous.kind;
+        }
       }
     }
-    events.push({ ...normalized, kind, attachments, source, accountId, groupId: group.id, metadata });
+    events.push({ ...normalized, sentAt: normalized.sentAt ?? (zaloMessageTime(row.sourceId) === null ? null
+      : new Date(zaloMessageTime(row.sourceId)).toISOString()), kind, attachments, source, accountId, groupId: group.id, metadata });
   }
-  return ingest(db, dirs, group, {
+  return recovered + ingest(db, dirs, group, {
     events, checkpoint: { tail: ids.at(-1) ?? (checkpoint?.tail || null) },
     gap,
   });

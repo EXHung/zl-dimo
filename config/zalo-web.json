@@ -16,5 +16,10 @@
   "time": ".card-send-time__sendTime",
   "text": ".text-message__container",
   "image": "img.zimg-el",
+  "document": ".file-message-v2",
+  "documentName": ".file-message__content-title",
+  "documentSize": ".file-message__content-info-size",
+  "documentDownload": "a.file-message__actions.download",
+  "caption": ".img-msg-v2__cap, .link-message__text-wrapper, .link-message__link-title, .link-message__link-description",
   "attachmentOrigins": []
 }

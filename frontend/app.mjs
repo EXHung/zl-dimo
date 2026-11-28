@@ -52,6 +52,7 @@ const statusLabels = {
   running: ['Đang chạy','success'], retrying: ['Đang thử kết nối','warning'], connecting: ['Đang kết nối','info'],
   stopped: ['Đã dừng','warning'], unknown: ['Chưa rõ','warning'], verified: ['Đã xác minh','success'],
   unverified: ['Chưa xác minh','info'], needs_review: ['Cần xác minh','warning'], cancelled: ['Đã hủy','error'],
+  stop_sell: ['Đóng bán','error'], sold_out: ['Hết phòng','warning'],
   never_started: ['Chưa chạy','info'], waiting_groups: ['Chờ nhóm','info'], heartbeat_stale: ['Cần kiểm tra','warning'],
   action_required: ['Cần thao tác','warning'], crashed: ['Đã gặp lỗi','error'],
   done: ['Đã xong','success'], failed: ['Chưa hoàn tất','warning'], queued: ['Đã xếp hàng','info'],
@@ -110,6 +111,13 @@ function scannedGroups(scan) {
     : empty('Báo cáo lượt quét này chưa lưu danh sách tên nhóm.'));
 }
 
+const dayTypeLabels = { weekday: 'Đầu tuần', weekend: 'Cuối tuần', holiday: 'Ngày lễ', all: 'Tất cả các ngày' };
+const rateDayLabel = conditions => {
+  const type = dayTypeLabels[conditions?.day_type] ?? null;
+  const days = conditions?.days ? String(conditions.days).trim() : null;
+  return type && days ? type + ' (' + days + ')' : (type ?? days ?? '');
+};
+
 function sourceDetail({ versions, sources }) {
   const snapshot = versions[0]?.snapshot;
   const rules = snapshot?.conditions ?? {};
@@ -123,11 +131,21 @@ function sourceDetail({ versions, sources }) {
   const conditions = [['Điều kiện', rules.other], ['Thuế phí', rules.taxes_fees ?? rate?.conditions?.taxes_fees],
     ['Quyền lợi', rules.inclusions ?? rate?.conditions?.inclusions], ['Hủy phòng', rules.cancellation ?? rate?.conditions?.cancellation]]
     .filter(([, value]) => value);
+  const rateRows = snapshot?.rates?.length > 1 ? snapshot.rates.map(item => {
+    const note = [rateDayLabel(item.conditions), item.conditions?.guest_count ? item.conditions.guest_count + ' khách' : '',
+      item.conditions?.other].filter(Boolean).join(' · ');
+    const stay = item.stay_start || item.stay_end ? dateRange(item.stay_start, item.stay_end) : '—';
+    const price = money(item.price, item.currency) + (item.unit ? ' / ' + item.unit : '');
+    return cells('<strong>' + escape(item.room || 'Chưa nêu hạng') + '</strong>', escape(note || '—'),
+      escape(stay), '<strong class="amount">' + escape(price) + '</strong>');
+  }).join('') : '';
   const overview = snapshot ? '<h3 class="offer-property">' + escape(snapshot.property) + '</h3><p>' + escape(snapshot.title) + '</p>' +
     '<dl class="offer-facts">' + fact('Mức ưu đãi', escape(amount(snapshot)), 'offer-fact-price') +
     (dates.map(([label, from, through]) => fact(label, escape(dateRange(from, through)))).join('') || fact('Thời hạn', 'Chưa nêu')) +
     (rules.minimum_guests ? fact('Quy mô đoàn', 'Từ ' + escape(rules.minimum_guests) + ' khách') : '') +
-    (rate?.room ? fact('Hạng phòng', escape(rate.room)) : '') + '</dl>' +
+    (rate?.room ? fact('Hạng phòng', escape(rate.room)) : '') +
+    (rateDayLabel(rate?.conditions) ? fact('Ngày áp dụng', escape(rateDayLabel(rate.conditions))) : '') + '</dl>' +
+    (rateRows ? table(['Hạng phòng', 'Áp dụng', 'Lưu trú', 'Giá'], rateRows, 'offer-table') : '') +
     (conditions.length ? '<dl class="offer-conditions">' + conditions.map(([label, value]) => fact(label, emphasize(value))).join('') + '</dl>' : '') : '';
   const excerpts = sources.map(source => '<div class="entry"><div class="entry-top"><strong>' +
     escape(groupName(source.group_id)) + '</strong><time>' + escape(at(source.sent_at)) +
@@ -163,6 +181,9 @@ function query(view, filters = {}) {
 }
 const read = async (view, filters) => (await request(query(view, filters))).json();
 const notices = {
+  VISION_NOTHING_WAITING: 'Không còn tin nào chờ đọc ảnh gốc.',
+  VISION_PASS_FAILED: 'Lượt Codex chưa hoàn tất. Các tin chờ được giữ nguyên; bấm Tiếp tục bằng Codex để chạy lại.',
+  PARTNER_AI_APPROVAL_REQUIRED: 'Chưa có quyền phân tích dữ liệu đối tác bằng AI.',
   FORBIDDEN: 'Phiên xem đã hết hạn. Mở lại Dimo Travel từ biểu tượng trên máy.',
   NOT_FOUND: 'Máy chủ dashboard đang chạy bản cũ hơn giao diện. Hãy mở lại Dimo Travel từ biểu tượng trên máy.',
   INVALID_ARGUMENTS: 'Kiểm tra lại bộ lọc và ngày nhập.',
@@ -241,6 +262,8 @@ const notices = {
   MAIL_READ_FAILED: 'Lượt quét Gmail gần nhất có thư chưa đọc được.',
   MAIL_DOWNLOAD_FAILED: 'Lượt quét Gmail gần nhất có tệp đính kèm chưa tải được.',
   MAIL_SCAN_INTERRUPTED: 'Lượt quét Gmail gần nhất bị dừng giữa chừng.',
+  LISTING_TRUNCATED: 'Danh sách thư dài hơn giới hạn số trang nên chưa liệt kê hết. Hãy quét khoảng ngắn hơn.',
+  MAIL_DATE_UNREADABLE: 'Không đọc được ngày gửi của thư nên chưa lưu được.',
 };
 const humanNotice = (code, fallback = 'Có sự cố tạm thời khi đồng bộ dữ liệu.') =>
   notices[String(code ?? '').toUpperCase()] ?? fallback;
@@ -248,10 +271,11 @@ const displayError = error => humanNotice(error?.message,
   'Không tải được dữ liệu hoặc không thể áp dụng thao tác. Hãy làm mới rồi thử lại.');
 
 const scanKinds={catalog:'Quét nhóm',next:'Quét tin tiếp',history:'Quét tin tất cả',saved:'Quét tin nhóm đã lưu',retry:'Quét lại nhóm lỗi'};
-const scanLabels={queued:'Đã xếp hàng',running:'Đang quét',analyzing:'Đang xử lý với Codex',done:'Đã xong',failed:'Lượt quét bị gián đoạn'};
+const scanLabels={queued:'Đã xếp hàng',running:'Đang quét',analyzing:'Đang phân tích bằng AI',done:'Đã xong',failed:'Lượt quét bị gián đoạn'};
 const scanActive=job=>['queued','running','analyzing'].includes(job?.status);
 const analysisLabels={approval_required:'Đã lưu tin cục bộ. Codex đang chờ quyền phân tích dữ liệu đối tác.',
-  processed:'Codex đã xử lý hàng đợi.',pending:'Codex đã chạy, hàng đợi còn tin.',no_pending:'Không có tin chờ phân tích.',
+  processed:'Đã phân tích xong hàng đợi.',pending:'Đã phân tích, hàng đợi còn tin.',no_pending:'Không có tin chờ phân tích.',
+  image_required:'Đã phân tích phần đọc được từ chữ và OCR. Còn tin cần đọc ảnh gốc, xem mục Tin chờ đọc ảnh gốc.',
   failed:'Đã lưu tin cục bộ. Codex chưa hoàn tất phân tích.'};
 let scanTimer;
 let openCatalogAfter;
@@ -274,6 +298,68 @@ function scanSummary(job,aiReady) {
     (job.error ? '<br>' + escape(humanNotice(job.error)) : '') + '</p>';
 }
 
+// Messages Gemini left for a model that can read images, and the pass the user starts with "Tiếp tục bằng Codex".
+const visionActive = job => ['queued','running'].includes(job?.status);
+const visionReasons = { evidence: 'Chữ OCR chưa đủ để xác minh giá hoặc điều kiện trong ảnh' };
+const visionBlocked = {
+  CODEX_CLI_UNAVAILABLE: 'Máy này chưa có Codex CLI.',
+  CODEX_MODEL_SCAN_FAILED: 'Codex chưa đăng nhập hoặc chưa có model sẵn sàng.',
+};
+
+function visionSummary(vision) {
+  const job = vision?.job;
+  const waiting = vision?.waiting ?? 0;
+  const lines = [];
+  if (visionActive(job)) {
+    lines.push('<p class="notice info"><strong>Codex đang đọc ảnh gốc…</strong>' +
+      (job.processed || job.needsReview ? ' Đã xử lý ' + escape(job.processed) + ' tin' + (job.needsReview ? ', ' + escape(job.needsReview) + ' tin cần người duyệt' : '') + '.' : '') + '</p>');
+  } else if (job?.status === 'done') {
+    lines.push('<p class="notice ' + (job.remaining ? 'warning' : 'success') + '"><strong>Codex đã xử lý ' + escape(job.processed) +
+      ' tin, còn ' + escape(job.remaining) + ' tin chờ.</strong>' +
+      (job.needsReview ? '<br>' + escape(job.needsReview) + ' tin Codex vẫn không đọc rõ ảnh đã chuyển sang cần người duyệt.' : '') + '</p>');
+  } else if (job?.status === 'blocked') {
+    lines.push('<p class="notice warning"><strong>Chưa chạy được Codex.</strong> ' + escape(visionBlocked[job.error] ?? humanNotice(job.error)) +
+      ' Các tin chờ được giữ nguyên. Mở Kiểm tra hệ thống để cài hoặc đăng nhập Codex, rồi bấm Tiếp tục bằng Codex.</p>' +
+      '<div class="actions">' + button('Mở Kiểm tra hệ thống', 'open-preflight', 'outline') + '</div>');
+  } else if (job?.status === 'interrupted' || job?.status === 'failed') {
+    lines.push('<p class="notice warning">' + escape(job.status === 'interrupted'
+      ? 'Lượt Codex trước bị dừng giữa chừng. Các tin chờ được giữ nguyên; bấm Tiếp tục bằng Codex để chạy tiếp.'
+      : humanNotice(job.error ?? 'VISION_PASS_FAILED')) + '</p>');
+  }
+  return lines.join('');
+}
+
+function visionPanel(vision) {
+  if (!vision?.available || (!vision.waiting && !vision.job)) return '';
+  const reasons = (vision.reasons ?? []).map(item => '<li>' + escape((visionReasons[item.reason] ?? item.reason) +
+    (item.count > 1 ? ' (' + item.count + ' tin)' : '')) + '</li>').join('');
+  const head = vision.waiting
+    ? '<p class="notice warning" data-vision-waiting="' + escape(vision.waiting) + '"><strong>Có ' + escape(vision.waiting) +
+      ' tin cần đọc ảnh gốc. Đổi sang Codex để xử lý tiếp.</strong><br>Gemini đã xử lý các tin đọc được từ chữ và OCR. ' +
+      'Lượt Codex chỉ lấy các tin đang chờ đọc ảnh và không đổi model mặc định.</p>' +
+      (reasons ? '<details class="fold"><summary>Lý do chờ</summary><ul>' + reasons + '</ul></details>' : '')
+    : '<p class="subtle">Không còn tin chờ đọc ảnh gốc.</p>';
+  return panel('Tin chờ đọc ảnh gốc', '<div class="panel-body">' + head +
+    '<div class="actions">' + button('Tiếp tục bằng Codex', 'vision-continue', 'secondary',
+      'id="vision-continue"' + (!vision.waiting || visionActive(vision.job) ? ' disabled' : '')) + '</div>' +
+    '<div id="vision-status" class="scan-progress" role="status">' + visionSummary(vision) + '</div></div>', 'major', 'vision-queue');
+}
+
+function applyVisionStatus(vision) {
+  const target = byId('vision-status');
+  if (target) target.innerHTML = visionSummary(vision);
+  const control = byId('vision-continue');
+  if (control) control.disabled = !vision?.waiting || visionActive(vision?.job);
+}
+
+async function startVision() {
+  const control = byId('vision-continue');
+  if (control) control.disabled = true;
+  await request('/api/vision/continue', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ confirmed: true }) });
+  await refresh();
+}
+
 function showCatalog(catalog) {
   if(!catalog || scanDialog.open) return;
   selectedCatalog=catalog.id;
@@ -293,7 +379,9 @@ function mailScanFacts(r) {
   return chips([chip(r.threadsInWindow, 'cuộc hội thoại'), chip(r.incomingMessagesInWindow, 'thư đến'),
     chip(r.messagesRead, 'thư đã đọc'), chip(r.relevantMessages, 'thư có dữ liệu'),
     chip('+' + (r.newRecords ?? 0), 'bản ghi mới'), chip('+' + (r.newFiles ?? 0), 'tệp mới'),
-    r.updatedRateSources ? chip(r.updatedRateSources, 'bảng Sheets cập nhật') : '']);
+    r.updatedRateSources ? chip(r.updatedRateSources, 'bảng Sheets cập nhật') : '',
+    r.priceRequestThreads ? chip(r.priceRequestsAnswered + '/' + r.priceRequestThreads, 'chuỗi xin giá có trả lời') : '',
+    r.driveLinks ? chip(r.driveLinks, 'liên kết Drive cần mở tay') : '']);
 }
 
 function mailScanIssues(r) {
@@ -350,6 +438,7 @@ function applyScanStatus(result) {
   if(!target) return;
   target.innerHTML=scanSummary(result.job,result.aiReady);
   applyMailScanStatus(result);
+  applyVisionStatus(result.vision);
   const issues=byId('manual-scan-errors');
   const rows=result.failures?.rows ?? [];
   const wasOpen=issues.querySelector('details')?.open;
@@ -364,16 +453,16 @@ function applyScanStatus(result) {
   }
 }
 
-function pollScan(job, mailJob) {
+function pollScan(job, mailJob, visionJob) {
   clearTimeout(scanTimer);
-  if(!scanActive(job) && !mailScanActive(mailJob)) return;
+  if(!scanActive(job) && !mailScanActive(mailJob) && !visionActive(visionJob)) return;
   scanTimer=setTimeout(async()=>{
     if(state.view!=='operations') return;
     try {
       const next=await read('scan');
       if(state.view!=='operations') return;
       applyScanStatus(next);
-      if(scanActive(next.job) || mailScanActive(next.mailScan)) pollScan(next.job, next.mailScan);
+      if(scanActive(next.job) || mailScanActive(next.mailScan) || visionActive(next.vision?.job)) pollScan(next.job, next.mailScan, next.vision?.job);
       else await refresh();
     } catch(error) { announce(displayError(error),'error'); }
   },2000);
@@ -639,16 +728,22 @@ function compare() {
   const b = comparable ? right.rates[0] : {};
   const basis = ['room','unit','currency','stay_start','stay_end'];
   const termsMatch = comparable && basis.every(key => a[key] && a[key] === b[key]) &&
+    (a.conditions?.day_type ?? null) === (b.conditions?.day_type ?? null) &&
+    normalized(a.conditions?.days) === normalized(b.conditions?.days) &&
     Number.isFinite(a.price) && Number.isFinite(b.price) && typeof left.conditions?.taxes_fees === 'string' &&
     normalized(left.conditions.taxes_fees) === normalized(right.conditions?.taxes_fees);
   const difference = termsMatch ? Math.abs(a.price - b.price) : null;
   const supplier = item => item.supplier || groupName(item.group_id);
   const detailedPrice = item => item.rates.length > 1 && item.conditions?.discount_percent == null
-    ? item.rates.map(rate => (rate.room || 'Chưa nêu hạng') + ' · ' + money(rate.price, rate.currency)).join('\n')
+    ? item.rates.map(rate => [rate.room || 'Chưa nêu hạng', rateDayLabel(rate.conditions),
+      money(rate.price, rate.currency)].filter(Boolean).join(' · ')).join('\n')
     : amount(item);
+  const leftDays = rateDayLabel(a.conditions);
+  const rightDays = rateDayLabel(b.conditions);
   const lines = [
     ['Mức ưu đãi', detailedPrice(left), detailedPrice(right)],
     ['Hạng phòng', a.room, b.room],
+    ...(leftDays || rightDays ? [['Ngày áp dụng', leftDays || null, rightDays || null]] : []),
     ['Đơn vị', a.unit, b.unit],
     ['Ngày lưu trú', a.stay_start && day(a.stay_start) + ' – ' + day(a.stay_end),
       b.stay_start && day(b.stay_start) + ' – ' + day(b.stay_end)],
@@ -903,6 +998,7 @@ function pageMarkup(result) {
       '<div id="mail-scan-status" class="scan-progress" role="status"></div></div>';
     const codex='<div id="codex-models-panel" class="panel-body">' + codexModelsMarkup(result.codex) + '</div>';
     return '<div class="stack">' + dailyNoticePanel(result.notice) + panel('Quét Zalo theo yêu cầu',controls,'major','zalo-scan') +
+      visionPanel(result.vision) +
       panel('Quét Gmail nhà cung cấp',mailControls,'major','gmail-scan') +
       panel('Model phân tích',codex,'cyan','ai-model') + '</div>';
   }
@@ -973,7 +1069,7 @@ async function refresh() {
     state.data = result;
     content.innerHTML = pageMarkup(result);
     if (state.view === 'offers') compare();
-    if (state.view === 'operations') { applyScanStatus(result); pollScan(result.job, result.mailScan); }
+    if (state.view === 'operations') { applyScanStatus(result); pollScan(result.job, result.mailScan, result.vision?.job); }
     maybeStartTour();
   } catch (error) {
     if (version !== state.version) return;
@@ -1123,6 +1219,7 @@ dialog.addEventListener('close', async () => {
   if (dialog.returnValue !== 'confirm' || !action) return;
   try {
     if(action.action==='manual-scan') { await startScan(action.kind); return; }
+    if(action.action==='vision-continue') { await startVision(); return; }
     if(action.action==='install-tool') { await openToolInstaller(action); return; }
     await request('/api/action', { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify(action) });
     await refresh();
@@ -1236,6 +1333,18 @@ content.addEventListener('click', async event => {
     }
     return;
   }
+  if(action==='vision-continue') {
+    if(control.disabled) return;
+    const waiting=state.data?.vision?.waiting ?? 0;
+    pendingAction={action};
+    byId('confirm-text').textContent='Chuyển ' + waiting + ' tin chờ đọc ảnh gốc sang Codex cho lượt này? ' +
+      'Codex sẽ xem ảnh của các tin đó qua MCP. Model phân tích mặc định không đổi.';
+    byId('confirm-button').className='button';
+    dialog.returnValue='';
+    dialog.showModal();
+    return;
+  }
+  if(action==='open-preflight') { void runPreflight(); return; }
   if(action==='mail-scan') {
     const mode=control.dataset.mailMode || 'today';
     try { await startMailScan({mode}); }

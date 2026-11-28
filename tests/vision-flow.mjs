@@ -1,0 +1,224 @@
+// Automated acceptance of the Gemini → "Tiếp tục bằng Codex" flow through the DIMO shortcut, on synthetic data.
+// Runs on Windows and macOS (the macOS GitHub Actions workflow uses it). Uses real Codex and Gemini quota.
+//   node tests/vision-flow.mjs
+// DIMO_REPORT=PATH writes the JSON report there. On macOS, DIMO_ALLOW_LAUNCHAGENT=1 lets the run register a
+// temporary LaunchAgent for the Gemini analysis and remove it afterwards; without it the analysis runs with the
+// minimal PATH a LaunchAgent gets. Everything the run starts is stopped and its temporary folder is removed.
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { arch, homedir, platform, release } from 'node:os';
+import { join } from 'node:path';
+import { chromium } from 'playwright';
+import { project } from '../src/runtime.mjs';
+
+const mac = platform() === 'darwin';
+const windows = platform() === 'win32';
+const helper = join(project, 'tests', 'vision-acceptance.mjs');
+const cli = join(project, 'src', 'cli.mjs');
+const report = { system: { platform: platform(), release: release(), arch: arch(), node: process.versions.node }, steps: [] };
+if (mac) report.system.macos = spawnSync('sw_vers', { encoding: 'utf8' }).stdout.trim().replace(/\s+/gu, ' ');
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const json = (args, env) => JSON.parse(execFileSync(process.execPath, [helper, ...args], { encoding: 'utf8', env: env ?? process.env }));
+
+async function step(name, action) {
+  const started = Date.now();
+  try {
+    const detail = await action();
+    report.steps.push({ name, ok: true, seconds: Math.round((Date.now() - started) / 1000), ...(detail ? { detail } : {}) });
+    console.log('PASS', name, detail ? JSON.stringify(detail) : '');
+  } catch (error) {
+    report.steps.push({ name, ok: false, seconds: Math.round((Date.now() - started) / 1000), error: error.message.slice(0, 600) });
+    console.log('FAIL', name, error.message);
+    throw error;
+  }
+}
+
+async function until(check, { timeoutMs, everyMs = 2000, what }) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error('TIMEOUT ' + what);
+    await delay(everyMs);
+  }
+}
+
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
+
+function children(pid) {
+  if (windows) {
+    const out = spawnSync('powershell.exe', ['-NoProfile', '-Command',
+      `$all = Get-CimInstance Win32_Process; function t($p) { foreach ($c in $all | Where-Object { $_.ParentProcessId -eq $p }) { $c.ProcessId; t $c.ProcessId } }; t ${pid}`],
+    { encoding: 'utf8' }).stdout;
+    return out.split(/\s+/u).filter(Boolean).map(Number);
+  }
+  const direct = spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }).stdout.split(/\s+/u).filter(Boolean).map(Number);
+  return direct.flatMap(child => [child, ...children(child)]);
+}
+
+// Opens the shortcut the way a person does: Explorer on Windows, LaunchServices (as Finder does) on macOS.
+function launch(shortcut) {
+  if (windows) execFileSync('powershell.exe', ['-NoProfile', '-Command', 'Start-Process -FilePath $env:DIMO_SHORTCUT'],
+    { env: { ...process.env, DIMO_SHORTCUT: shortcut } });
+  else execFileSync('open', [shortcut]);
+}
+
+async function session(dataDir, previousPid = null) {
+  const file = join(dataDir, 'dashboard-session.json');
+  return until(() => {
+    try {
+      const value = JSON.parse(readFileSync(file, 'utf8'));
+      return value.pid !== previousPid && alive(value.pid) ? value : null;
+    } catch { return null; }
+  }, { timeoutMs: 60000, everyMs: 500, what: 'dashboard session' });
+}
+
+function jobStatus(dataDir) {
+  const out = spawnSync(process.execPath, ['-e', `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});
+    const row=db.prepare("SELECT value FROM settings WHERE key='vision_job'").get();console.log(row?JSON.parse(row.value).status:'none');`,
+  join(dataDir, 'dimo.sqlite')], { encoding: 'utf8' });
+  return out.stdout.trim();
+}
+
+// The Gemini analysis a scan would run. On macOS it runs from launchd, so it gets launchd's environment, not Terminal's.
+async function analyze(base, dataDir) {
+  const output = join(base, 'analyze.json');
+  if (mac && process.env.DIMO_ALLOW_LAUNCHAGENT === '1') {
+    const label = 'vn.dimotravel.acceptance.analyze.' + process.pid;
+    const plist = join(base, label + '.plist');
+    const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
+    writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${label}</string>
+<key>ProgramArguments</key><array>${[process.execPath, cli, 'analyze', '--live', '--data-dir', dataDir].map(arg => '<string>' + escape(arg) + '</string>').join('')}</array>
+<key>StandardOutPath</key><string>${escape(output)}</string>
+<key>StandardErrorPath</key><string>${escape(join(base, 'analyze.err'))}</string>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+`);
+    const domain = 'gui/' + process.getuid();
+    execFileSync('launchctl', ['bootstrap', domain, plist]);
+    try {
+      return await until(() => { try { return JSON.parse(readFileSync(output, 'utf8')); } catch { return null; } },
+        { timeoutMs: 15 * 60000, everyMs: 5000, what: 'LaunchAgent analysis' });
+    } finally { spawnSync('launchctl', ['bootout', domain + '/' + label]); }
+  }
+  const env = mac ? { HOME: homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...(process.env.GEMINI_API_KEY ? { GEMINI_API_KEY: process.env.GEMINI_API_KEY } : {}) } : process.env;
+  const child = spawn(process.execPath, [cli, 'analyze', '--live', '--data-dir', dataDir], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+  let text = '';
+  child.stdout.on('data', chunk => { text += chunk; });
+  const code = await new Promise(resolve => child.once('close', resolve));
+  if (code !== 0) throw new Error('analyze exited ' + code);
+  return JSON.parse(text);
+}
+
+let base;
+let browser;
+try {
+  let dataDir;
+  let shortcut;
+  let current;
+  let page;
+  await step('setup synthetic store and shortcut', () => {
+    ({ base, dataDir } = json(['setup']));
+    ({ shortcut } = json(['shortcut', base]));
+    if (mac) {
+      const launcher = join(shortcut, 'Contents', 'MacOS', 'dimo-travel');
+      assert.ok(spawnSync('test', ['-x', launcher]).status === 0, 'the app launcher is executable');
+    }
+    return { base, shortcut, spaceInPath: base.includes(' ') };
+  });
+  await step('open the shortcut and detect the CLIs', async () => {
+    launch(shortcut);
+    current = await session(dataDir);
+    browser = await chromium.launch({ channel: 'chrome' });
+    page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
+    await page.goto(current.origin + '/#session=' + current.token + '&preflight=1');
+    const steps = page.locator('#preflight-steps');
+    await until(async () => /Kiểm tra Gemini[\s\S]*(Sẵn sàng|Lỗi)/u.test(await steps.innerText()) &&
+      /Kiểm tra Codex[\s\S]*(Sẵn sàng|Lỗi)/u.test(await steps.innerText()), { timeoutMs: 180000, what: 'Codex and Gemini checks' });
+    const text = await steps.innerText();
+    assert.match(text, /Codex CLI\s*Đã cài/u);
+    assert.match(text, /Gemini \(lệnh agy\)\s*Đã cài/u);
+    assert.match(text, /Kiểm tra Codex[^\n]*\n[\s\S]*?Sẵn sàng/u);
+    return { pid: current.pid };
+  });
+  await step('choose Gemini in the dashboard', async () => {
+    await page.getByRole('button', { name: 'Chỉ xem dữ liệu đã lưu' }).click();
+    await page.getByRole('heading', { name: 'Thao tác', exact: true }).waitFor();
+    await delay(1500);
+    if (await page.locator('dialog[open]').count()) await page.keyboard.press('Escape');
+    await page.locator('details.model-picker > summary').click();
+    await page.locator('label.model-option', { hasText: 'Gemini 4 Neon (Medium)' }).click();
+    await page.getByRole('button', { name: 'Lưu model phân tích' }).click();
+    await page.locator('#codex-models-panel', { hasText: 'Gemini 4 Neon (Medium)' }).waitFor();
+  });
+  await step('Gemini settles what text and OCR prove', async () => {
+    const result = await analyze(base, dataDir);
+    assert.equal(result.outcome, 'image_required');
+    assert.equal(result.image.waiting, 1);
+    return { outcome: result.outcome, waiting: result.image.waiting, reason: result.image.reasons[0]?.reason };
+  });
+  const continueWithCodex = async ({ doubleClick = false } = {}) => {
+    const control = page.getByRole('button', { name: 'Tiếp tục bằng Codex' });
+    if (doubleClick) await control.dblclick(); else await control.click();
+    await page.getByRole('button', { name: 'Xác nhận', exact: true }).click();
+  };
+  await step('notice, double click, repeated request and reload start one Codex pass', async () => {
+    await page.goto(current.origin + '/#session=' + current.token);
+    await page.getByText('Có 1 tin cần đọc ảnh gốc. Đổi sang Codex để xử lý tiếp.').waitFor();
+    await continueWithCodex({ doubleClick: true });
+    // Once the pass from the button is recorded, a repeated request must join it instead of starting another.
+    await until(() => ['queued', 'running', 'done'].includes(jobStatus(dataDir)), { timeoutMs: 30000, everyMs: 500, what: 'pass recorded' });
+    const again = await page.evaluate(async token => (await fetch('/api/vision/continue', { method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-dimo-session': token }, body: JSON.stringify({ confirmed: true }) })).json(), current.token);
+    assert.ok(again.started === false || again.error === 'VISION_NOTHING_WAITING', JSON.stringify(again));
+    await page.reload();
+    await page.getByText('Codex đã xử lý 1 tin, còn 0 tin chờ.').waitFor({ timeout: 15 * 60000 });
+  });
+  await step('a dashboard killed mid-pass leaves no Codex process and resumes', async () => {
+    json(['add-waiting', base]);
+    await page.reload();
+    await page.getByText('Có 1 tin cần đọc ảnh gốc.').waitFor();
+    await continueWithCodex();
+    const running = await until(() => {
+      const pids = children(current.pid);
+      return jobStatus(dataDir) === 'running' && pids.length ? pids : null;
+    }, { timeoutMs: 120000, what: 'Codex started' });
+    await delay(10000);
+    const started = [...new Set([...running, ...children(current.pid)])];
+    process.kill(current.pid, 'SIGKILL');
+    const left = await until(() => { const rest = started.filter(alive); return rest.length ? null : 'none'; },
+      { timeoutMs: 180000, everyMs: 5000, what: 'Codex processes to exit' }).catch(() => started.filter(alive));
+    if (Array.isArray(left)) {
+      for (const pid of left) try { process.kill(pid, 'SIGKILL'); } catch {}
+      throw new Error('processes still running after the dashboard died: ' + left.join(','));
+    }
+    const previous = current.pid;
+    launch(shortcut);
+    current = await session(dataDir, previous);
+    await page.goto(current.origin + '/#session=' + current.token);
+    await page.getByText('Lượt Codex trước bị dừng giữa chừng.', { exact: false }).waitFor();
+    await continueWithCodex();
+    await page.getByText('Codex đã xử lý 1 tin, còn 0 tin chờ.').waitFor({ timeout: 15 * 60000 });
+    return { childProcesses: started.length };
+  });
+  await step('store check', () => {
+    const out = execFileSync(process.execPath, [helper, 'check', base], { encoding: 'utf8' });
+    assert.match(out, /vision acceptance check passed/u);
+  });
+} catch {
+  process.exitCode = 1;
+} finally {
+  await browser?.close().catch(() => {});
+  if (base) {
+    try { report.cleanup = json(['cleanup', base]); } catch (error) { report.cleanup = { error: error.message }; }
+    if (existsSync(base)) rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
+  }
+  report.ok = report.steps.length === 7 && report.steps.every(item => item.ok);
+  const text = JSON.stringify(report, null, 2) + '\n';
+  if (process.env.DIMO_REPORT) writeFileSync(process.env.DIMO_REPORT, text);
+  process.stdout.write(text);
+}

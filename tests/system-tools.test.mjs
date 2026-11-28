@@ -7,7 +7,7 @@ import { chromium } from 'playwright';
 import { openStore, setSetting } from '../src/database.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 import { paths } from '../src/runtime.mjs';
-import { checkEnvironment, installCommand, openInstaller, resolveTool } from '../src/tools.mjs';
+import { checkEnvironment, codexAppCandidates, installCommand, openInstaller, resolveTool } from '../src/tools.mjs';
 import { skipAutoTours } from './tour-helper.mjs';
 
 const windows = process.platform === 'win32';
@@ -69,7 +69,8 @@ test('start-up check lists what is missing and which parts can be installed', as
   closers.push(() => db.close());
   const items = await checkEnvironment(db, dirs, { chrome: false, env: { PATH: '' } });
   const byId = Object.fromEntries(items.map(item => [item.id, item]));
-  assert.deepEqual(Object.keys(byId), ['node', 'deps', 'chrome', 'codex', 'gemini', 'storage']);
+  assert.deepEqual(Object.keys(byId), ['node', 'deps', 'pdf', 'chrome', 'codex', 'gemini', 'storage']);
+  assert.equal(byId.pdf.required, false);
   assert.equal(byId.node.ok, true);
   assert.equal(byId.deps.ok, true);
   assert.equal(byId.chrome.ok, false);
@@ -213,4 +214,16 @@ test('preflight shows missing tools with an install button that confirms the com
   }
   assert.deepEqual(errors, []);
   assert.equal(existsSync(join(root, 'data')), true);
+});
+
+test('the Codex CLI bundled with the Codex desktop app is found without PATH', () => {
+  const packages = () => ['OpenAI.Codex_26.9.1.0_x64__abc', 'OpenAI.Codex_26.10.0.0_x64__abc', 'OpenAI.CodexPrimaryRuntime.v26_1.0_x64__def', 'bad;name'];
+  assert.deepEqual(codexAppCandidates({ ProgramFiles: join('X:', 'PF') }, 'win32', { listPackages: packages }), [
+    join('X:', 'PF', 'WindowsApps', 'OpenAI.Codex_26.10.0.0_x64__abc', 'app', 'resources', 'codex.exe'),
+    join('X:', 'PF', 'WindowsApps', 'OpenAI.Codex_26.9.1.0_x64__abc', 'app', 'resources', 'codex.exe'),
+  ], 'newest Store package first; other packages ignored');
+  assert.deepEqual(codexAppCandidates({}, 'win32', { listPackages: packages }), [], 'a bare test environment is not searched');
+  const mac = codexAppCandidates({ HOME: '/Users/sample' }, 'darwin');
+  assert.ok(mac.includes('/opt/homebrew/bin/codex'), 'Finder and LaunchAgent processes miss Homebrew on PATH');
+  assert.ok(mac.includes('/Applications/Codex.app/Contents/Resources/codex'));
 });

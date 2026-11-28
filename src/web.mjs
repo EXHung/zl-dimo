@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { extname } from 'node:path';
 import { chromium } from 'playwright';
 import { z } from 'zod';
 import { fault, formatMessage, identifier, timestamp } from './collector.mjs';
@@ -42,6 +43,10 @@ export const webSelectors = z.strictObject({
   replyIdAttribute: attribute.optional(),
   image: css.optional(),
   document: css.optional(),
+  documentName: css.optional(),
+  documentSize: css.optional(),
+  documentDownload: css.optional(),
+  caption: css.optional(),
   attachmentOrigins: z.array(cdnOrigin).max(8).default([]),
 }).refine(s => s.zaloMessageIds ? !!s.activeGroup && !!s.panelTitle && s.messageIdAttribute === 'data-qid'
   : !!s.panelGroupIdAttribute, 'Group identity selectors are required');
@@ -58,11 +63,11 @@ export function defaultWebSelectors() {
   return webSelectors.parse(parse(readFileSync(new URL('../config/zalo-web.json', import.meta.url), 'utf8')));
 }
 
-export async function launchProfile(dirs, headless) {
+export async function launchProfile(dirs, headless, { acceptDownloads = false } = {}) {
   privateDirectory(dirs.profile);
   try {
     return await chromium.launchPersistentContext(dirs.profile, {
-      channel: 'chrome', headless, acceptDownloads: false, timeout: 15000,
+      channel: 'chrome', headless, acceptDownloads, timeout: 15000,
     });
   } catch {
     throw fault('BROWSER_UNAVAILABLE');
@@ -126,7 +131,8 @@ export class WebCollector {
   async connect() {
     if (this.page?.isClosed()) throw fault('BROWSER_CLOSED');
     if (this.page) return;
-    this.context = await launchProfile(this.dirs, true);
+    // Downloads are accepted only for the "Lưu về máy" button of a file in an approved group (see readAttachment).
+    this.context = await launchProfile(this.dirs, true, { acceptDownloads: Boolean(this.config.documentDownload) });
     this.page = this.context.pages()[0] ?? await this.context.newPage();
     await loadHome(this.page);
   }
@@ -424,31 +430,38 @@ function browserSnapshot({ s, id, origin, checkOnly, expectedTitle }) {
       const sourceId = row.getAttribute(s.messageIdAttribute);
       let sentAt = time && s.timeAttribute ? time.getAttribute(s.timeAttribute) : null;
       if (s.zaloMessageIds && !sentAt) {
+        // Zalo shows a clock only on the last bubble of a run, so most bubbles have no label. The second number in the
+        // message id is the send time in ms; it matched the displayed time on every labelled message checked (49 of 49).
+        const sent = Number(sourceId.match(qid)?.[2]);
+        if (sent >= Date.UTC(2015, 0, 1) && sent <= Date.now() + 86400000) sentAt = new Date(sent).toISOString();
         const displayedClock = time?.textContent?.trim().match(/^\d{1,2}:\d{2}$/)?.[0]?.padStart(5, '0');
-        const candidateTimes = sourceId.match(qid).slice(1, 3).reverse().map(Number)
-          .filter(epoch => epoch >= Date.UTC(2015, 0, 1) && epoch <= Date.now() + 86400000);
-        const observed = displayedClock && candidateTimes
-          .map(value => new Date(value)).filter(value => clock.format(value) === displayedClock);
-        if (observed?.length && new Set(observed.map(value => Math.floor(+value / 60000))).size === 1) {
-          sentAt = observed[0].toISOString();
-        }
+        if (sentAt && displayedClock && clock.format(new Date(sentAt)) !== displayedClock) sentAt = null;
       }
       const text = get(row, s.text);
       const recalled = s.recalled ? !!get(row, s.recalled) : null;
+      // Photo captions and link previews are not in the text bubble; an album row never takes its bubble's caption.
+      const bubble = row.closest('.chat-message');
+      const ownBubble = bubble && bubble.querySelectorAll(s.messageRow).length === 1 ? bubble : row;
+      const caption = !text && s.caption && !recalled ? [...ownBubble.querySelectorAll(s.caption)]
+        .map(element => element.innerText?.trim()).filter(Boolean).join('\n') || null : null;
       const images = s.image && !recalled ? [...row.querySelectorAll(s.image)].slice(0, 8).map(element => ({
         kind: 'image', url: element.currentSrc || element.src || null, elementId: element.id || null,
       })) : [];
-      if (s.zaloMessageIds && !recalled && !images.length && row.matches('.card--group-photo__row__item')) {
+      if (s.zaloMessageIds && !recalled && !images.length &&
+        (row.matches('.card--group-photo__row__item') || ownBubble.querySelector('.img-msg-v2, .photo-message-v2'))) {
         images.push({ kind: 'image', url: null, elementId: null });
       }
-      const documents = s.document && !recalled ? [...row.querySelectorAll(s.document)]
-        .slice(0, 8 - images.length).map(element => ({
-          kind: 'document', name: element.textContent?.trim().slice(0, 250) || null,
-        })) : [];
+      const documents = s.document && !recalled ? [...ownBubble.querySelectorAll(s.document)]
+        .slice(0, 8 - images.length).map(element => {
+          const title = s.documentName ? element.querySelector(s.documentName) : null;
+          return { kind: 'document',
+            name: (title?.getAttribute('title') || title?.textContent || element.textContent)?.trim().slice(0, 250) || null,
+            sizeText: s.documentSize ? element.querySelector(s.documentSize)?.textContent?.trim().slice(0, 40) || null : null };
+        }) : [];
       return {
         sourceId,
         sentAt,
-        text: recalled || !text ? null : text.innerText.slice(0, 16000),
+        text: recalled ? null : text ? text.innerText.slice(0, 16000) : caption?.slice(0, 16000) ?? null,
         edited: s.edited ? !!get(row, s.edited) : null,
         recalled,
         replyId: s.replyIdAttribute ? row.getAttribute(s.replyIdAttribute) : null,
@@ -476,7 +489,50 @@ export async function readVisible(page, s, id, expectedTitle) {
   });
 }
 
+// Files DIMO keeps from a Zalo "Lưu về máy" download: original bytes, checked against the expected file signature.
+const documentTypes = {
+  '.pdf': ['application/pdf', data => data.subarray(0, 5).toString() === '%PDF-'],
+  '.xlsx': ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data => data.subarray(0, 4).toString('hex') === '504b0304'],
+  '.xlsm': ['application/vnd.ms-excel.sheet.macroenabled.12', data => data.subarray(0, 4).toString('hex') === '504b0304'],
+  '.docx': ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', data => data.subarray(0, 4).toString('hex') === '504b0304'],
+  '.pptx': ['application/vnd.openxmlformats-officedocument.presentationml.presentation', data => data.subarray(0, 4).toString('hex') === '504b0304'],
+  '.xls': ['application/vnd.ms-excel', data => data.subarray(0, 8).toString('hex') === 'd0cf11e0a1b11ae1'],
+  '.doc': ['application/msword', data => data.subarray(0, 8).toString('hex') === 'd0cf11e0a1b11ae1'],
+  '.csv': ['text/csv', data => !data.includes(0)],
+  '.jpg': ['image/jpeg', data => data.subarray(0, 3).toString('hex') === 'ffd8ff'],
+  '.jpeg': ['image/jpeg', data => data.subarray(0, 3).toString('hex') === 'ffd8ff'],
+  '.png': ['image/png', data => data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'],
+};
+
+async function readDocument(page, config, item, groupId, sourceId) {
+  const kept = { kind: 'document', name: item.name };
+  const type = documentTypes[extname(item.name ?? '').toLowerCase()];
+  if (!config.documentDownload || !config.zaloMessageIds || !sourceId.endsWith('_' + groupId)) return kept;
+  if (!type) return { ...kept, downloadStatus: 'unsupported' };
+  const row = page.locator(config.messagePanel).locator('[' + config.messageIdAttribute + '="' + sourceId + '"]').first();
+  const button = row.locator('xpath=ancestor-or-self::*[contains(concat(" ", normalize-space(@class), " "), " chat-message ")][1]')
+    .locator(config.documentDownload).first();
+  if (!await button.count().catch(() => 0)) return kept;
+  try {
+    await button.scrollIntoViewIfNeeded({ timeout: 3000 });
+    const [download] = await Promise.all([page.waitForEvent('download', { timeout: 20000 }), button.click({ timeout: 4000 })]);
+    try {
+      const path = await download.path();
+      const data = path ? readFileSync(path) : null;
+      if (!data?.length) return kept;
+      if (data.length > maxAttachment) return { ...kept, downloadStatus: 'too_large' };
+      if (!type[1](data)) return { ...kept, downloadStatus: 'unsupported' };
+      return { kind: 'document', name: item.name, mime: type[0], bytes: data };
+    } finally {
+      await download.delete().catch(() => {});
+    }
+  } catch {
+    return kept;
+  }
+}
+
 async function readAttachment(page, config, item, groupId, sourceId) {
+  if (item.kind === 'document') return readDocument(page, config, item, groupId, sourceId);
   if (item.kind !== 'image' || (!item.url && !config.zaloMessageIds) || item.url?.length > 4000) {
     return { kind: item.kind, name: item.name };
   }
@@ -488,7 +544,14 @@ async function readAttachment(page, config, item, groupId, sourceId) {
         item.getClientRects().length && item.getAttribute(s.messageIdAttribute) === sourceId);
       if (!sourceId.endsWith('_' + groupId) || !row) return null;
       if (!url && s.image) {
-        const element = row.querySelector(s.image);
+        // Zalo loads a photo only when it comes into view: bring the bubble on screen and wait for the picture.
+        const bubble = row.closest('.chat-message') ?? row;
+        const picture = () => (row.querySelector(s.image) ?? (bubble.querySelectorAll(s.messageRow).length === 1 ? bubble.querySelector(s.image) : null));
+        if (!picture()?.currentSrc) {
+          row.scrollIntoView({ block: 'center' });
+          for (let wait = 0; wait < 20 && !(picture()?.currentSrc || picture()?.src); wait++) await new Promise(done => setTimeout(done, 200));
+        }
+        const element = picture();
         url = element?.currentSrc || element?.src;
       }
     } else if (panel.getAttribute(s.panelGroupIdAttribute) !== groupId) return null;

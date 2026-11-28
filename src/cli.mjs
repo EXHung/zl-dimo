@@ -8,7 +8,8 @@ import { z } from 'zod';
 import { MockCollector, identifier, lockCollector, messageKind, runCollector, systemStatus } from './collector.mjs';
 import { addGroup, changeGroup, groups, messages, openStore, setting, setSetting, transaction } from './database.mjs';
 import { archiveExpiredPromotion, bounds, dateSchema, idSchema, promotionHistory, promotionStatus, queryPromotions,
-  restoreArchivedPromotion, reviewItems, verifyPromotion } from './extraction.mjs';
+  restoreArchivedPromotion, reviewItems, verifyPromotion, imageQueueSummary } from './extraction.mjs';
+import { analyze } from './manual-scans.mjs';
 import { createBackup, restoreBackup } from './maintenance.mjs';
 import { serve } from './mcp.mjs';
 import { runOcr } from './ocr.mjs';
@@ -66,6 +67,7 @@ const help = `DIMO Zalo Intelligence
   promotions import-weekly --file ABSOLUTE_PATH --confirmed
   promotions weekly [--through YYYY-MM-DD] [--include-expired]
   promotions history --id ID | promotions review | promotions verify --id ID --version N --confirmed
+  analyze --live [--data-dir PATH]   (phân tích hàng đợi bằng model đã chọn, như sau một lượt quét)
   report [--from YYYY-MM-DD --through YYYY-MM-DD --group ID --property NAME --location NAME --format md|json|csv --save]
   ocr --id ID [--languages vie+eng]
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
@@ -444,6 +446,18 @@ async function run() {
           verifyPromotion(db, requireId('id'), requireId('version'));
           out({ verified: requireId('id') });
         } else throw new Error('UNKNOWN_PROMOTION_COMMAND');
+        break;
+      }
+      case 'analyze': {
+        // The same analysis a scan runs afterwards, with the model chosen in the dashboard.
+        const signals = new AbortController();
+        const cancel = () => signals.abort();
+        process.once('SIGINT', cancel);
+        try {
+          const outcome = await analyze(db, dirs, signals.signal);
+          out({ outcome, pending: db.prepare("SELECT COUNT(*) AS n FROM messages WHERE processing_status='pending'").get().n,
+            image: imageQueueSummary(db) });
+        } finally { process.off('SIGINT', cancel); }
         break;
       }
       case 'report': {

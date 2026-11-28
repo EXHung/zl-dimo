@@ -82,6 +82,7 @@ function mailSection(db, { start, until, from, through, property, maxRows }) {
     last_scan: scan.job ? { status: scan.job.status, label: scan.job.label, finished_at: scan.job.finishedAt,
       window_start: result?.windowStart ?? null, window_end: result?.windowEnd ?? null,
       messages_read: result?.messagesRead ?? null, relevant_messages: result?.relevantMessages ?? null,
+      price_request_threads: result?.priceRequestThreads ?? null, price_requests_answered: result?.priceRequestsAnswered ?? null,
       failed_reads: failedReads, failed_downloads: failedDownloads } : null,
     gaps, counts,
     records: records.slice(0, maxRows), records_truncated: records.length > maxRows,
@@ -164,7 +165,7 @@ export function buildReport(db, { from = localDate(), through = from, groupId, p
 
 const columns = ['id','version','property','location','title','supplier','status','verification',
   'change_type','recorded_at','booking_start','booking_end','room','price','original_price','currency','unit',
-  'stay_start','stay_end','discount_percent','minimum_guests','offer_valid_from','offer_valid_through','source','kind','detail'];
+  'stay_start','stay_end','day_type','days','discount_percent','minimum_guests','offer_valid_from','offer_valid_through','source','kind','detail'];
 
 const systemNotices = {
   LOGIN_REQUIRED: 'Phiên Zalo đã hết hạn, cần đăng nhập lại.',
@@ -213,6 +214,13 @@ const noticeText = code => systemNotices[String(code ?? '').toUpperCase()] ?? 'C
 const mailKinds = { promotion: 'Ưu đãi', starting_price: 'Giá tham khảo', rate_sheet: 'Bảng giá TA', policy: 'Chính sách' };
 const validityNames = { active: 'Còn hiệu lực', expired: 'Hết hạn', upcoming: 'Chưa mở đặt', undated: 'Chưa nêu hạn', reference: 'Tham khảo' };
 
+const dayTypeLabels = { weekday: 'Đầu tuần', weekend: 'Cuối tuần', holiday: 'Ngày lễ', all: 'Tất cả các ngày' };
+const rateDayLabel = conditions => {
+  const type = dayTypeLabels[conditions?.day_type] ?? null;
+  const days = conditions?.days ? String(conditions.days).trim() : null;
+  return type && days ? type + ' (' + days + ')' : (type ?? days ?? null);
+};
+
 function tableRows(report) {
   return report.promotions.flatMap(item => (item.rates.length ? item.rates : [{}]).map(rate => ({
     ...item, ...rate,
@@ -220,6 +228,9 @@ function tableRows(report) {
     minimum_guests: item.conditions.minimum_guests,
     offer_valid_from: item.conditions.offer_valid_from,
     offer_valid_through: item.conditions.offer_valid_through,
+    day_type: rate.conditions?.day_type ?? null,
+    days: rate.conditions?.days ?? null,
+    day_label: rateDayLabel(rate.conditions),
     source: 'zalo', kind: 'promotion', detail: null,
   })));
 }
@@ -283,7 +294,8 @@ export function renderReport(report, format) {
     '| ID / phiên bản | Khách sạn | Chương trình | Hạng phòng | Giá | Đơn vị | Lưu trú | Trạng thái | Xác minh |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ...rows.map(item => '| ' + [
-      item.id + ' / ' + item.version, item.property, item.title, item.room,
+      item.id + ' / ' + item.version, item.property, item.title,
+      [item.room, item.day_label].filter(Boolean).join(' · '),
       item.price == null ? (item.discount_percent == null ? '' : 'Giảm ' + item.discount_percent + '%')
         : item.price + ' ' + (item.currency ?? ''),
       item.unit, [item.stay_start,item.stay_end].filter(Boolean).join(' – '), item.status, item.verification,

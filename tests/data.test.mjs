@@ -620,11 +620,8 @@ test('Codex CLI model scan persists visible models, validates selection, and pas
     assert.equal(chosenGemini.selected, 'gemini-4-neon-high');
     assert.equal(chosenGemini.selectedProvider, 'gemini');
     assert.deepEqual(selectedAnalysisModel(db), { provider: 'gemini', id: 'gemini-4-neon-high' });
-    const geminiArgs = analysisArgs(db, dirs);
-    assert.equal(geminiArgs[0], '--model');
-    assert.equal(geminiArgs[1], 'gemini-4-neon-high');
-    assert.ok(geminiArgs.includes('--sandbox'));
-    assert.ok(geminiArgs.includes('-p'));
+    // agy runs over ACP; the model is chosen inside the session.
+    assert.deepEqual(analysisArgs(db, dirs), ['acp', '--disable-telemetry']);
 
     assert.equal(selectCodexModel(db, null).selected, null);
     assert.equal(analysisArgs(db, dirs).includes('-m'), false);

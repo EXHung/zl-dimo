@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { runCollector } from '../src/collector.mjs';
-import { addGroup, openStore, setSetting, setting } from '../src/database.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { backfillGroup, collectGroup, runCollector } from '../src/collector.mjs';
+import { addGroup, ingest, openStore, setSetting, setting } from '../src/database.mjs';
 import { checkPreflightStep, launchZaloLogin, startCollectorService } from '../src/preflight.mjs';
 import { paths } from '../src/runtime.mjs';
 import { desktopChromeExecutable } from '../src/work-browser.mjs';
@@ -166,4 +167,129 @@ test('a healthy session after the check lets the round finish, with at most one 
   assert.deepEqual(scattered.adapter.opened, ['g1', 'g2', 'g3', 'g4', 'g5', 'g6']);
   assert.equal(scattered.adapter.probes, 0);
   assert.equal(setting(scattered.db, 'enabled'), true);
+});
+
+// Zalo message ids carry the send time (ms) after the "@"; the group id closes the id.
+const zaloId = (sentMs, n) => '1690000000' + String(n).padStart(3, '0') + '@' + sentMs + '_' + String(1000000 + n) + '_g100000001';
+const zaloRow = (index, base = Date.UTC(2026, 10, 27, 2, 0)) => {
+  const sentMs = base + index * 60000;
+  return { sourceId: zaloId(sentMs, index), kind: 'text', text: 'Tin mẫu ' + index, sentAt: new Date(sentMs).toISOString(), attachments: [] };
+};
+
+test('a group with more new messages than Zalo Web shows is read back to the previous checkpoint', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-zalo-catchup-'));
+  const dirs = paths('mock', root);
+  const db = openStore(dirs);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  addGroup(db, { id: 'g100000001', name: 'Nhóm mẫu' });
+  const rows = Array.from({ length: 20 }, (_, index) => zaloRow(index + 1));
+  const groupRow = () => db.prepare('SELECT * FROM groups WHERE id=?').get('g100000001');
+  // Earlier visit: messages 1-3 saved, checkpoint on message 3.
+  ingest(db, dirs, groupRow(), { events: rows.slice(0, 3).map(row => ({ ...row, source: 'mock', accountId: 'synthetic', groupId: 'g100000001' })),
+    checkpoint: { tail: rows[2].sourceId } });
+  let historyCalls = 0;
+  const adapter = {
+    // The chat opens on its last 15 messages (6-20); message 3 is no longer on screen.
+    async snapshot() { return { rows: rows.slice(5) }; },
+    async history(_group, { onRows, since }) {
+      historyCalls++;
+      await onRows(rows.slice(5));
+      await onRows(rows.slice(0, 5));
+      return { tail: rows.at(-1).sourceId, complete: rows.slice(0, 5).some(row => Date.parse(row.sentAt) < since) };
+    },
+    async close() {},
+  };
+  const saved = await collectGroup(db, dirs, adapter, groupRow(), 'synthetic');
+  assert.equal(historyCalls, 1);
+  assert.equal(saved, 17);
+  const keys = db.prepare('SELECT source_key FROM messages ORDER BY sent_at').all().map(row => row.source_key);
+  assert.deepEqual(keys, rows.map(row => 'id:' + row.sourceId));
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM collection_errors WHERE code='checkpoint_outside_viewport'").get().count, 0);
+  assert.equal(JSON.parse(groupRow().checkpoint).tail, rows.at(-1).sourceId);
+  // When the history cannot reach the checkpoint (for example Zalo Web's 14-day limit), the gap is still recorded.
+  const later = Array.from({ length: 20 }, (_, index) => zaloRow(index + 30));
+  const partial = { async snapshot() { return { rows: later.slice(5) }; },
+    async history(_group, { onRows }) { await onRows(later.slice(5)); return { tail: later.at(-1).sourceId, complete: false }; }, async close() {} };
+  await collectGroup(db, dirs, partial, groupRow(), 'synthetic');
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM collection_errors WHERE code='checkpoint_outside_viewport'").get().count, 1);
+});
+
+test('messages stored without a send time get it back from their Zalo id', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-zalo-times-'));
+  const dirs = paths('live', root);
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 4 }));
+  const db = openStore(dirs);
+  setSetting(db, 'account_id', 'synthetic');
+  addGroup(db, { id: 'g100000001', name: 'Nhóm mẫu', openApproved: true });
+  const row = zaloRow(1);
+  const group = db.prepare('SELECT * FROM groups WHERE id=?').get('g100000001');
+  ingest(db, dirs, group, { events: [{ ...row, sentAt: null, source: 'zalo-web', accountId: 'synthetic', groupId: group.id },
+    { sourceId: 'not-a-zalo-id', kind: 'text', text: 'Tin khác', sentAt: null, attachments: [], source: 'zalo-web', accountId: 'synthetic', groupId: group.id }],
+  checkpoint: { tail: 'not-a-zalo-id' } });
+  // Take the store back to schema 5, before the send-time repair (6) and the image queue (7), then reopen it.
+  const version = db.prepare('PRAGMA user_version').get().user_version;
+  db.exec('DROP TABLE image_requests; ALTER TABLE processing_runs DROP COLUMN queue; PRAGMA user_version=5');
+  db.close();
+  const reopened = openStore(dirs);
+  try {
+    const times = Object.fromEntries(reopened.prepare('SELECT source_key, sent_at FROM messages').all().map(item => [item.source_key, item.sent_at]));
+    assert.equal(times['id:' + row.sourceId], row.sentAt);
+    assert.equal(times['id:not-a-zalo-id'], null);
+    assert.equal(reopened.prepare('PRAGMA user_version').get().user_version, version);
+  } finally { reopened.close(); }
+});
+
+test('a history scan completes a message saved before its file could be read, then leaves it alone', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-zalo-refill-'));
+  const dirs = paths('mock', root);
+  const db = openStore(dirs);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  addGroup(db, { id: 'g100000001', name: 'Nhóm mẫu' });
+  const group = () => db.prepare('SELECT * FROM groups WHERE id=?').get('g100000001');
+  const base = zaloRow(1);
+  // Stored earlier as an unreadable bubble: no text, no file.
+  ingest(db, dirs, group(), { events: [{ ...base, kind: 'other', text: null, source: 'mock', accountId: 'synthetic', groupId: 'g100000001' }],
+    checkpoint: { tail: base.sourceId } });
+  const pdf = Buffer.from('%PDF-1.4 Bảng giá mẫu %%EOF');
+  let downloads = 0;
+  const row = { ...base, kind: 'document', text: null, attachmentCount: 1, attachmentVersion: 'file-v1',
+    loadAttachments: async () => { downloads++; return [{ kind: 'document', name: 'Bảng giá TA 2027.pdf', mime: 'application/pdf', bytes: pdf }]; } };
+  const adapter = { async history(_group, { onRows }) { await onRows([row]); return { tail: row.sourceId, complete: true }; }, async close() {} };
+  const first = await backfillGroup(db, dirs, adapter, group(), 'synthetic', () => true);
+  assert.deepEqual(first, { saved: 1, complete: true });
+  const message = db.prepare("SELECT id, kind, revision FROM messages WHERE source_key=?").get('id:' + base.sourceId);
+  assert.equal(message.kind, 'document');
+  const file = db.prepare('SELECT name, mime, bytes, download_status FROM attachments WHERE message_id=? AND revision=?').get(message.id, message.revision);
+  assert.deepEqual({ ...file }, { name: 'Bảng giá TA 2027.pdf', mime: 'application/pdf', bytes: pdf.length, download_status: 'stored' });
+  // Once the file is kept, later history scans do not download it again.
+  await backfillGroup(db, dirs, adapter, group(), 'synthetic', () => true);
+  assert.equal(downloads, 1);
+});
+
+test('a stored photo seen again before it loads keeps its file and creates no new revision', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-zalo-photo-'));
+  const dirs = paths('mock', root);
+  const db = openStore(dirs);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  addGroup(db, { id: 'g100000001', name: 'Nhóm mẫu', openApproved: true });
+  const group = () => db.prepare('SELECT * FROM groups WHERE id=?').get('g100000001');
+  const photo = zaloRow(1);
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const row = version => ({ ...photo, kind: 'image', text: null, attachmentCount: 1, attachmentVersion: version });
+  const read = loaded => ({ async snapshot() { return { rows: [{ ...row(loaded ? 'with-picture' : 'placeholder'),
+    loadAttachments: async () => [loaded ? { kind: 'image', mime: 'image/png', bytes: png } : { kind: 'image' }] }] }; }, async close() {} });
+  ingest(db, dirs, group(), { events: [], checkpoint: { tail: 'start' } });
+  // First visit after the checkpoint: the picture loads and is kept.
+  db.prepare('UPDATE groups SET checkpoint=? WHERE id=?').run(JSON.stringify({ tail: 'start' }), 'g100000001');
+  const first = read(true);
+  first.snapshot = async () => ({ rows: [{ sourceId: 'start', kind: 'text', text: 'mốc', attachments: [] },
+    { ...row('with-picture'), loadAttachments: async () => [{ kind: 'image', mime: 'image/png', bytes: png }] }] });
+  await collectGroup(db, dirs, first, group(), 'synthetic');
+  const message = () => db.prepare('SELECT id, revision FROM messages WHERE source_key=?').get('id:' + photo.sourceId);
+  const before = message();
+  // Next visit the bubble is on screen without its picture yet: nothing new, nothing lost.
+  await collectGroup(db, dirs, read(false), group(), 'synthetic');
+  assert.equal(message().revision, before.revision);
+  const file = db.prepare('SELECT download_status, bytes FROM attachments WHERE message_id=? AND revision=?').get(before.id, before.revision);
+  assert.deepEqual({ ...file }, { download_status: 'stored', bytes: png.length });
 });

@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { addGroup, ingest, openStore } from '../src/database.mjs';
 import { paths, project } from '../src/runtime.mjs';
+import { resolveTool } from '../src/tools.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'dimo-codex-smoke-'));
 const dirs = paths('mock', root);
@@ -17,19 +18,27 @@ ingest(db, dirs, db.prepare("SELECT * FROM groups WHERE id='sample'").get(), {
   checkpoint: { tail: '1' }, events: [{ groupId: 'sample', sourceId: '1', source: 'mock', accountId: 'synthetic',
     kind: 'text', text: fixtureBody }],
 });
+// Find Codex the way the dashboard does (PATH, then the npm install), unless a path is given.
+const tool = process.argv[2] ? { command: process.argv[2], prefix: [] } : resolveTool(db, 'codex') ?? { command: 'codex', prefix: [] };
 db.close();
 let child;
 try {
-  child = spawn(process.argv[2] || 'codex', [
+  child = spawn(tool.command, [...tool.prefix,
     'app-server', '--stdio',
     '-c', 'mcp_servers.dimo-zalo.command=' + JSON.stringify(process.execPath),
     '-c', 'mcp_servers.dimo-zalo.args=' + JSON.stringify([join(project,'src','cli.mjs'),'mcp','--data-dir',root]),
     '-c', 'mcp_servers.dimo-zalo.startup_timeout_sec=20',
+    // Same runner identity as codexArgs() in src/manual-scans.mjs.
+    '-c', 'mcp_servers.dimo-zalo.env.DIMO_EXTRACTOR="codex"',
   ], { cwd: root, stdio: ['pipe','pipe','pipe'], windowsHide: true });
   child.stderr.resume();
   const stream = createInterface({ input: child.stdout });
   const pending = new Map();
   let serial = 0;
+  // A Codex CLI that cannot start fails the run instead of crashing it, so the temporary store is still removed.
+  const started = new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  child.stdin.on('error', () => {});
+  await started;
   stream.on('line', line => {
     const reply = JSON.parse(line);
     const callback = pending.get(reply.id);
@@ -59,10 +68,13 @@ try {
     assert.ok(!response.isError, body.error);
     return body;
   };
+  const status = await call('get_system_status');
+  assert.deepEqual(status.runner, { engine: 'codex', queue: 'pending', can_read_images: true });
   const { rows } = await call('get_messages');
   assert.equal(rows[0].body, fixtureBody);
   const batch = await call('get_unprocessed_messages');
   const message_id = batch.messages[0].id;
+  assert.equal(batch.extractor, 'codex');
   const staged = await call('submit_promotions', {
     batch_id: batch.id, results: [{ message_id, disposition: 'relevant' }],
     promotions: [{

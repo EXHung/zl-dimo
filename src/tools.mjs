@@ -1,6 +1,6 @@
 // Tools DIMO needs on the machine: finding the analysis CLIs, checking the environment at start-up and opening
 // a visible terminal with the official install command when something is missing. Windows and macOS.
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { accessSync, chmodSync, constants, existsSync, mkdtempSync, readFileSync, statfsSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
@@ -53,6 +53,38 @@ function onPath(name, env) {
 }
 
 // Global npm module folders, including the default ones a fresh install uses (the running process may have an old PATH).
+// The Codex desktop app ships the Codex CLI inside the app. On Windows it is a Store package: its folder under
+// WindowsApps cannot be listed but its files can be run, so the package names come from the user's registry.
+// On macOS, apps started from Finder or a LaunchAgent do not get Terminal's PATH, so Homebrew folders and the app
+// bundle are checked by path.
+export function codexAppCandidates(env = process.env, platform = process.platform, { listPackages = storePackages } = {}) {
+  // Only a real user environment (ProgramFiles on Windows, HOME on macOS) is searched this way.
+  if (platform === 'win32') {
+    if (!env.ProgramFiles) return [];
+    const root = join(env.ProgramFiles, 'WindowsApps');
+    const version = name => (name.match(/^OpenAI\.Codex_([\d.]+)_/u)?.[1] ?? '0').split('.').map(Number);
+    const newer = (a, b) => {
+      const x = version(a);
+      const y = version(b);
+      for (let i = 0; i < 4; i++) if ((y[i] ?? 0) !== (x[i] ?? 0)) return (y[i] ?? 0) - (x[i] ?? 0);
+      return 0;
+    };
+    return listPackages('OpenAI.Codex_').filter(name => /^OpenAI\.Codex_\d[\w.~-]*$/u.test(name)).sort(newer)
+      .map(name => join(root, name, 'app', 'resources', 'codex.exe'));
+  }
+  if (!env.HOME) return [];
+  return ['/opt/homebrew/bin/codex', '/usr/local/bin/codex', '/Applications/Codex.app/Contents/Resources/codex',
+    join(env.HOME, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex')];
+}
+
+function storePackages(prefix) {
+  const key = String.raw`HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages`;
+  try {
+    const output = execFileSync('reg.exe', ['query', key, '/f', prefix, '/k'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    return output.split(/\r?\n/u).map(line => line.trim().split(String.fromCharCode(92)).at(-1)).filter(name => name.startsWith(prefix));
+  } catch { return []; }
+}
+
 function npmModuleFolders(env) {
   const folders = [];
   if (env.npm_config_prefix) folders.push(windows ? join(env.npm_config_prefix, 'node_modules') : join(env.npm_config_prefix, 'lib', 'node_modules'));
@@ -86,7 +118,8 @@ export function resolveTool(db, tool, { env = process.env } = {}) {
       const launcher = join(folder, '@openai', 'codex', 'bin', 'codex.js');
       if (existsSync(launcher)) return { command: process.execPath, prefix: [launcher] };
     }
-    return null;
+    const bundled = codexAppCandidates(env).find(executable);
+    return bundled ? { command: bundled, prefix: [] } : null;
   }
   const defaults = windows ? [env.LOCALAPPDATA && join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe')]
     : [join(homedir(), '.local', 'bin', 'agy'), '/opt/homebrew/bin/agy', '/usr/local/bin/agy'];
@@ -128,6 +161,10 @@ export async function checkEnvironment(db, dirs, { chrome, selectors, env = proc
   const missing = missingPackages();
   add('deps', 'Thư viện DIMO', !missing.length, true,
     missing.length ? 'Thiếu ' + missing.join(', ') + '.' : 'Đủ ' + requiredPackages.length + ' gói cần thiết.', missing.length ? 'deps' : null);
+  // Optional: without pdf.js the analysis sees PDF names but cannot read or quote their content.
+  const pdfReader = (() => { try { createRequire(join(project, 'package.json')).resolve('pdfjs-dist/package.json'); return true; } catch { return false; } })();
+  add('pdf', 'Trình đọc PDF', pdfReader, false, pdfReader ? 'Đã có, phân tích đọc được tệp PDF.'
+    : 'Chưa cài gói pdfjs-dist; phân tích mới thấy tên tệp PDF, chưa đọc được nội dung.');
   add('chrome', 'Google Chrome', Boolean(chrome), true,
     chrome ? 'Đã cài trên máy.' : 'Chưa cài. Tải Google Chrome tại google.com/chrome rồi bấm Thử lại.');
   const codex = resolveTool(db, 'codex', { env });

@@ -29,7 +29,7 @@ function zaloPromotion(db, dirs) {
   submitBatch(db, submissionSchema.parse({ batch_id:batch.id,
     results:[{ message_id:batch.messages[0].id, disposition:'relevant' }],
     promotions:[{ fields:{ property:'Khách sạn Mẫu Bờ Sông', title:'Giá phòng Deluxe', status:'active', verification:'unverified',
-      booking_end:dayOffset(10), conditions:{}, rates:[{ room:'Deluxe', price:930000, currency:'VND', unit:'phòng/đêm',
+      booking_end:dayOffset(10), conditions:{}, rates:[{ room:'Deluxe', price:930000, currency:'VND', unit:'room_night',
         stay_start:dayOffset(3), stay_end:dayOffset(14) }] },
       sources:[{ message_id:batch.messages[0].id, excerpt:body }] }] }));
   completeBatch(db, batch.id);
@@ -42,7 +42,7 @@ test('daily notice reminds to scan, reports no news, lists only offers first sto
   t.after(() => { db.close(); rmSync(root, { recursive:true, force:true, maxRetries:4 }); });
   const today = localDate();
   const tomorrow = dayOffset(1);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 5);
+  assert.ok(db.prepare('PRAGMA user_version').get().user_version >= 5, 'migration 5 (record created_at) applied');
   assert.equal(hasColumn(db, 'supplier_mail_records', 'created_at'), true);
   setSetting(db, 'mail_expected_account', 'reservation@example.com');
 

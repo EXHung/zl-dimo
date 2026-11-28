@@ -14,6 +14,9 @@ const money = (price, currency) => new Intl.NumberFormat('vi-VN', { style: 'curr
 const latest = values => values.filter(Boolean).map(value => new Date(value)).filter(value => Number.isFinite(+value))
   .sort((a, b) => b - a)[0]?.toISOString() ?? null;
 
+// The analysis may store a unit as a code; the notice is pasted into Zalo, so it reads in Vietnamese.
+const unitLabels = { room_night: 'phòng/đêm', guest_night: 'khách/đêm', room_stay: 'phòng/kỳ', guest_stay: 'khách/kỳ' };
+
 function priceText(prices, unit) {
   const valid = prices.filter(item => Number.isFinite(item.price) && item.currency);
   if (!valid.length) return null;
@@ -21,7 +24,8 @@ function priceText(prices, unit) {
   if (!valid.every(item => item.currency === currency)) return valid.length + ' mức giá';
   const low = Math.min(...valid.map(item => item.price));
   const high = Math.max(...valid.map(item => item.price));
-  return (low === high ? money(low, currency) : money(low, currency) + ' – ' + money(high, currency)) + (unit ? ' / ' + unit : '');
+  return (low === high ? money(low, currency) : money(low, currency) + ' – ' + money(high, currency)) +
+    (unit ? ' / ' + (unitLabels[unit] ?? unit) : '');
 }
 
 function rangeText(from, through) {

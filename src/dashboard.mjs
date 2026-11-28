@@ -20,6 +20,7 @@ import { createGmailScanManager, mailScanRequestSchema } from './gmail-scan.mjs'
 import { createWorkBrowser } from './work-browser.mjs';
 import { buildDailyNotice } from './daily-notice.mjs';
 import { installableTool, openInstaller } from './tools.mjs';
+import { requestVisionRun, runVisionJob, visionState } from './vision-queue.mjs';
 
 const publicFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -101,7 +102,7 @@ function data(db, dirs, params) {
   if (view === 'rates') return {...rateDashboard(dirs,term),
     mailRates:listSupplierMail(db,{kind:'rate_sheet',term}),mailPolicies:listSupplierMail(db,{kind:'policy',term})};
   if (view === 'scan') return {job:scanStatus(db),catalog:scanCandidates(db),failures:scanFailures(db),aiReady:aiAllowed(db),codex:codexModelState(db),
-    mailAccount:setting(db,'mail_expected_account'),notice:buildDailyNotice(db)};
+    mailAccount:setting(db,'mail_expected_account'),notice:buildDailyNotice(db),vision:visionState(db)};
   if (view === 'overview') {
     const active = queryPromotions(db, { status: 'active', limit: 101 });
     const weeklyScan = latestWeeklyScan(db, dirs);
@@ -152,7 +153,8 @@ function data(db, dirs, params) {
 }
 
 export async function startDashboard(dirs, { port = 0, listCodexModels = scanCodexModels, preflightCheck = checkPreflightStep,
-  gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null } = {}) {
+  gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
+  visionSession = null } = {}) {
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
   if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
@@ -161,6 +163,15 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   const workBrowser = injectedWorkBrowser ?? createWorkBrowser(dirs);
   const gmailScanner = createGmailScanManager(db, dirs, workBrowser, gmailScanRunner ? { runner: gmailScanRunner } : {});
   const browserStatus = () => workBrowser.status?.() ?? { interactiveOpen: false, activeBackground: 0, queuedBackground: 0 };
+  // The "Tiếp tục bằng Codex" pass runs in this process; Codex readiness is the same check as Kiểm tra hệ thống.
+  const visionAbort = new AbortController();
+  let visionTask = null;
+  const startVision = () => {
+    visionTask ??= runVisionJob(db, dirs, {
+      checkCodex: (store, paths, options) => preflightCheck(store, paths, 'codex', options),
+      ...(visionSession ? { runSession: visionSession } : {}), signal: visionAbort.signal,
+    }).catch(() => {}).finally(() => { visionTask = null; });
+  };
   const token = randomBytes(32).toString('hex');
   const tokenBytes = Buffer.from(token);
   let origin;
@@ -272,6 +283,15 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         z.strictObject({confirmed:z.literal(true)}).parse(await body(request));
         return send(200,JSON.stringify(await launchZaloLogin(db,dirs)));
       }
+      if (request.method === 'POST' && url.pathname === '/api/vision/continue') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
+        // Real AI runs use the live store only, like the analysis after a scan; tests supply their own session.
+        if (dirs.mode !== 'live' && !visionSession) return fail(400, 'LIVE_MODE_REQUIRED');
+        const { job, started } = requestVisionRun(db);
+        if (started) startVision();
+        return send(202, JSON.stringify({ job, started }));
+      }
       if (request.method === 'POST' && url.pathname === '/api/mail-scan') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         const parsed = mailScanRequestSchema.parse(await body(request));
@@ -338,6 +358,8 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         } catch {}
       }
       await gmailScanner.close().catch(() => {});
+      visionAbort.abort();
+      await visionTask?.catch(() => {});
       db.close();
       await workBrowser.close().catch(()=>{});
       if (error) reject(error);
