@@ -74,11 +74,25 @@ async function session(dataDir, previousPid = null) {
   }, { timeoutMs: 60000, everyMs: 500, what: 'dashboard session' });
 }
 
-function jobStatus(dataDir) {
+function visionJob(dataDir) {
   const out = spawnSync(process.execPath, ['-e', `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});
-    const row=db.prepare("SELECT value FROM settings WHERE key='vision_job'").get();console.log(row?JSON.parse(row.value).status:'none');`,
+    const row=db.prepare("SELECT value FROM settings WHERE key='vision_job'").get();console.log(row?.value ?? 'null');`,
   join(dataDir, 'dimo.sqlite')], { encoding: 'utf8' });
-  return out.stdout.trim();
+  assert.equal(out.status, 0, 'cannot read the synthetic vision job');
+  return JSON.parse(out.stdout);
+}
+
+async function completedPass(page, dataDir, jobId) {
+  const job = await until(() => {
+    const current = visionJob(dataDir);
+    return current?.id === jobId && !['queued', 'running'].includes(current.status) ? current : null;
+  }, { timeoutMs: 15 * 60000, what: 'Codex pass completion' });
+  const result = { status: job.status, processed: job.processed, needsReview: job.needsReview, remaining: job.remaining, error: job.error };
+  assert.equal(job.status, 'done', JSON.stringify(result));
+  assert.equal(job.remaining, 0, JSON.stringify(result));
+  assert.equal(job.processed + job.needsReview, 1, JSON.stringify(result));
+  await page.getByText(`Codex đã xử lý ${job.processed} tin, còn 0 tin chờ.`).waitFor();
+  return result;
 }
 
 // The Gemini analysis a scan would run. On macOS it runs from launchd, so it gets launchd's environment, not Terminal's.
@@ -171,24 +185,29 @@ try {
     await page.getByText('Có 1 tin cần đọc ảnh gốc. Đổi sang Codex để xử lý tiếp.').waitFor();
     await continueWithCodex({ doubleClick: true });
     // Once the pass from the button is recorded, a repeated request must join it instead of starting another.
-    await until(() => ['queued', 'running', 'done'].includes(jobStatus(dataDir)), { timeoutMs: 30000, everyMs: 500, what: 'pass recorded' });
+    const job = await until(() => visionJob(dataDir), { timeoutMs: 30000, everyMs: 500, what: 'pass recorded' });
     const again = await page.evaluate(async token => (await fetch('/api/vision/continue', { method: 'POST',
       headers: { 'content-type': 'application/json', 'x-dimo-session': token }, body: JSON.stringify({ confirmed: true }) })).json(), current.token);
     assert.ok(again.started === false || again.error === 'VISION_NOTHING_WAITING', JSON.stringify(again));
     await page.reload();
-    await page.getByText('Codex đã xử lý 1 tin, còn 0 tin chờ.').waitFor({ timeout: 15 * 60000 });
+    return completedPass(page, dataDir, job.id);
   });
   await step('a dashboard killed mid-pass leaves no Codex process and resumes', async () => {
     json(['add-waiting', base]);
     await page.reload();
     await page.getByText('Có 1 tin cần đọc ảnh gốc.').waitFor();
+    const previousJob = visionJob(dataDir);
     await continueWithCodex();
     const running = await until(() => {
       const pids = children(current.pid);
-      return jobStatus(dataDir) === 'running' && pids.length ? pids : null;
+      const job = visionJob(dataDir);
+      if (!job || job.id === previousJob.id || job.status === 'queued') return null;
+      assert.equal(job.status, 'running', 'Codex completed before the restart could be tested');
+      return pids.length ? { jobId: job.id, pids } : null;
     }, { timeoutMs: 120000, what: 'Codex started' });
     await delay(10000);
-    const started = [...new Set([...running, ...children(current.pid)])];
+    const started = [...new Set([...running.pids, ...children(current.pid)])];
+    assert.equal(visionJob(dataDir)?.status, 'running', 'Codex completed before the restart could be tested');
     process.kill(current.pid, 'SIGKILL');
     const left = await until(() => { const rest = started.filter(alive); return rest.length ? null : 'none'; },
       { timeoutMs: 180000, everyMs: 5000, what: 'Codex processes to exit' }).catch(() => started.filter(alive));
@@ -202,8 +221,11 @@ try {
     await page.goto(current.origin + '/#session=' + current.token);
     await page.getByText('Lượt Codex trước bị dừng giữa chừng.', { exact: false }).waitFor();
     await continueWithCodex();
-    await page.getByText('Codex đã xử lý 1 tin, còn 0 tin chờ.').waitFor({ timeout: 15 * 60000 });
-    return { childProcesses: started.length };
+    const resumed = await until(() => {
+      const job = visionJob(dataDir);
+      return job && job.id !== running.jobId ? job : null;
+    }, { timeoutMs: 30000, everyMs: 500, what: 'resumed pass recorded' });
+    return { childProcesses: started.length, resumed: await completedPass(page, dataDir, resumed.id) };
   });
   await step('store check', () => {
     const out = execFileSync(process.execPath, [helper, 'check', base], { encoding: 'utf8' });
@@ -217,7 +239,8 @@ try {
     try { report.cleanup = json(['cleanup', base]); } catch (error) { report.cleanup = { error: error.message }; }
     if (existsSync(base)) rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
   }
-  report.ok = report.steps.length === 7 && report.steps.every(item => item.ok);
+  report.ok = report.steps.length === 7 && report.steps.every(item => item.ok) && report.cleanup?.removed === true;
+  if (!report.ok) process.exitCode = 1;
   const text = JSON.stringify(report, null, 2) + '\n';
   if (process.env.DIMO_REPORT) writeFileSync(process.env.DIMO_REPORT, text);
   process.stdout.write(text);

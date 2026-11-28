@@ -106,11 +106,11 @@ const analysisPrompt =
   'Không mở trình duyệt Zalo, không gửi tin nhắn, không tạo tệp trung gian hoặc sửa cấu hình.';
 // The pass the user starts with "Tiếp tục bằng Codex": only messages another engine left for an image reader.
 const imagePassPrompt =
-  'Đọc AGENTS.md và prompts/DAILY_EXTRACTION.md, mục Lượt đọc ảnh. Lượt này chỉ xử lý các tin đang chờ model đọc ảnh qua MCP dimo-zalo: ' +
-  'get_unprocessed_messages chỉ trả các tin đó, mỗi tin kèm image_request.reason nêu điều cần đọc. Xem ảnh gốc bằng get_attachment_image, ' +
-  'đọc tin lân cận bằng get_message_context khi cần, rồi lưu bằng submit_promotions và complete_processing_batch. ' +
-  'Ảnh vẫn không đọc rõ thì đặt needs_review kèm lý do để người duyệt. ' +
-  'Lượt này xử lý tối đa ' + batchesPerSession + ' lô rồi dừng. Không mở trình duyệt Zalo, không gửi tin nhắn, không tạo tệp hoặc sửa cấu hình.';
+  'Dùng hướng dẫn phân tích được đính kèm ngay trong yêu cầu này. Bắt đầu bằng get_system_status và get_collection_gaps của MCP dimo-zalo. ' +
+  'Sau đó gọi get_unprocessed_messages để xử lý các tin chờ model đọc ảnh, tối đa ' + batchesPerSession + ' lô. ' +
+  'Mỗi tin có image_request.reason chỉ rõ điều cần kiểm tra. Đọc ảnh gốc qua get_attachment_image, ' +
+  'rồi dùng submit_promotions và complete_processing_batch để chốt lô. Nếu ảnh vẫn không đọc rõ thì đặt needs_review kèm lý do. ' +
+  'Dùng MCP cho dữ liệu đối tác. Không dùng shell để mở hướng dẫn, không mở Zalo, không gửi tin, không tạo tệp hoặc sửa cấu hình.';
 
 // The Gemini engine cannot read project files during the turn: every tool outside MCP dimo-zalo is rejected.
 // So the session carries the rules from AGENTS.md that apply to analysis and the full extraction guide.
@@ -148,14 +148,17 @@ export function codexModelFor(db) {
 // Codex runs `codex exec`; the MCP server learns its engine and queue from the runner, not from the model.
 export function codexArgs(dirs, { model = null, queue = 'pending' } = {}) {
   const cli = join(project, 'src', 'cli.mjs');
+  const prompt = queue === 'image' ? imagePassPrompt + '\n\n' + readExtractionGuide() : analysisPrompt;
   return ['exec', '--json', '--ephemeral', '--sandbox', 'read-only', '-C', project,
     ...(model ? ['-m', model] : []),
     '-c', 'mcp_servers.dimo-zalo.command=' + JSON.stringify(process.execPath),
     '-c', 'mcp_servers.dimo-zalo.args=' + JSON.stringify([cli, 'mcp', '--live', '--data-dir', dirs.root]),
     '-c', 'mcp_servers.dimo-zalo.env.DIMO_EXTRACTOR="codex"',
     ...(queue === 'image' ? ['-c', 'mcp_servers.dimo-zalo.env.DIMO_QUEUE="image"'] : []),
-    queue === 'image' ? imagePassPrompt : analysisPrompt];
+    prompt];
 }
+
+const readExtractionGuide = () => readFileSync(join(project, 'prompts', 'DAILY_EXTRACTION.md'), 'utf8');
 const dimoMcpServer = (dirs, extractor) => ({ name: 'dimo-zalo', command: process.execPath,
   args: [join(project, 'src', 'cli.mjs'), 'mcp', '--live', '--data-dir', dirs.root],
   env: [{ name: 'DIMO_EXTRACTOR', value: extractor }] });
@@ -197,7 +200,7 @@ const sessionKey='analysis_last_session';
 // One Gemini turn over ACP in an empty temporary workspace. The report holds counts and tool names, never contents.
 // Gemini opens offloaded images and long results as extra steps, so its turn gets more time than Codex.
 export async function geminiSession(db,dirs,signal,{timeoutMs=900000,closeGraceMs=5000,tool:overrideTool=null,args:overrideArgs=null,
-  readGuide=()=>readFileSync(join(project,'prompts','DAILY_EXTRACTION.md'),'utf8'),home=undefined}={}) {
+  readGuide=readExtractionGuide,home=undefined}={}) {
   const chosen=selectedAnalysisModel(db);
   const tool=overrideTool ?? resolveTool(db,'gemini') ?? { command:'agy', prefix:[] };
   const workspace=mkdtempSync(join(tmpdir(),'dimo-gemini-run-'));

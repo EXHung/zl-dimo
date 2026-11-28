@@ -207,6 +207,7 @@ test('the Gemini prompt no longer opens images and Codex passes carry the runner
   assert.ok(image.includes('mcp_servers.dimo-zalo.env.DIMO_QUEUE="image"'));
   assert.deepEqual(image.slice(image.indexOf('-m'), image.indexOf('-m') + 2), ['-m', 'gpt-test']);
   assert.match(image.at(-1), /chờ model đọc ảnh/u);
+  assert.match(image.at(-1), /# Phân tích khuyến mãi DIMO/u, 'image pass receives the guide without opening a file');
   assert.equal(codexArgs(dirs).includes('mcp_servers.dimo-zalo.env.DIMO_QUEUE="image"'), false);
 });
 

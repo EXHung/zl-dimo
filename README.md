@@ -104,7 +104,7 @@ DIMO tìm Codex CLI theo thứ tự: đường dẫn đã lưu, `PATH`, gói npm
 
 `node src/cli.mjs analyze --live` chạy cùng bước phân tích mà lượt quét gọi sau khi lưu tin, với model đã chọn. `node tests/vision-acceptance.mjs` dựng kho tổng hợp và kiểm tra luồng Gemini → Tiếp tục bằng Codex trên Windows và macOS (xem ROADMAP, mục AI-VISION).
 
-`node tests/vision-flow.mjs` tự chạy trọn luồng đó trên dữ liệu tổng hợp. Script mở shortcut, kiểm tra Kiểm tra hệ thống, chọn Gemini, chạy phân tích, bấm Tiếp tục bằng Codex (kể cả bấm đúp và tải lại), dừng đột ngột dashboard rồi chạy tiếp, kiểm tra kho và dọn sạch. Lệnh này dùng quota Codex và Gemini. Trên macOS, workflow `.github/workflows/macos-acceptance.yml` chạy bộ test, hai smoke test và script này trên runner macOS của GitHub. Workflow chỉ chạy khi bấm **Run workflow** và cần hai secret `OPENAI_API_KEY`, `GEMINI_API_KEY`.
+`node tests/vision-flow.mjs` tự chạy trọn luồng đó trên dữ liệu tổng hợp. Script mở shortcut, kiểm tra Kiểm tra hệ thống, chọn Gemini, chạy phân tích, bấm Tiếp tục bằng Codex (kể cả bấm đúp và tải lại), dừng đột ngột dashboard rồi chạy tiếp, kiểm tra kho và dọn sạch. Lệnh này dùng quota Codex và Gemini. Mở [workflow nghiệm thu macOS](https://github.com/EXHung/zl-dimo/actions/workflows/macos-acceptance.yml) và bấm **Run workflow** để chạy bộ test Chrome trên runner của GitHub. Hai smoke test và luồng qua shortcut chỉ chạy khi [Actions secrets](https://github.com/EXHung/zl-dimo/settings/secrets/actions) có cả `OPENAI_API_KEY` và `GEMINI_API_KEY`.
 
 ## Cài đặt và vận hành
 
