@@ -181,6 +181,7 @@ function query(view, filters = {}) {
 }
 const read = async (view, filters) => (await request(query(view, filters))).json();
 const notices = {
+  GEMINI_LOCKED_ON_MACOS: 'Gemini (lệnh agy) tạm khóa trên macOS. Hãy chọn Codex.',
   VISION_NOTHING_WAITING: 'Không còn tin nào chờ đọc ảnh gốc.',
   VISION_PASS_FAILED: 'Lượt Codex chưa hoàn tất. Các tin chờ được giữ nguyên; bấm Tiếp tục bằng Codex để chạy lại.',
   PARTNER_AI_APPROVAL_REQUIRED: 'Chưa có quyền phân tích dữ liệu đối tác bằng AI.',
@@ -774,7 +775,9 @@ function codexModelsMarkup(codex, { open = false } = {}) {
   const models = Array.isArray(info.models) ? info.models.map(item => ({ provider: 'codex', ...item })) : [];
   const chosenProvider = info.selected ? (info.selectedProvider ?? 'codex') : null;
   const chosen = info.selected ? models.find(item => item.id === info.selected && item.provider === chosenProvider) : null;
-  const activeLabel = info.selected
+  // Gemini is locked on macOS for now: its models are shown but cannot be chosen, and a saved Gemini choice runs on Codex.
+  const locked = !!info.geminiLocked;
+  const activeLabel = info.selected && !(locked && chosenProvider === 'gemini')
     ? (providerLabels[chosenProvider] ?? 'AI') + ' · ' + (chosen?.displayName ?? info.selected)
     : 'Mặc định của Codex';
   const summaryLine = '<div class="model-summary"><p>Model đang dùng khi phân tích: ' +
@@ -785,24 +788,28 @@ function codexModelsMarkup(codex, { open = false } = {}) {
     return summaryLine + '<p class="subtle">Chưa có danh sách model. Bấm Quét model để lấy danh sách model Gemini và Codex hiện có trên máy.</p>';
   }
   const renderOption = item => {
-    const isChecked = info.selected === item.id && chosenProvider === item.provider;
+    const disabled = locked && item.provider === 'gemini';
+    const isChecked = !disabled && info.selected === item.id && chosenProvider === item.provider;
     const value = item.provider + ':' + item.id;
     return '<label class="model-option"><input type="radio" name="model" value="' + escape(value) + '"' +
-      (isChecked ? ' checked' : '') + '><div><div class="model-option-head"><strong>' +
+      (isChecked ? ' checked' : '') + (disabled ? ' disabled' : '') + '><div><div class="model-option-head"><strong>' +
       escape(item.displayName) + '</strong>' + (item.isDefault ? badge('info', 'Mặc định') : '') +
       (isChecked ? badge('active', 'Đang dùng') : '') + '</div>' +
       (item.description ? '<p class="subtle">' + escape(item.description) + '</p>' : '') + '</div></label>';
   };
   const geminiModels = models.filter(item => item.provider === 'gemini');
   const codexModels = models.filter(item => item.provider === 'codex');
-  const defaultOption = '<label class="model-option"><input type="radio" name="model" value=""' + (!info.selected ? ' checked' : '') + '>' +
+  const usesDefault = !info.selected || (locked && chosenProvider === 'gemini');
+  const defaultOption = '<label class="model-option"><input type="radio" name="model" value=""' + (usesDefault ? ' checked' : '') + '>' +
     '<div><div class="model-option-head"><strong>Mặc định của Codex</strong>' +
-    (!info.selected ? badge('active', 'Đang dùng') : '') + '</div>' +
+    (usesDefault ? badge('active', 'Đang dùng') : '') + '</div>' +
     '<p class="subtle">Dùng model mặc định theo cấu hình hiện tại của Codex.</p></div></label>';
   const sections = [
     defaultOption,
-    geminiModels.length ? '<div class="model-group"><h3 class="model-group-title">Gemini (' + geminiModels.length + ')</h3><div class="model-list">' +
-      geminiModels.map(renderOption).join('') + '</div></div>' : '',
+    geminiModels.length ? '<div class="model-group"><h3 class="model-group-title">Gemini (' + geminiModels.length + ')' +
+      (locked ? ' · Tạm khóa trên macOS' : '') + '</h3>' +
+      (locked ? '<p class="subtle" data-gemini-locked>Gemini (lệnh agy) tạm khóa trên macOS. Phân tích và lượt đọc ảnh trên máy này dùng Codex.</p>' : '') +
+      '<div class="model-list">' + geminiModels.map(renderOption).join('') + '</div></div>' : '',
     codexModels.length ? '<div class="model-group"><h3 class="model-group-title">Codex (' + codexModels.length + ')</h3><div class="model-list">' +
       codexModels.map(renderOption).join('') + '</div></div>' : '',
   ].filter(Boolean).join('');
@@ -1515,8 +1522,9 @@ function renderPreflight() {
     ok: badge('active', 'Sẵn sàng'),
     error: badge('cancelled', 'Lỗi'),
     skipped: badge('unknown', 'Đã bỏ qua'),
+    locked: badge('unknown', 'Tạm khóa'),
   }[item.status] ?? '');
-  const stepGlyph = status => status === 'ok' ? '✓' : status === 'error' ? '!' : status === 'skipped' ? '»' : status === 'running' ? '' : '·';
+  const stepGlyph = status => status === 'ok' ? '✓' : status === 'error' ? '!' : status === 'skipped' ? '»' : status === 'locked' ? '–' : status === 'running' ? '' : '·';
   const installButton = (tool, command) => command
     ? '<button type="button" class="button outline step-install" data-install="' + escape(tool) + '" data-command="' +
       escape(command) + '">' + escape(installLabels[tool] ?? 'Cài đặt') + '</button>' : '';
@@ -1539,7 +1547,7 @@ function renderPreflight() {
 
   const eligible = canBypassPreflight();
   const running = !!preflightState.runningStep;
-  const allOk = preflightOrder.every(def => preflightState.steps[def.id]?.status === 'ok');
+  const allOk = preflightOrder.every(def => ['ok', 'locked'].includes(preflightState.steps[def.id]?.status));
   const anyError = preflightOrder.some(def => preflightState.steps[def.id]?.status === 'error');
   const canLogin = preflightState.steps.zalo?.canLogin && !running;
 
@@ -1638,6 +1646,8 @@ async function runPreflight() {
           isSelectedEngine: !!result.isSelectedEngine,
           items: result.items ?? null,
         };
+      } else if (result.locked) {
+        preflightState.steps[def.id] = { status: 'locked', detail: result.message ?? humanNotice(result.code) };
       } else {
         preflightState.steps[def.id] = {
           status: 'error',
@@ -1665,7 +1675,7 @@ async function runPreflight() {
   if (runId !== preflightState.runId) return;
   preflightState.runningStep = null;
   renderPreflight();
-  if (preflightOrder.every(def => preflightState.steps[def.id]?.status === 'ok')) {
+  if (preflightOrder.every(def => ['ok', 'locked'].includes(preflightState.steps[def.id]?.status))) {
     preflightState.autoTimer = setTimeout(() => {
       if (runId === preflightState.runId && !preflightScreen.hidden) finishPreflight();
     }, 1100);

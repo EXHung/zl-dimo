@@ -85,6 +85,10 @@ function storePackages(prefix) {
   } catch { return []; }
 }
 
+// Gemini (agy) is locked on macOS for now: there, analysis and the image pass run on Codex only.
+export const geminiLocked = (platform = process.platform) => platform === 'darwin';
+export const geminiLockedMessage = 'Gemini (lệnh agy) tạm khóa trên macOS. Phân tích trên máy này dùng Codex.';
+
 function npmModuleFolders(env) {
   const folders = [];
   if (env.npm_config_prefix) folders.push(windows ? join(env.npm_config_prefix, 'node_modules') : join(env.npm_config_prefix, 'lib', 'node_modules'));
@@ -151,7 +155,7 @@ async function serviceInstalled(mode, run) {
 }
 
 // Everything the machine needs before scanning. Each item: { id, label, ok, required, detail, install? }.
-export async function checkEnvironment(db, dirs, { chrome, selectors, env = process.env, run = runFile } = {}) {
+export async function checkEnvironment(db, dirs, { chrome, selectors, env = process.env, run = runFile, platform = process.platform } = {}) {
   const items = [];
   const add = (id, label, ok, required, detail, install) => items.push({ id, label, ok, required, detail,
     ...(install && installCommand(install) ? { install, command: installCommand(install) } : {}) });
@@ -168,10 +172,12 @@ export async function checkEnvironment(db, dirs, { chrome, selectors, env = proc
   add('chrome', 'Google Chrome', Boolean(chrome), true,
     chrome ? 'Đã cài trên máy.' : 'Chưa cài. Tải Google Chrome tại google.com/chrome rồi bấm Thử lại.');
   const codex = resolveTool(db, 'codex', { env });
-  const gemini = resolveTool(db, 'gemini', { env });
+  const locked = geminiLocked(platform);
+  const gemini = locked ? null : resolveTool(db, 'gemini', { env });
   const anyAi = Boolean(codex || gemini);
   add('codex', 'Codex CLI', Boolean(codex), !anyAi, codex ? 'Đã cài.' : 'Chưa cài.', codex ? null : 'codex');
-  add('gemini', 'Gemini (lệnh agy)', Boolean(gemini), !anyAi, gemini ? 'Đã cài.' : 'Chưa cài.', gemini ? null : 'gemini');
+  if (locked) add('gemini', 'Gemini (lệnh agy)', false, false, 'Tạm khóa trên macOS.', null);
+  else add('gemini', 'Gemini (lệnh agy)', Boolean(gemini), !anyAi, gemini ? 'Đã cài.' : 'Chưa cài.', gemini ? null : 'gemini');
   let writable = true;
   try { accessSync(dirs.root, constants.W_OK); } catch { writable = false; }
   let freeGb = null;

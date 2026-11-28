@@ -1,6 +1,7 @@
-# Nghiệm thu macOS cho AI-VISION (Gemini → Tiếp tục bằng Codex) trên dữ liệu tổng hợp.
+# Nghiệm thu macOS cho AI-VISION trên dữ liệu tổng hợp.
+# Gemini (agy) đang tạm khóa trên macOS: trên máy Mac, phân tích và lượt đọc ảnh chỉ dùng Codex.
 # Chỉ chạy khi bấm "Run workflow" trên GitHub. Không có lịch tự động.
-# Mỗi smoke test dùng secret riêng. Luồng đầy đủ cần cả OPENAI_API_KEY và GEMINI_API_KEY.
+# Phần có AI cần secret OPENAI_API_KEY của repo; thiếu secret thì chỉ chạy bộ test.
 name: macOS acceptance (AI-VISION)
 
 on:
@@ -21,7 +22,6 @@ jobs:
     env:
       DIMO_TEST_BROWSER: '1'
       HAS_CODEX_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
-      HAS_GEMINI_KEY: ${{ secrets.GEMINI_API_KEY != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,7 +41,7 @@ jobs:
       - name: Cài thư viện
         run: npm ci --ignore-scripts --no-fund
 
-      - name: Bộ test với Chrome
+      - name: Bộ test với Chrome (gồm khóa Gemini trên macOS)
         run: npm test
 
       - name: Cài Codex CLI
@@ -56,52 +56,27 @@ jobs:
         if: env.HAS_CODEX_KEY == 'true'
         run: node tests/codex-smoke.mjs
 
-      - name: Cài Gemini (agy)
-        if: env.HAS_GEMINI_KEY == 'true'
-        run: |
-          curl -fsSL https://antigravity.google/cli/install.sh | bash
-          mkdir -p "$HOME/.gemini/antigravity-cli"
-          printf '%s\n' '{"modelProvider":"gemini"}' > "$HOME/.gemini/antigravity-cli/settings.json"
-
-      - name: Gemini (agy) smoke, lô hỗn hợp
-        if: env.HAS_GEMINI_KEY == 'true'
+      - name: Luồng chỉ Codex qua shortcut, LaunchAgent và dashboard
+        if: env.HAS_CODEX_KEY == 'true'
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: node tests/agy-smoke.mjs
-
-      - name: Luồng qua shortcut, LaunchAgent và dashboard
-        if: env.HAS_CODEX_KEY == 'true' && env.HAS_GEMINI_KEY == 'true'
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DIMO_FLOW_ENGINE: codex
           DIMO_REPORT: ${{ runner.temp }}/vision-flow-report.json
           # Runner là máy tạm; LaunchAgent của lượt chạy được gỡ ngay sau khi phân tích xong.
           DIMO_ALLOW_LAUNCHAGENT: '1'
-        run: |
-          # LaunchServices và LaunchAgent không nhận biến của shell này.
-          launchctl setenv GEMINI_API_KEY "$GEMINI_API_KEY"
-          node tests/vision-flow.mjs
+        run: node tests/vision-flow.mjs
 
       - name: Lưu báo cáo
-        if: always() && env.HAS_CODEX_KEY == 'true' && env.HAS_GEMINI_KEY == 'true'
+        if: always() && env.HAS_CODEX_KEY == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: vision-flow-report-${{ matrix.os }}
           path: ${{ runner.temp }}/vision-flow-report.json
           if-no-files-found: ignore
 
-      - name: Gỡ khóa khỏi phiên launchd
-        if: always() && env.HAS_CODEX_KEY == 'true' && env.HAS_GEMINI_KEY == 'true'
-        run: launchctl unsetenv GEMINI_API_KEY || true
-
       - name: Ghi các bước bỏ qua khi thiếu khóa
         if: always()
         run: |
+          echo '- Gemini (agy) tạm khóa trên macOS; không cài và không chạy Gemini smoke.' >> "$GITHUB_STEP_SUMMARY"
           if [ "$HAS_CODEX_KEY" != true ]; then
-            echo '- Bỏ qua Codex MCP smoke vì thiếu OPENAI_API_KEY.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$HAS_GEMINI_KEY" != true ]; then
-            echo '- Bỏ qua Gemini smoke vì thiếu GEMINI_API_KEY.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ "$HAS_CODEX_KEY" != true ] || [ "$HAS_GEMINI_KEY" != true ]; then
-            echo '- Luồng Gemini → Codex qua shortcut cần cả hai secret.' >> "$GITHUB_STEP_SUMMARY"
+            echo '- Bỏ qua Codex MCP smoke và luồng qua shortcut vì thiếu OPENAI_API_KEY.' >> "$GITHUB_STEP_SUMMARY"
           fi

@@ -3,13 +3,15 @@
 //   node tests/vision-acceptance.mjs setup                 create the synthetic live-mode store
 //   node tests/vision-acceptance.mjs shortcut BASE         create the DIMO shortcut for that store inside BASE
 //   node tests/vision-acceptance.mjs add-waiting BASE     add one more image message left waiting by Gemini (restart test)
-//   node tests/vision-acceptance.mjs check BASE            verify the store after Gemini and the Codex pass
+//   node tests/vision-acceptance.mjs check BASE [ENGINE] [IMAGE_PRICE]  verify the store and the Codex image pass.
+//                                                                      For codex, pass imagePrice printed by setup.
 //   node tests/vision-acceptance.mjs cleanup BASE          stop what the run started and remove BASE
 // Between "shortcut" and "check": open the shortcut, choose Gemini, run
 //   node src/cli.mjs analyze --live --data-dir "BASE/store"
 // then press "Tiếp tục bằng Codex" on Thao tác. See ROADMAP.md (AI-VISION) for the full script.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, platform, release, arch, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,6 +40,7 @@ async function picture(lines) {
 }
 
 async function setup() {
+  const imagePrice = randomInt(2100, 2800) * 1000;
   const base = mkdtempSync(join(tmpdir(), 'dimo vision '));
   const dirs = store(base);
   const db = openStore(dirs);
@@ -55,15 +58,15 @@ async function setup() {
       event(2, 'image', 'Ưu đãi Suite tháng 12', await image('suite.png',
         ['KHÁCH SẠN MẪU HOA SEN', 'Ưu đãi Suite 1.850.000 VND/phòng/đêm', 'Lưu trú 01–20/12/2026'])),
       event(3, 'image', 'Bảng giá Villa tháng 1 em gửi trong ảnh, chị xem giúp em', await image('villa.png',
-        ['KHÁCH SẠN MẪU HOA SEN - ƯU ĐÃI THÁNG 1', 'Villa Sen 2.450.000 VND/phòng/đêm', 'Lưu trú 05/01/2027 – 28/02/2027', 'Đặt trước 31/12/2026'])),
+        ['KHÁCH SẠN MẪU HOA SEN - ƯU ĐÃI THÁNG 1', 'Villa Sen ' + imagePrice.toLocaleString('vi-VN') + ' VND/phòng/đêm', 'Lưu trú 05/01/2027 – 28/02/2027', 'Đặt trước 31/12/2026'])),
     ] });
     const files = db.prepare('SELECT a.id, m.source_id FROM attachments a JOIN messages m ON m.id=a.message_id').all();
     const file = id => files.find(row => row.source_id === id).id;
     db.prepare("UPDATE attachments SET ocr_status='complete', ocr_text=? WHERE id=?")
       .run('KHÁCH SẠN MẪU HOA SEN Ưu đãi Suite 1.850.000 VND/phòng/đêm Lưu trú 01–20/12/2026', file('vision-2'));
-    db.prepare("UPDATE attachments SET ocr_status='low_confidence', ocr_text='V1lla S3n 2.?5O.0O0 // ~~ 0S/0l' WHERE id=?").run(file('vision-3'));
+    db.prepare("UPDATE attachments SET ocr_status='low_confidence', ocr_text='## chữ mờ ##' WHERE id=?").run(file('vision-3'));
   } finally { db.close(); }
-  out({ base, dataDir: dirs.root, system: { platform: platform(), release: release(), arch: arch() } });
+  out({ base, dataDir: dirs.root, imagePrice, system: { platform: platform(), release: release(), arch: arch() } });
 }
 
 // The restart test: one more message waiting for an image reader, deferred exactly as a Gemini batch does it.
@@ -72,11 +75,13 @@ async function addWaiting(base) {
   const db = openStore(dirs);
   try {
     const group = db.prepare("SELECT * FROM groups WHERE id='g900000001'").get();
-    ingest(db, dirs, group, { checkpoint: { tail: 'vision-4' }, events: [{ groupId: group.id, sourceId: 'vision-4', source: 'zalo-web',
+    // Each call adds a new message, so the restart test can run more than once on the same store.
+    const next = 'vision-' + (1 + Math.max(...db.prepare('SELECT source_id FROM messages').all().map(row => Number(row.source_id.split('-')[1]) || 0)));
+    ingest(db, dirs, group, { checkpoint: { tail: next }, events: [{ groupId: group.id, sourceId: next, source: 'zalo-web',
       accountId: 'synthetic', kind: 'image', text: 'Bảng giá Bungalow tháng 3 trong ảnh', sentAt: new Date(Date.UTC(2026, 10, 25, 3, 4)).toISOString(),
       attachments: [{ kind: 'image', name: 'bungalow.png', mime: 'image/png', bytes: await picture(
         ['KHÁCH SẠN MẪU HOA SEN - ƯU ĐÃI THÁNG 3', 'Bungalow Biển 1.650.000 VND/phòng/đêm', 'Lưu trú 01/03/2027 – 31/03/2027']) }] }] });
-    db.prepare("UPDATE attachments SET ocr_status='low_confidence', ocr_text='Bvng@l0w ## 1.6?0' WHERE message_id=(SELECT id FROM messages WHERE source_id='vision-4')").run();
+    db.prepare("UPDATE attachments SET ocr_status='low_confidence', ocr_text='Bvng@l0w ## 1.6?0' WHERE message_id=(SELECT id FROM messages WHERE source_id=?)").run(next);
     const batch = claimBatch(db, { extractor: 'gemini' });
     submitBatch(db, submissionSchema.parse({ batch_id: batch.id, promotions: [], results: batch.messages.map(message => ({
       message_id: message.id, disposition: 'needs_image', reason: 'Cần xem ảnh gốc để đọc giá Bungalow tháng 3' })) }), { engine: 'gemini' });
@@ -97,7 +102,7 @@ function shortcut(base) {
   out({ shortcut: result.trim(), open: 'open "' + result.trim() + '"' });
 }
 
-function check(base) {
+function check(base, engine = 'gemini', imagePrice) {
   const dirs = store(base);
   const db = openStore(dirs);
   try {
@@ -113,9 +118,11 @@ function check(base) {
     const leftovers = existsSync(join(homedir(), '.gemini')) ? readdirSync(join(homedir(), '.gemini')).filter(name => name.startsWith('dimo-acp-')) : [];
     const report = { status, requests, runs, promotions, reviews, job: job && { status: job.status, processed: job.processed,
       remaining: job.remaining, needsReview: job.needsReview }, model, agyLeftovers: leftovers };
-    out(report);
     assert.ok(Object.values(status).every(value => value === 'processed'), 'every synthetic message is settled');
-    assert.ok(requests.some(row => row.source_id === 'vision-3'), 'Gemini left the picture-only price table for an image reader');
+    // With Gemini, the picture-only price table waits for Codex. With Codex alone (Gemini locked on macOS), Codex reads it
+    // during the analysis and the image queue holds only the messages deferred the way a Gemini batch does it.
+    if (engine === 'gemini') assert.ok(requests.some(row => row.source_id === 'vision-3'), 'Gemini left the picture-only price table for an image reader');
+    else assert.ok(requests.length && !requests.some(row => row.source_id === 'vision-3'), 'Codex read the picture-only price table itself');
     for (const row of requests) {
       assert.deepEqual([row.requested_by, row.resolved_by], ['gemini', 'codex']);
       assert.ok(['resolved', 'needs_review'].includes(row.status));
@@ -123,12 +130,27 @@ function check(base) {
     const codexBatches = db.prepare(`SELECT b.message_id, COUNT(*) AS n FROM batch_messages b JOIN processing_runs r ON r.id=b.run_id
       WHERE r.extractor='codex' AND r.status='complete' GROUP BY 1`).all();
     assert.ok(codexBatches.every(row => row.n === 1), 'no message went through two Codex passes');
-    assert.ok(runs.some(run => run.extractor === 'gemini' && run.queue === 'pending' && run.status === 'complete'));
+    assert.ok(runs.some(run => run.extractor === engine && run.queue === 'pending' && run.status === 'complete'));
     assert.ok(runs.some(run => run.extractor === 'codex' && run.queue === 'image' && run.status === 'complete'));
     assert.ok(promotions.every(row => row.n === 1), 'no promotion was stored twice');
     assert.equal(job?.status, 'done');
-    assert.equal(model?.provider, 'gemini', 'Gemini stays the saved choice');
+    if (engine === 'gemini') assert.equal(model?.provider, 'gemini', 'Gemini stays the saved choice');
+    else assert.notEqual(model?.provider, 'gemini', 'no Gemini choice where Gemini is locked');
     assert.deepEqual(leftovers, []);
+    if (engine === 'codex') {
+      const image = db.prepare(`SELECT m.id AS message_id, a.id AS attachment_id, r.submission
+        FROM messages m JOIN attachments a ON a.message_id=m.id
+        JOIN batch_messages b ON b.message_id=m.id JOIN processing_runs r ON b.run_id=r.id
+        WHERE m.source_id='vision-3' AND a.kind='image' AND r.extractor='codex' AND r.queue='pending' AND r.status='complete'`).get();
+      assert.ok(image, 'Codex completed an analysis batch containing the picture');
+      const proposals = JSON.parse(image.submission).promotions.filter(item => item.sources.some(source =>
+        source.message_id === image.message_id && source.attachment_id === image.attachment_id));
+      const rate = proposals.flatMap(item => item.fields.rates ?? []).find(item =>
+        /villa sen/iu.test(item.room ?? '') && item.price === imagePrice && item.currency === 'VND');
+      assert.ok(rate, 'Codex must submit the exact price shown only in the original image and cite that image');
+      report.imageEvidence = { sourceId: 'vision-3', room: rate.room, price: rate.price, currency: rate.currency };
+    }
+    out(report);
     process.stdout.write('vision acceptance check passed\n');
   } finally { db.close(); }
 }
@@ -158,6 +180,6 @@ function cleanup(base) {
 if (command === 'setup') await setup();
 else if (command === 'shortcut' && baseArg) shortcut(baseArg);
 else if (command === 'add-waiting' && baseArg) await addWaiting(baseArg);
-else if (command === 'check' && baseArg) check(baseArg);
+else if (command === 'check' && baseArg) check(baseArg, process.argv[4] ?? 'gemini', Number(process.argv[5]));
 else if (command === 'cleanup' && baseArg) cleanup(baseArg);
-else { process.stderr.write('usage: node tests/vision-acceptance.mjs setup | shortcut BASE | add-waiting BASE | check BASE | cleanup BASE\n'); process.exitCode = 2; }
+else { process.stderr.write('usage: node tests/vision-acceptance.mjs setup | shortcut BASE | add-waiting BASE | check BASE [ENGINE] [IMAGE_PRICE] | cleanup BASE\n'); process.exitCode = 2; }

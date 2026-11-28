@@ -274,6 +274,22 @@ test('the Codex pass is started once, keeps the queue when Codex is not ready an
   assert.equal(visionJob(db).status, 'interrupted');
 });
 
+test('a pass started after an interruption counts the lease it resumed and finished', async t => {
+  const { dirs, db } = store(t);
+  geminiPass(db, seed(db, dirs));
+  // The interrupted pass: Codex staged its result for the waiting message, then the dashboard process died.
+  const lease = claimBatch(db, { extractor: 'codex', queue: 'image' });
+  submitBatch(db, submission(lease, lease.messages.map(message => ({ message_id: message.id, disposition: 'irrelevant' }))), { engine: 'codex' });
+  setSetting(db, 'vision_job', { id: 'old', status: 'running', ownerPid: 999999999, updatedAt: new Date().toISOString(),
+    startedAt: new Date(Date.now() - 60000).toISOString() });
+  assert.equal(visionJob(db).status, 'interrupted');
+  assert.equal(requestVisionRun(db).started, true);
+  const calls = [];
+  const done = await runVisionJob(db, dirs, { checkCodex: async () => ({ ok: true }), runSession: fakeCodex(calls) });
+  assert.deepEqual([done.status, done.processed, done.remaining], ['done', 1, 0]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM processing_runs WHERE extractor='codex' AND queue='image'").get().n, 1, 'the staged lease was resumed, not claimed again');
+});
+
 test('dashboard shows the waiting messages and runs "Tiếp tục bằng Codex" in Chrome', {
   skip: process.env.DIMO_TEST_BROWSER !== '1',
 }, async t => {

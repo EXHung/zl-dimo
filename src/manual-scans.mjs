@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { resolveTool } from './tools.mjs';
+import { geminiLocked, resolveTool } from './tools.mjs';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { runIsolatedTurn } from './agy-acp.mjs';
@@ -163,11 +163,19 @@ const dimoMcpServer = (dirs, extractor) => ({ name: 'dimo-zalo', command: proces
   args: [join(project, 'src', 'cli.mjs'), 'mcp', '--live', '--data-dir', dirs.root],
   env: [{ name: 'DIMO_EXTRACTOR', value: extractor }] });
 
-export function analysisArgs(db, dirs) {
+// The engine analysis really uses: a saved Gemini choice falls back to Codex where Gemini is locked (macOS).
+export function analysisEngine(db, platform = process.platform) {
   const chosen = selectedAnalysisModel(db);
+  if (!chosen) return { provider: 'codex', id: null };
+  if (chosen.provider === 'codex' || !geminiLocked(platform)) return chosen;
+  return { provider: 'codex', id: codexModelFor(db) };
+}
+
+export function analysisArgs(db, dirs) {
+  const engine = analysisEngine(db);
   // agy is driven over ACP: the model, MCP server and permissions are set in the session, not on the command line.
-  if (chosen?.provider === 'gemini') return ['acp', ...geminiAcpArgs];
-  return codexArgs(dirs, { model: chosen?.id ?? null });
+  if (engine.provider === 'gemini') return ['acp', ...geminiAcpArgs];
+  return codexArgs(dirs, { model: engine.id ?? null });
 }
 
 const pendingCount=db=>db.prepare(`SELECT COUNT(*) AS count FROM messages m JOIN groups g ON g.id=m.group_id
@@ -220,10 +228,10 @@ export async function geminiSession(db,dirs,signal,{timeoutMs=900000,closeGraceM
 }
 
 export async function analysisSession(db,dirs,signal,{finishGraceMs=5000,timeoutMs:customTimeout,tool:overrideTool=null,args:overrideArgs=null}={}) {
-  if(selectedAnalysisModel(db)?.provider==='gemini')
+  const engine=analysisEngine(db);
+  if(engine.provider==='gemini')
     return geminiSession(db,dirs,signal,{...(customTimeout && {timeoutMs:customTimeout}),tool:overrideTool,args:overrideArgs});
-  return codexSession(db,dirs,signal,{finishGraceMs,timeoutMs:customTimeout,tool:overrideTool,args:overrideArgs,
-    model:selectedAnalysisModel(db)?.id ?? null});
+  return codexSession(db,dirs,signal,{finishGraceMs,timeoutMs:customTimeout,tool:overrideTool,args:overrideArgs,model:engine.id ?? null});
 }
 
 // One `codex exec` turn on the normal backlog or, with queue 'image', on messages waiting for an image reader.

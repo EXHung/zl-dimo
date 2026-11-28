@@ -29,10 +29,10 @@ export function visionState(db) {
   return { ...imageQueueSummary(db), job: visionJob(db) };
 }
 
-// Messages settled by a pass: requests closed by Codex image-queue batches started after the pass began.
+// Count requests settled by this pass, including leases it resumed from a previous interrupted pass.
 function settledSince(db, since) {
   const row = db.prepare(`SELECT SUM(q.status='resolved') AS processed, SUM(q.status='needs_review') AS review
-    FROM image_requests q JOIN processing_runs r ON r.id=q.resolve_run WHERE r.queue='image' AND r.started_at>=?`).get(since);
+    FROM image_requests q JOIN processing_runs r ON r.id=q.resolve_run WHERE r.queue='image' AND q.resolved_at>=?`).get(since);
   return { processed: row.processed ?? 0, needsReview: row.review ?? 0 };
 }
 

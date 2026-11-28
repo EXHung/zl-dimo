@@ -253,10 +253,20 @@ test('dashboard navigation, comparison, archive, restore, group control and expo
     await page.getByRole('heading',{name:'Model phân tích',exact:true}).waitFor();
     await page.getByRole('button',{name:'Quét model',exact:true}).click();
     await page.getByText('Đã quét được 3 model (1 model Gemini · 2 model Codex).').waitFor();
-    await page.locator('input[name="model"][value="gemini:gemini-4-neon-high"]').check();
-    await page.getByRole('button',{name:'Lưu model phân tích',exact:true}).click();
-    await page.getByText('Đã chọn model Gemini · Gemini 4 Neon (High) để dùng khi phân tích.').waitFor();
-    assert.deepEqual(selectedAnalysisModel(workerDb),{provider:'gemini',id:'gemini-4-neon-high'});
+    if (process.platform === 'darwin') {
+      // Gemini is locked on macOS for now: its option cannot be chosen; Codex models can.
+      assert.equal(await page.locator('input[name="model"][value="gemini:gemini-4-neon-high"]').isDisabled(), true);
+      await page.locator('[data-gemini-locked]').waitFor({ state: 'attached' });
+      await page.locator('input[name="model"][value^="codex:"]').first().check();
+      await page.getByRole('button',{name:'Lưu model phân tích',exact:true}).click();
+      await page.getByText(/Đã chọn model Codex · .+ để dùng khi phân tích\./u).waitFor();
+      assert.equal(selectedAnalysisModel(workerDb).provider,'codex');
+    } else {
+      await page.locator('input[name="model"][value="gemini:gemini-4-neon-high"]').check();
+      await page.getByRole('button',{name:'Lưu model phân tích',exact:true}).click();
+      await page.getByText('Đã chọn model Gemini · Gemini 4 Neon (High) để dùng khi phân tích.').waitFor();
+      assert.deepEqual(selectedAnalysisModel(workerDb),{provider:'gemini',id:'gemini-4-neon-high'});
+    }
     for (const width of [1024,768,390,320]) {
       await page.setViewportSize({width,height:820});
       for (const view of ['offers','rates','messages','expired','operations','groups','report']) {

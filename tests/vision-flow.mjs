@@ -1,8 +1,11 @@
-// Automated acceptance of the Gemini → "Tiếp tục bằng Codex" flow through the DIMO shortcut, on synthetic data.
-// Runs on Windows and macOS (the macOS GitHub Actions workflow uses it). Uses real Codex and Gemini quota.
+// Automated acceptance of the analysis → "Tiếp tục bằng Codex" flow through the DIMO shortcut, on synthetic data.
+// Runs on Windows and macOS (the macOS GitHub Actions workflow uses it). Uses real model quota.
 //   node tests/vision-flow.mjs
+// DIMO_FLOW_ENGINE picks the analysis engine: gemini (default on Windows) or codex. Gemini (agy) is locked on macOS,
+// so there the run uses Codex alone: the dashboard must show Gemini as locked, Codex analyses the whole batch, and the
+// image pass works on messages deferred the way a Gemini batch does it (a store prepared on Windows).
 // DIMO_REPORT=PATH writes the JSON report there. On macOS, DIMO_ALLOW_LAUNCHAGENT=1 lets the run register a
-// temporary LaunchAgent for the Gemini analysis and remove it afterwards; without it the analysis runs with the
+// temporary LaunchAgent for the analysis and remove it afterwards; without it the analysis runs with the
 // minimal PATH a LaunchAgent gets. Everything the run starts is stopped and its temporary folder is removed.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -13,10 +16,12 @@ import { chromium } from 'playwright';
 import { project } from '../src/runtime.mjs';
 
 const mac = platform() === 'darwin';
+const engine = process.env.DIMO_FLOW_ENGINE ?? (mac ? 'codex' : 'gemini');
+if (!['gemini', 'codex'].includes(engine) || (mac && engine === 'gemini')) throw new Error('DIMO_FLOW_ENGINE must be codex on macOS, gemini or codex elsewhere');
 const windows = platform() === 'win32';
 const helper = join(project, 'tests', 'vision-acceptance.mjs');
 const cli = join(project, 'src', 'cli.mjs');
-const report = { system: { platform: platform(), release: release(), arch: arch(), node: process.versions.node }, steps: [] };
+const report = { engine, system: { platform: platform(), release: release(), arch: arch(), node: process.versions.node }, steps: [] };
 if (mac) report.system.macos = spawnSync('sw_vers', { encoding: 'utf8' }).stdout.trim().replace(/\s+/gu, ' ');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const json = (args, env) => JSON.parse(execFileSync(process.execPath, [helper, ...args], { encoding: 'utf8', env: env ?? process.env }));
@@ -95,7 +100,7 @@ async function completedPass(page, dataDir, jobId) {
   return result;
 }
 
-// The Gemini analysis a scan would run. On macOS it runs from launchd, so it gets launchd's environment, not Terminal's.
+// The analysis a scan would run. On macOS it runs from launchd, so it gets launchd's environment, not Terminal's.
 async function analyze(base, dataDir) {
   const output = join(base, 'analyze.json');
   if (mac && process.env.DIMO_ALLOW_LAUNCHAGENT === '1') {
@@ -132,11 +137,12 @@ let base;
 let browser;
 try {
   let dataDir;
+  let imagePrice;
   let shortcut;
   let current;
   let page;
   await step('setup synthetic store and shortcut', () => {
-    ({ base, dataDir } = json(['setup']));
+    ({ base, dataDir, imagePrice } = json(['setup']));
     ({ shortcut } = json(['shortcut', base]));
     if (mac) {
       const launcher = join(shortcut, 'Contents', 'MacOS', 'dimo-travel');
@@ -151,29 +157,53 @@ try {
     page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
     await page.goto(current.origin + '/#session=' + current.token + '&preflight=1');
     const steps = page.locator('#preflight-steps');
-    await until(async () => /Kiểm tra Gemini[\s\S]*(Sẵn sàng|Lỗi)/u.test(await steps.innerText()) &&
+    await until(async () => /Kiểm tra Gemini[\s\S]*(Sẵn sàng|Lỗi|Tạm khóa)/u.test(await steps.innerText()) &&
       /Kiểm tra Codex[\s\S]*(Sẵn sàng|Lỗi)/u.test(await steps.innerText()), { timeoutMs: 180000, what: 'Codex and Gemini checks' });
     const text = await steps.innerText();
     assert.match(text, /Codex CLI\s*Đã cài/u);
-    assert.match(text, /Gemini \(lệnh agy\)\s*Đã cài/u);
-    assert.match(text, /Kiểm tra Codex[^\n]*\n[\s\S]*?Sẵn sàng/u);
-    return { pid: current.pid };
+    assert.equal(await page.locator('[data-step="codex"]').getAttribute('data-status'), 'ok', 'Codex is installed, signed in and has models');
+    if (mac) {
+      assert.match(text, /Gemini \(lệnh agy\)\s*Tạm khóa trên macOS/u);
+      assert.equal(await page.locator('[data-step="gemini"]').getAttribute('data-status'), 'locked');
+    } else if (engine === 'gemini') assert.match(text, /Gemini \(lệnh agy\)\s*Đã cài/u);
+    return { pid: current.pid, gemini: await page.locator('[data-step="gemini"]').getAttribute('data-status') };
   });
-  await step('choose Gemini in the dashboard', async () => {
+  await step(engine === 'gemini' ? 'choose Gemini in the dashboard' : 'choose Codex in the dashboard', async () => {
     await page.getByRole('button', { name: 'Chỉ xem dữ liệu đã lưu' }).click();
     await page.getByRole('heading', { name: 'Thao tác', exact: true }).waitFor();
     await delay(1500);
     if (await page.locator('dialog[open]').count()) await page.keyboard.press('Escape');
     await page.locator('details.model-picker > summary').click();
-    await page.locator('label.model-option', { hasText: 'Gemini 4 Neon (Medium)' }).click();
+    if (engine === 'gemini') {
+      await page.locator('label.model-option', { hasText: 'Gemini 4 Neon (Medium)' }).click();
+      await page.getByRole('button', { name: 'Lưu model phân tích' }).click();
+      await page.locator('#codex-models-panel', { hasText: 'Gemini 4 Neon (Medium)' }).waitFor();
+      return null;
+    }
+    const geminiOptions = page.locator('input[name="model"][value^="gemini:"]');
+    if (mac) {
+      await page.locator('[data-gemini-locked]').waitFor();
+      for (const option of await geminiOptions.all()) assert.equal(await option.isDisabled(), true, 'Gemini cannot be chosen on macOS');
+    }
+    const codexOption = page.locator('input[name="model"][value^="codex:"]').first();
+    const model = (await codexOption.getAttribute('value')).slice('codex:'.length);
+    await codexOption.check();
     await page.getByRole('button', { name: 'Lưu model phân tích' }).click();
-    await page.locator('#codex-models-panel', { hasText: 'Gemini 4 Neon (Medium)' }).waitFor();
+    await page.getByText(/Đã chọn model Codex · .+ để dùng khi phân tích\./u).waitFor();
+    return { model, geminiOptionsLocked: mac ? await geminiOptions.count() : 0 };
   });
-  await step('Gemini settles what text and OCR prove', async () => {
+  await step(engine === 'gemini' ? 'Gemini settles what text and OCR prove' : 'Codex analyses the whole batch, picture included', async () => {
     const result = await analyze(base, dataDir);
-    assert.equal(result.outcome, 'image_required');
-    assert.equal(result.image.waiting, 1);
-    return { outcome: result.outcome, waiting: result.image.waiting, reason: result.image.reasons[0]?.reason };
+    if (engine === 'gemini') {
+      assert.equal(result.outcome, 'image_required');
+      assert.equal(result.image.waiting, 1);
+      return { outcome: result.outcome, waiting: result.image.waiting, reason: result.image.reasons[0]?.reason };
+    }
+    assert.equal(result.outcome, 'processed');
+    assert.equal(result.image.waiting, 0);
+    // A store prepared where Gemini runs can still hold messages waiting for an image reader.
+    json(['add-waiting', base]);
+    return { outcome: result.outcome, pending: result.pending, deferredForImagePass: 1 };
   });
   const continueWithCodex = async ({ doubleClick = false } = {}) => {
     const control = page.getByRole('button', { name: 'Tiếp tục bằng Codex' });
@@ -228,8 +258,13 @@ try {
     return { childProcesses: started.length, resumed: await completedPass(page, dataDir, resumed.id) };
   });
   await step('store check', () => {
-    const out = execFileSync(process.execPath, [helper, 'check', base], { encoding: 'utf8' });
-    assert.match(out, /vision acceptance check passed/u);
+    const output = execFileSync(process.execPath, [helper, 'check', base, engine, String(imagePrice)], { encoding: 'utf8' });
+    const marker = 'vision acceptance check passed';
+    assert.match(output, /vision acceptance check passed/u);
+    if (engine === 'codex') {
+      const { imageEvidence } = JSON.parse(output.slice(0, output.lastIndexOf(marker)));
+      return { imageEvidence };
+    }
   });
 } catch {
   process.exitCode = 1;

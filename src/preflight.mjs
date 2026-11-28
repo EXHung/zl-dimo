@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { lockCollector, systemStatus } from './collector.mjs';
 import { queryCodexModels, queryGeminiModels, saveProviderModels, selectedAnalysisModel } from './codex-models.mjs';
 import { setSetting, setting } from './database.mjs';
-import { checkEnvironment, installCommand, resolveTool } from './tools.mjs';
+import { checkEnvironment, geminiLocked, geminiLockedMessage, installCommand, resolveTool } from './tools.mjs';
 import { interactiveLogin, loadWebSelectors, WebCollector } from './web.mjs';
 import { desktopChromeExecutable } from './work-browser.mjs';
 
@@ -148,7 +148,7 @@ async function checkCodex(db, { signal, queryCodex = queryCodexModels } = {}) {
         message: 'Codex CLI phản hồi nhưng chưa có model nào khả dụng cho tài khoản này.',
       };
     }
-    const isUsingCodex = !chosen || chosen.provider === 'codex';
+    const isUsingCodex = !chosen || chosen.provider === 'codex' || geminiLocked();
     const current = chosen?.provider === 'codex'
       ? (models.find(item => item.id === chosen.id) ?? { id: chosen.id, displayName: chosen.id })
       : defaultModel;
@@ -169,7 +169,8 @@ async function checkCodex(db, { signal, queryCodex = queryCodexModels } = {}) {
   }
 }
 
-async function checkGemini(db, { signal, queryGemini = queryGeminiModels } = {}) {
+async function checkGemini(db, { signal, queryGemini = queryGeminiModels, platform = process.platform } = {}) {
+  if (geminiLocked(platform)) return { ok: false, step: 'gemini', code: 'GEMINI_LOCKED_ON_MACOS', locked: true, message: geminiLockedMessage };
   const tool = resolveTool(db, 'gemini');
   if (!tool) return missingTool('gemini');
   try {

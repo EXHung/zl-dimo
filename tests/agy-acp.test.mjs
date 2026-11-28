@@ -129,7 +129,9 @@ test('runAcpTurn refuses an unknown model and reports a missing CLI', async t =>
   assert.equal(missing.error, 'AGY_CLI_UNAVAILABLE');
 });
 
-test('Gemini analysis session runs agy over ACP with the live MCP store, inline guide and gemini extractor', async t => {
+test('Gemini analysis session runs agy over ACP with the live MCP store, inline guide and gemini extractor', {
+  skip: process.platform === 'darwin' && 'Gemini (agy) is locked on macOS; analysis runs on Codex there',
+}, async t => {
   const { root, logFile, entries, keep } = scratch(t);
   const dirs = paths('live', join(root, 'store'));
   const db = openStore(dirs);

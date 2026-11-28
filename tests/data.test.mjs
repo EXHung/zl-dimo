@@ -13,7 +13,7 @@ import { dateWindow, localDate, paths } from '../src/runtime.mjs';
 import { evidencedPrices } from '../src/price-evidence.mjs';
 import { importWeeklyLocalOffers, weeklyLocalOffers } from '../src/weekly-local-offers.mjs';
 import { importHistoricalEvidence } from '../src/database.mjs';
-import { analysisArgs, requestManualScan,scanFailures,scanStatus } from '../src/manual-scans.mjs';
+import { analysisArgs, analysisEngine, requestManualScan,scanFailures,scanStatus } from '../src/manual-scans.mjs';
 import { codexModelState, scanCodexModels, selectCodexModel, selectedAnalysisModel, selectedCodexModel } from '../src/codex-models.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -563,7 +563,8 @@ test('web history cutoff preserves checkpoint, ingests later messages, and keeps
 test('Codex CLI model scan persists visible models, validates selection, and passes -m to analysisArgs', async () => {
   const { dirs, db } = open();
   try {
-    assert.deepEqual(codexModelState(db), { selected: null, selectedProvider: null, scannedAt: null, providers: null, models: [] });
+    assert.deepEqual(codexModelState(db), { selected: null, selectedProvider: null, scannedAt: null, providers: null, models: [],
+      geminiLocked: process.platform === 'darwin' });
     assert.throws(() => selectCodexModel(db, 'gpt-6.2-astra'), /CODEX_MODEL_NOT_IN_CATALOG/);
     const fakeServer = `
       const readline = require('node:readline');
@@ -616,12 +617,18 @@ test('Codex CLI model scan persists visible models, validates selection, and pas
     assert.ok(flagIndex > 0);
     assert.equal(argsWithModel[flagIndex + 1], 'gpt-6.2-astra');
 
-    const chosenGemini = selectCodexModel(db, 'gemini-4-neon-high', 'gemini');
+    // Gemini is locked on macOS for now: it cannot be chosen there, and a choice made elsewhere runs on Codex.
+    assert.throws(() => selectCodexModel(db, 'gemini-4-neon-high', 'gemini', { platform: 'darwin' }), /GEMINI_LOCKED_ON_MACOS/);
+    assert.equal(selectedCodexModel(db), 'gpt-6.2-astra');
+    const chosenGemini = selectCodexModel(db, 'gemini-4-neon-high', 'gemini', { platform: 'win32' });
     assert.equal(chosenGemini.selected, 'gemini-4-neon-high');
     assert.equal(chosenGemini.selectedProvider, 'gemini');
     assert.deepEqual(selectedAnalysisModel(db), { provider: 'gemini', id: 'gemini-4-neon-high' });
+    assert.deepEqual(analysisEngine(db, 'win32'), { provider: 'gemini', id: 'gemini-4-neon-high' });
+    assert.deepEqual(analysisEngine(db, 'darwin'), { provider: 'codex', id: 'gpt-6.2-sol' }, 'the default Codex model from the last scan');
     // agy runs over ACP; the model is chosen inside the session.
-    assert.deepEqual(analysisArgs(db, dirs), ['acp', '--disable-telemetry']);
+    if (process.platform !== 'darwin') assert.deepEqual(analysisArgs(db, dirs), ['acp', '--disable-telemetry']);
+    else assert.deepEqual(analysisArgs(db, dirs).slice(analysisArgs(db, dirs).indexOf('-m'), analysisArgs(db, dirs).indexOf('-m') + 2), ['-m', 'gpt-6.2-sol']);
 
     assert.equal(selectCodexModel(db, null).selected, null);
     assert.equal(analysisArgs(db, dirs).includes('-m'), false);

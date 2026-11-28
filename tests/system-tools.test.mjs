@@ -7,7 +7,8 @@ import { chromium } from 'playwright';
 import { openStore, setSetting } from '../src/database.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 import { paths } from '../src/runtime.mjs';
-import { checkEnvironment, codexAppCandidates, installCommand, openInstaller, resolveTool } from '../src/tools.mjs';
+import { checkEnvironment, codexAppCandidates, geminiLocked, installCommand, openInstaller, resolveTool } from '../src/tools.mjs';
+import { checkPreflightStep } from '../src/preflight.mjs';
 import { skipAutoTours } from './tour-helper.mjs';
 
 const windows = process.platform === 'win32';
@@ -67,7 +68,7 @@ test('start-up check lists what is missing and which parts can be installed', as
   const dirs = paths('mock', join(root, 'data'));
   const db = openStore(dirs);
   closers.push(() => db.close());
-  const items = await checkEnvironment(db, dirs, { chrome: false, env: { PATH: '' } });
+  const items = await checkEnvironment(db, dirs, { chrome: false, env: { PATH: '' }, platform: 'win32' });
   const byId = Object.fromEntries(items.map(item => [item.id, item]));
   assert.deepEqual(Object.keys(byId), ['node', 'deps', 'pdf', 'chrome', 'codex', 'gemini', 'storage']);
   assert.equal(byId.pdf.required, false);
@@ -226,4 +227,18 @@ test('the Codex CLI bundled with the Codex desktop app is found without PATH', (
   const mac = codexAppCandidates({ HOME: '/Users/sample' }, 'darwin');
   assert.ok(mac.includes('/opt/homebrew/bin/codex'), 'Finder and LaunchAgent processes miss Homebrew on PATH');
   assert.ok(mac.includes('/Applications/Codex.app/Contents/Resources/codex'));
+});
+
+test('Gemini (agy) is locked on macOS: Codex alone is required and the Gemini step reports the lock', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-gemini-lock-'));
+  const dirs = paths('mock', root);
+  const db = openStore(dirs);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  assert.deepEqual([geminiLocked('darwin'), geminiLocked('win32'), geminiLocked('linux')], [true, false, false]);
+  const items = Object.fromEntries((await checkEnvironment(db, dirs, { chrome: false, env: { PATH: '' }, platform: 'darwin' })).map(item => [item.id, item]));
+  assert.deepEqual([items.gemini.ok, items.gemini.required, items.gemini.detail, items.gemini.install], [false, false, 'Tạm khóa trên macOS.', undefined]);
+  assert.equal(items.codex.required, true, 'without Gemini, Codex is the analysis engine that must be installed');
+  let called = false;
+  const step = await checkPreflightStep(db, dirs, 'gemini', { platform: 'darwin', queryGemini: async () => { called = true; return []; } });
+  assert.deepEqual([step.ok, step.locked, step.code, called], [false, true, 'GEMINI_LOCKED_ON_MACOS', false]);
 });

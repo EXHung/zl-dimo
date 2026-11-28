@@ -55,7 +55,7 @@ Bước đầu tiên của **Kiểm tra hệ thống** là **Môi trường máy
 - thư mục dữ liệu và dung lượng trống;
 - ở chế độ live: tác vụ quét nền Zalo và cấu hình Zalo Web.
 
-Phải có ít nhất một trong hai công cụ phân tích. Mục nào cài được bằng lệnh có nút **Cài**. Bấm nút sẽ hiện lệnh chính thức để xác nhận, rồi mở một cửa sổ PowerShell (Windows) hoặc Terminal (macOS) chạy lệnh đó:
+Phải có ít nhất một trong hai công cụ phân tích. Trên macOS, Gemini (lệnh `agy`) đang tạm khóa nên bắt buộc có Codex CLI. Trên Windows, Gemini vẫn dùng bình thường. Mục nào cài được bằng lệnh có nút **Cài**. Bấm nút sẽ hiện lệnh chính thức để xác nhận, rồi mở một cửa sổ PowerShell (Windows) hoặc Terminal (macOS) chạy lệnh đó:
 
 - Codex CLI: `npm install -g @openai/codex`.
 - Gemini trên Windows: `irm https://antigravity.google/cli/install.ps1 | iex`.
@@ -86,7 +86,7 @@ Tệp đối tác gửi qua Zalo (PDF, Excel, Word, PowerPoint, CSV) được t�
 
 Khi phân tích qua MCP, Codex gọi `get_processing_reference` theo nhóm để tra kinh nghiệm tham khảo, bảng giá hợp tác và chính sách phòng. Quy trình và cách phân loại nằm trong [hướng dẫn phân tích](prompts/DAILY_EXTRACTION.md).
 
-Có thể chọn model phân tích Codex hoặc Gemini trong dashboard. Gemini (lệnh `agy`) chạy qua Agent Client Protocol (`agy acp`), không qua chế độ `-p`. Với mỗi phiên:
+Có thể chọn model phân tích Codex hoặc Gemini trong dashboard. Trên macOS, Gemini đang tạm khóa: bước Kiểm tra Gemini hiện **Tạm khóa**, model Gemini không chọn được (`GEMINI_LOCKED_ON_MACOS`), còn lựa chọn Gemini đã lưu từ trước sẽ chạy bằng Codex. Gemini (lệnh `agy`) chạy qua Agent Client Protocol (`agy acp`), không qua chế độ `-p`. Với mỗi phiên:
 
 - DIMO tạo một thư mục làm việc tạm rỗng và gắn MCP `dimo-zalo` cho riêng phiên đó, không sửa cấu hình MCP chung của `agy`. Dữ liệu `agy` ghi cho phiên (hội thoại, transcript, ảnh và kết quả dài) nằm trong thư mục riêng `~/.gemini/dimo-acp-<mã>`. DIMO xóa thư mục này khi phiên kết thúc, và dọn thư mục sót của phiên bị ngắt sau 6 giờ.
 - DIMO chọn model trong phiên, ví dụ `gemini-4-neon-medium`, và gửi kèm toàn văn hướng dẫn phân tích, nên model không cần đọc tệp trong dự án.
@@ -104,7 +104,21 @@ DIMO tìm Codex CLI theo thứ tự: đường dẫn đã lưu, `PATH`, gói npm
 
 `node src/cli.mjs analyze --live` chạy cùng bước phân tích mà lượt quét gọi sau khi lưu tin, với model đã chọn. `node tests/vision-acceptance.mjs` dựng kho tổng hợp và kiểm tra luồng Gemini → Tiếp tục bằng Codex trên Windows và macOS (xem ROADMAP, mục AI-VISION).
 
-`node tests/vision-flow.mjs` tự chạy trọn luồng đó trên dữ liệu tổng hợp. Script mở shortcut, kiểm tra Kiểm tra hệ thống, chọn Gemini, chạy phân tích, bấm Tiếp tục bằng Codex (kể cả bấm đúp và tải lại), dừng đột ngột dashboard rồi chạy tiếp, kiểm tra kho và dọn sạch. Lệnh này dùng quota Codex và Gemini. Mở [workflow nghiệm thu macOS](https://github.com/EXHung/zl-dimo/actions/workflows/macos-acceptance.yml) và bấm **Run workflow** để chạy bộ test Chrome trên runner của GitHub. Trong [Actions secrets](https://github.com/EXHung/zl-dimo/settings/secrets/actions), `OPENAI_API_KEY` bật smoke test Codex qua MCP và `GEMINI_API_KEY` bật smoke test Gemini qua agy. Luồng qua shortcut cần cả hai khóa. Trên máy Mac có sẵn phiên đăng nhập `agy` và Codex CLI, có thể chạy script trực tiếp với tài khoản đã đăng nhập.
+`node tests/vision-flow.mjs` tự chạy trọn luồng đó trên dữ liệu tổng hợp:
+- mở shortcut và Kiểm tra hệ thống;
+- chọn model, chạy phân tích;
+- bấm Tiếp tục bằng Codex, kể cả bấm đúp và tải lại trang;
+- dừng đột ngột dashboard rồi chạy tiếp;
+- kiểm tra kho và dọn sạch.
+
+Lệnh này dùng quota model thật. `DIMO_FLOW_ENGINE=gemini` là mặc định trên Windows: Gemini phân tích, rồi Codex đọc ảnh. `DIMO_FLOW_ENGINE=codex` chỉ dùng Codex, và là chế độ duy nhất chạy được trên macOS.
+
+Mở [workflow nghiệm thu macOS](https://github.com/EXHung/zl-dimo/actions/workflows/macos-acceptance.yml) và bấm **Run workflow**. Workflow chạy trên runner macOS của GitHub:
+- bộ test Chrome, có kiểm tra khóa Gemini;
+- `codex-smoke`;
+- `vision-flow` chế độ Codex, gồm phân tích chạy từ một LaunchAgent tạm.
+
+Phần có AI cần secret `OPENAI_API_KEY` trong [Actions secrets](https://github.com/EXHung/zl-dimo/settings/secrets/actions). Trên runner, Codex CLI đăng nhập bằng khóa API này; trên máy người dùng, Codex CLI dùng phiên đăng nhập sẵn có. Workflow không cài agy.
 
 ## Cài đặt và vận hành
 

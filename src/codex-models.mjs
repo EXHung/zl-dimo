@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { resolveTool } from './tools.mjs';
+import { geminiLocked, resolveTool } from './tools.mjs';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
@@ -91,6 +91,7 @@ export function codexModelState(db) {
     selected: chosen?.id ?? null,
     selectedProvider: chosen?.provider ?? null,
     scannedAt: typeof catalog?.scannedAt === 'string' ? catalog.scannedAt : null,
+    geminiLocked: geminiLocked(),
     providers: catalog?.providers ?? null,
     models,
   };
@@ -284,7 +285,7 @@ export async function scanCodexModels(db, options = {}) {
   return codexModelState(db);
 }
 
-export function selectCodexModel(db, modelId, provider = null) {
+export function selectCodexModel(db, modelId, provider = null, { platform = process.platform } = {}) {
   const value = modelId === null ? null : codexModelId.parse(modelId);
   const explicitProvider = provider ? modelProvider.parse(provider) : null;
   return transaction(db, () => {
@@ -298,6 +299,7 @@ export function selectCodexModel(db, modelId, provider = null) {
       : [];
     const matched = models.find(item => item.id === value && (!explicitProvider || item.provider === explicitProvider));
     if (!matched) throw new Error('CODEX_MODEL_NOT_IN_CATALOG');
+    if (matched.provider === 'gemini' && geminiLocked(platform)) throw new Error('GEMINI_LOCKED_ON_MACOS');
     setSetting(db, selectedKey, { provider: matched.provider, id: matched.id });
     return codexModelState(db);
   });
