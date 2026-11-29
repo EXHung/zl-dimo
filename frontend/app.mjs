@@ -183,6 +183,10 @@ const read = async (view, filters) => (await request(query(view, filters))).json
 const notices = {
   GEMINI_LOCKED_ON_MACOS: 'Gemini (lệnh agy) tạm khóa trên macOS. Hãy chọn Codex.',
   VISION_NOTHING_WAITING: 'Không còn tin nào chờ đọc ảnh gốc.',
+  CODEX_QUOTA_EXHAUSTED: 'Codex đã hết quota 5 giờ hoặc 1 tuần. Tin chờ được giữ nguyên; bấm Tiếp tục khi quota mở lại.',
+  ANALYSIS_NOTHING_PENDING: 'Không còn tin nào chờ phân tích.',
+  ANALYSIS_IN_PROGRESS: 'Lượt quét Zalo đang phân tích tin. Chờ lượt đó xong rồi thử lại.',
+  ANALYSIS_FAILED: 'Lượt phân tích chưa hoàn tất. Tin chờ được giữ nguyên; bấm Tiếp tục phân tích để chạy lại.',
   VISION_PASS_FAILED: 'Lượt Codex chưa hoàn tất. Các tin chờ được giữ nguyên; bấm Tiếp tục bằng Codex để chạy lại.',
   PARTNER_AI_APPROVAL_REQUIRED: 'Chưa có quyền phân tích dữ liệu đối tác bằng AI.',
   FORBIDDEN: 'Phiên xem đã hết hạn. Mở lại Dimo Travel từ biểu tượng trên máy.',
@@ -277,7 +281,9 @@ const scanActive=job=>['queued','running','analyzing'].includes(job?.status);
 const analysisLabels={approval_required:'Đã lưu tin cục bộ. Codex đang chờ quyền phân tích dữ liệu đối tác.',
   processed:'Đã phân tích xong hàng đợi.',pending:'Đã phân tích, hàng đợi còn tin.',no_pending:'Không có tin chờ phân tích.',
   image_required:'Đã phân tích phần đọc được từ chữ và OCR. Còn tin cần đọc ảnh gốc, xem mục Tin chờ đọc ảnh gốc.',
-  failed:'Đã lưu tin cục bộ. Codex chưa hoàn tất phân tích.'};
+  failed:'Đã lưu tin cục bộ. Phân tích chưa hoàn tất; tin chờ được giữ nguyên. Bấm Tiếp tục phân tích ở mục Phân tích AI.',
+  quota_exhausted:'Đã lưu tin cục bộ. Phân tích dừng vì Codex hết quota; tin chờ được giữ nguyên. Xem mục Phân tích AI để tiếp tục khi quota mở lại.'};
+const analysisCut=job=>job?.status==='done' && ['failed','quota_exhausted'].includes(job.analysis);
 let scanTimer;
 let openCatalogAfter;
 let selectedCatalog;
@@ -286,17 +292,348 @@ function scanSummary(job,aiReady) {
   if(!job) return '';
   const remaining=job.errors.length;
   const successful=Math.max(0,job.done-job.partial-remaining);
-  const label=job.status==='done' && (remaining || job.partial) ? 'Kết thúc, còn nhóm chưa quét đủ' : scanLabels[job.status];
+  const label=analysisCut(job) ? 'Đã quét xong, phân tích bị gián đoạn' :
+    job.status==='done' && (remaining || job.partial) ? 'Kết thúc, còn nhóm chưa quét đủ' : scanLabels[job.status];
   const counts=job.kind==='catalog' ? (job.status==='done' ? ' · ' + job.groups + ' nhóm chưa theo dõi' : '') :
     ' · Đã thử ' + job.done + '/' + job.groups + ' nhóm · ' + successful + ' nhóm quét thành công · ' + job.saved + ' bản ghi mới hoặc đổi' +
     (job.partial ? ' · ' + job.partial + ' nhóm quét một phần' : '') + (job.errors.length ? ' · ' + job.errors.length + ' nhóm lỗi' : '');
   const analysis=job.analysis==='processed' && (remaining || job.partial) ?
     'Codex đã xử lý tin có sẵn trong hàng đợi. Các nhóm chưa quét đủ cần được kiểm tra riêng.' : job.analysis==='approval_required' && aiReady ?
     'Đã lưu quyền phân tích. Codex sẽ dùng quyền này trong lượt quét tin tiếp theo.' : analysisLabels[job.analysis];
-  return '<p class="notice ' + (job.status==='failed' || remaining || job.partial ? 'warning' : 'info') + '"><strong>' + escape(scanKinds[job.kind]) + ' · ' +
+  return '<p class="notice ' + (job.status==='failed' || remaining || job.partial || analysisCut(job) ? 'warning' : 'info') + '"><strong>' + escape(scanKinds[job.kind]) + ' · ' +
     escape(label) + '</strong>' + escape(counts) +
     (analysis ? '<br>' + escape(analysis) : '') +
     (job.error ? '<br>' + escape(humanNotice(job.error)) : '') + '</p>';
+}
+
+// Phân tích AI: the pending backlog, the Codex 5-hour and weekly quota windows and "Tiếp tục phân tích".
+const analysisActive = job => ['queued','running'].includes(job?.status);
+const quotaWindowNames = { '5h': '5 giờ', '1w': '1 tuần' };
+const windowName = kind => quotaWindowNames[kind] ?? kind;
+const anyScanActive = result => scanActive(result?.job) || mailScanActive(result?.mailScan) ||
+  visionActive(result?.vision?.job) || analysisActive(result?.analysis?.job);
+let quotaTick;
+
+function untilText(iso) {
+  const ms = Date.parse(iso) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return 'đã đến giờ mở lại';
+  const minutes = Math.ceil(ms / 60000);
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const rest = minutes % 60;
+  return 'còn ' + ([days ? days + ' ngày' : '', hours ? hours + ' giờ' : '', !days && rest ? rest + ' phút' : ''].filter(Boolean).join(' ') || '1 phút');
+}
+
+const liveQuotaBlock = analysis => {
+  const block = analysis?.block;
+  return block && (!block.resetsAt || Date.parse(block.resetsAt) > Date.now()) ? block : null;
+};
+
+const percent = value => Number(value).toLocaleString('vi-VN', { maximumFractionDigits: 2 });
+
+// Estimated from earlier Codex runs: percent of each window one message used, so how many messages the rest covers.
+function forecastText(analysis) {
+  const forecast = analysis?.forecast;
+  if (!forecast) return 'Chưa đủ dữ liệu để ước tính số tin còn xử lý được; hệ thống tự đo sau mỗi lượt phân tích bằng Codex.';
+  const rates = 'Mỗi tin tốn khoảng ' + forecast.windows.map(item => percent(item.perMessage) + '% quota ' + windowName(item.kind)).join(' và ') + '.';
+  const basis = ' Ước tính từ ' + forecast.samples + ' lượt gần nhất; dùng Codex ở nơi khác cùng tài khoản cũng làm thay đổi số này.';
+  // A used-up window: say what one fresh window covers instead of "0 tin".
+  if (!forecast.capacity) {
+    return rates + ' Khi quota mở lại, ' + forecast.windows.map(item =>
+      'một chu kỳ ' + windowName(item.kind) + ' đủ cho khoảng ' + Math.floor(100 / item.perMessage) + ' tin').join(', ') +
+      '; đang chờ ' + forecast.pending + ' tin.' + basis;
+  }
+  return rates + ' Quota còn lại đủ cho khoảng ' + forecast.capacity + ' tin, ' +
+    (forecast.enough ? 'đủ cho ' : 'chưa đủ cho ') + forecast.pending + ' tin đang chờ.' + basis;
+}
+
+function quotaMarkup(analysis) {
+  if (analysis?.engine !== 'codex') return '<p class="subtle">Model phân tích đang chọn là Gemini; quota Codex không áp dụng cho lượt phân tích.</p>';
+  const quota = analysis.quota;
+  if (!quota?.windows?.length) return '<p class="subtle">Chưa đọc được quota Codex. Bấm Kiểm tra lại quota.</p>';
+  const rows = quota.windows.map(item => {
+    const left = quotaLeft(item);
+    return '<div class="quota-row" data-window="' + escape(item.kind) + '"><span class="quota-name">' + escape(windowName(item.kind)) + '</span>' +
+      '<span class="quota-meter' + leftTone(left) + '" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + escape(left) +
+      '" aria-label="Quota ' + escape(windowName(item.kind)) + ' còn lại"><i data-pct="' + escape(left) + '"></i></span>' +
+      '<span class="quota-value">Còn lại ' + escape(left) + '% · đặt lại ' + escape(at(item.resetsAt)) + '</span></div>';
+  }).join('');
+  return '<div class="quota" data-tour="codex-quota"><p class="quota-head"><strong>Quota Codex</strong> · cập nhật ' + escape(at(quota.checkedAt)) + '</p>' + rows +
+    '<p class="subtle quota-forecast">' + escape(forecastText(analysis)) + '</p></div>';
+}
+
+function analysisSummary(analysis) {
+  const job = analysis?.job;
+  if (analysisActive(job)) {
+    return '<p class="notice info"><strong>Đang phân tích ' + escape(job.pendingBefore) + ' tin chờ…</strong>' +
+      (job.processed ? ' Đã xử lý ' + escape(job.processed) + ' tin.' : '') + '</p>';
+  }
+  if (job?.status === 'done') {
+    const ok = ['processed', 'no_pending', 'image_required'].includes(job.analysis);
+    return '<p class="notice ' + (ok ? 'success' : 'warning') + '"><strong>Lượt tiếp tục phân tích · ' + escape(at(job.finishedAt)) + '</strong><br>' +
+      'Đã xử lý ' + escape(job.processed) + ' tin, còn ' + escape(job.remaining) + ' tin chờ. ' + escape(analysisLabels[job.analysis] ?? '') + '</p>';
+  }
+  if (job?.status === 'interrupted') {
+    return '<p class="notice warning">Lượt phân tích trước bị dừng giữa chừng vì dashboard đã đóng. Tin chờ được giữ nguyên; bấm Tiếp tục phân tích để chạy tiếp.</p>';
+  }
+  if (job?.status === 'failed') return '<p class="notice warning">' + escape(humanNotice(job.error ?? 'ANALYSIS_FAILED')) + '</p>';
+  return '';
+}
+
+function analysisBody(result) {
+  const analysis = result?.analysis;
+  if (!analysis) return '';
+  const pending = analysis.pending ?? 0;
+  const block = liveQuotaBlock(analysis);
+  const scanJob = result.job;
+  const cut = ['failed', 'quota_exhausted'].includes(scanJob?.analysis) &&
+    !(analysis.job?.finishedAt && Date.parse(analysis.job.finishedAt) > Date.parse(scanJob.updatedAt));
+  const head = block
+    ? '<p class="notice warning" data-quota-blocked="' + escape(block.window ?? 'unknown') + '"><strong>Codex đã hết quota' +
+      (block.window ? ' ' + escape(windowName(block.window)) : '') + '. Phân tích đang tạm dừng.</strong><br>' + escape(pending) +
+      ' tin chờ được giữ nguyên, không mất dữ liệu. ' + escape(block.resetsAt
+        ? 'Quota mở lại lúc ' + at(block.resetsAt) + ' (' + untilText(block.resetsAt) + '); khi đó nút Tiếp tục phân tích tự bật.'
+        : 'Chưa rõ giờ mở lại; bấm Kiểm tra lại quota sau.') + '</p>'
+    : pending
+      ? '<p class="notice ' + (cut ? 'warning' : 'info') + '" data-analysis-pending="' + escape(pending) + '"><strong>' + escape(pending) + ' tin chờ phân tích.</strong>' +
+        (cut ? '<br>Lượt phân tích sau lần quét lúc ' + escape(at(scanJob.updatedAt)) + ' bị gián đoạn. Bấm Tiếp tục phân tích để chạy tiếp mà không quét lại Zalo.' : '') + '</p>'
+      : '<p class="subtle">Không còn tin chờ phân tích.</p>';
+  const disabled = !pending || !!block || analysisActive(analysis.job) || scanActive(scanJob) || !result.aiReady;
+  return head + quotaMarkup(analysis) + '<div class="actions">' +
+    button('Tiếp tục phân tích', 'analysis-continue', 'secondary', 'id="analysis-continue"' + (disabled ? ' disabled' : '')) +
+    (analysis.engine === 'codex' ? button('Kiểm tra lại quota', 'quota-refresh', 'outline', 'id="quota-refresh"') : '') + '</div>' +
+    '<div id="analysis-status" class="scan-progress" role="status">' + analysisSummary(analysis) + '</div>';
+}
+
+function analysisPanel(result) {
+  if (!result?.analysis) return '';
+  return panel('Phân tích AI', '<div class="panel-body"><div id="analysis-body">' + analysisBody(result) + '</div>' +
+    '<div id="analysis-scene" class="scene-slot"></div></div>', 'major', 'ai-analysis');
+}
+
+function fillMeters(root) {
+  for (const bar of root?.querySelectorAll('[data-pct]') ?? []) bar.style.width = Math.min(100, Number(bar.dataset.pct) || 0) + '%';
+}
+
+function applyAnalysisStatus(result) {
+  const target = byId('analysis-body');
+  if (!target || !result?.analysis) return;
+  target.innerHTML = analysisBody(result);
+  fillMeters(target);
+  const job = result.analysis.job;
+  setScene('analysis-scene', analysisActive(job) ? { kind: 'ai', done: job.processed ?? 0, total: job.pendingBefore, unit: 'tin' } : null);
+  renderBuddy(result.analysis);
+  clearInterval(quotaTick);
+  if (result.analysis.block) {
+    // Keep the countdown current and turn the button on once the window has reset.
+    quotaTick = setInterval(() => {
+      if (state.view !== 'operations' || !byId('analysis-body')) return clearInterval(quotaTick);
+      const wasBlocked = byId('analysis-body').querySelector('[data-quota-blocked]');
+      applyAnalysisStatus(state.data);
+      if (wasBlocked && !liveQuotaBlock(state.data?.analysis)) void refreshQuota(false);
+    }, 30000);
+  }
+}
+
+async function refreshQuota(manual) {
+  const control = byId('quota-refresh');
+  if (control) control.disabled = true;
+  try {
+    const analysis = await (await request('/api/codex-quota/refresh', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ force: !!manual }) })).json();
+    applyQuota(analysis);
+    if (manual) announce(analysis.checked ? 'Đã đọc lại quota Codex.' : 'Chế độ này không đọc quota Codex.', analysis.checked ? 'success' : '');
+  } catch (error) {
+    if (manual) announce(displayError(error), 'error');
+  } finally {
+    const again = byId('quota-refresh');
+    if (again) again.disabled = false;
+  }
+}
+
+// Quota figures shared by the Phân tích AI panel and the bubble in the corner.
+function applyQuota(analysis) {
+  if (!analysis) return;
+  if (state.view === 'operations' && state.data?.analysis) {
+    state.data.analysis = { ...state.data.analysis, ...analysis };
+    applyAnalysisStatus(state.data);
+  } else renderBuddy(analysis);
+}
+
+// Quota bubble: a little jar in the bottom-right corner of every page, filled to the Codex quota left (the lower of the
+// 5-hour and weekly windows), with a face that changes with the level. It reads the cached figures every minute and
+// asks Codex again when the last reading is over a minute old or a window has reset since; a click opens details.
+const buddy = byId('quota-buddy');
+const buddyOrb = byId('quota-orb');
+const buddyPop = byId('quota-pop');
+let quotaState = null;
+let buddyTimer;
+const quotaLeft = item => Math.max(0, 100 - (Number(item?.usedPercent) || 0));
+const leftTone = left => left <= 0 ? ' quota-empty' : left < 20 ? ' quota-low' : left < 50 ? ' quota-mid' : '';
+
+function buddyDetails() {
+  const analysis = quotaState;
+  const quota = analysis?.quota;
+  const block = liveQuotaBlock(analysis);
+  const rows = (quota?.windows ?? []).map(item => {
+    const left = quotaLeft(item);
+    return '<div class="pop-row" data-window="' + escape(item.kind) + '"><div class="pop-row-head"><strong>' + escape(windowName(item.kind)) +
+      '</strong><span>Còn ' + escape(left) + '%</span></div><span class="quota-meter' + leftTone(left) + '"><i data-pct="' + escape(left) + '"></i></span>' +
+      '<small>Đặt lại ' + escape(at(item.resetsAt)) + (item.resetsAt ? ' · ' + escape(untilText(item.resetsAt)) : '') + '</small></div>';
+  }).join('');
+  const status = block
+    ? '<p class="pop-status blocked">Đang hết quota' + escape(block.window ? ' ' + windowName(block.window) : '') + '. Phân tích tạm dừng' +
+      escape(block.resetsAt ? ' tới ' + at(block.resetsAt) : '') + '.</p>'
+    : '<p class="pop-status">Codex sẵn sàng phân tích' + (analysis?.pending ? ' · ' + escape(analysis.pending) + ' tin chờ' : '') + '.</p>';
+  return '<div class="pop-head"><strong>Quota Codex còn lại</strong><button type="button" class="pop-close" data-buddy="close" aria-label="Đóng">×</button></div>' +
+    status + (rows || '<p class="subtle">Chưa đọc được quota Codex.</p>') +
+    '<p class="subtle pop-forecast">' + escape(forecastText(analysis)) + '</p>' +
+    '<div class="pop-foot"><small>Cập nhật ' + escape(at(quota?.checkedAt)) + '</small>' +
+    (analysis?.readable ? '<button type="button" class="button outline" data-buddy="refresh">Kiểm tra lại</button>' : '') + '</div>';
+}
+
+function renderBuddy(analysis) {
+  if (analysis) quotaState = { ...quotaState, ...analysis };
+  if (!buddy) return;
+  const windows = quotaState?.quota?.windows ?? [];
+  if (!windows.length && !quotaState?.readable) { buddy.hidden = true; return; }
+  buddy.hidden = false;
+  const left = windows.length ? Math.min(...windows.map(quotaLeft)) : null;
+  const blocked = !!liveQuotaBlock(quotaState);
+  buddy.dataset.mood = left === null ? 'unknown' : blocked || left <= 0 ? 'empty' : left < 20 ? 'low' : left < 50 ? 'mid' : 'ok';
+  byId('quota-orb-value').textContent = left === null ? '?' : left + '%';
+  buddy.querySelector('.orb-liquid').style.height = (left ?? 0) + '%';
+  const label = 'Quota Codex còn lại ' + (left === null ? 'chưa rõ' : left + '%') + '. Bấm để xem chi tiết.';
+  buddyOrb.setAttribute('aria-label', label);
+  buddyOrb.title = label;
+  if (!buddyPop.hidden) { buddyPop.innerHTML = buddyDetails(); fillMeters(buddyPop); }
+}
+
+function setBuddyOpen(open) {
+  buddyPop.hidden = !open;
+  buddyOrb.setAttribute('aria-expanded', String(open));
+  if (open) { buddyPop.innerHTML = buddyDetails(); fillMeters(buddyPop); }
+}
+
+async function pollQuota() {
+  clearTimeout(buddyTimer);
+  try {
+    let analysis = await (await request('/api/codex-quota')).json();
+    const quota = analysis.quota;
+    const checked = Date.parse(quota?.checkedAt ?? '');
+    const resetSince = (quota?.windows ?? []).some(item => Date.parse(item.resetsAt) <= Date.now() && Date.parse(item.resetsAt) > checked);
+    if (analysis.readable && document.visibilityState === 'visible' && (!(Date.now() - checked < 55000) || resetSince)) {
+      analysis = await (await request('/api/codex-quota/refresh', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ force: resetSince }) })).json();
+    }
+    applyQuota(analysis);
+  } catch {}
+  buddyTimer = setTimeout(pollQuota, 60000);
+}
+
+buddyOrb?.addEventListener('click', () => setBuddyOpen(buddyPop.hidden));
+buddyPop?.addEventListener('click', async event => {
+  const action = event.target.closest('[data-buddy]')?.dataset.buddy;
+  if (action === 'close') { setBuddyOpen(false); buddyOrb.focus(); }
+  if (action === 'refresh') {
+    event.target.disabled = true;
+    await refreshQuota(true);
+  }
+});
+document.addEventListener('click', event => {
+  if (buddyPop && !buddyPop.hidden && !event.target.closest('#quota-buddy')) setBuddyOpen(false);
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && buddyPop && !buddyPop.hidden) { setBuddyOpen(false); buddyOrb.focus(); }
+});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void pollQuota(); });
+
+async function startAnalysis() {
+  const control = byId('analysis-continue');
+  if (control) control.disabled = true;
+  await request('/api/analysis/continue', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ confirmed: true }) });
+  await refresh();
+}
+
+// Scan scenes: a small animated card while Zalo, Gmail or an AI pass runs. The card is built once per kind; polling
+// only changes its numbers, so the animation does not restart every two seconds. When a run ends, a short "done" card
+// plays once. Reduced-motion settings turn the animation off (see dashboard.css).
+const sceneCaptions = {
+  zalo: ['Đang ghé từng nhóm Zalo đã duyệt…', 'Lướt tin mới, bỏ qua tin đã có…', 'Gom ảnh và tệp bảng giá vào kho…', 'Giữ đúng mốc quét của từng nhóm…'],
+  ai: ['AI đang đọc tin và bảng giá…', 'Tách ưu đãi khỏi tin trò chuyện…', 'Đối chiếu giá với lịch sử ưu đãi…', 'Gắn nguồn cho từng dòng giá…'],
+  mail: ['Mở hộp thư nhà cung cấp…', 'Lật từng chuỗi thư xin giá…', 'Cất tệp bảng giá vào kho…', 'Kiểm tra liên kết Google Sheets…'],
+  done: ['Đã xong, xem kết quả ngay bên dưới.'],
+};
+const sceneTitles = { zalo: 'Đang quét Zalo', ai: 'AI đang phân tích', mail: 'Đang quét Gmail', done: 'Xong rồi!' };
+const sceneArt = {
+  zalo: '<div class="art-phone"><i class="bubble b1"></i><i class="bubble b2"></i><i class="bubble b3"></i></div><i class="art-lens"></i>',
+  ai: '<div class="art-chip"><span class="art-dots"><i></i><i></i><i></i></span></div><i class="art-spark s1">✦</i><i class="art-spark s2">✦</i><i class="art-spark s3">✦</i>',
+  mail: '<div class="art-envelope"><i class="letter"></i><i class="pocket"></i><i class="flap"></i></div><i class="art-fly f1"></i><i class="art-fly f2"></i>',
+  done: '<div class="art-check"></div>' + Array.from({ length: 8 }, (_, index) => '<i class="confetti c' + index + '"></i>').join(''),
+};
+const sceneState = new Map();
+const sceneCelebrate = new Map();
+
+function sceneMarkup(kind) {
+  return '<div class="scan-scene" data-scene="' + kind + '" aria-hidden="true"><div class="scene-art">' + sceneArt[kind] + '</div>' +
+    '<div class="scene-text"><div class="scene-title"><span>' + escape(sceneTitles[kind]) + '</span><span class="scene-count"></span></div>' +
+    (kind === 'done' ? '' : '<div class="scene-bar"><i class="scene-fill"></i></div>') +
+    '<div class="scene-caption">' + escape(sceneCaptions[kind][0]) + '</div></div></div>';
+}
+
+function clearSlot(slot) {
+  slot.innerHTML = '';
+  delete slot.dataset.scene;
+}
+
+function setScene(slotId, spec) {
+  const slot = byId(slotId);
+  const prior = sceneState.get(slotId);
+  if (!spec) {
+    if (prior) {
+      clearInterval(prior.timer);
+      sceneState.delete(slotId);
+      sceneCelebrate.set(slotId, Date.now() + 4200);
+    }
+    if (!slot) return;
+    const until = sceneCelebrate.get(slotId) ?? 0;
+    if (until <= Date.now()) {
+      sceneCelebrate.delete(slotId);
+      if (slot.dataset.scene) clearSlot(slot);
+      return;
+    }
+    if (slot.dataset.scene !== 'done') {
+      slot.innerHTML = sceneMarkup('done');
+      slot.dataset.scene = 'done';
+      setTimeout(() => { if (slot.isConnected && slot.dataset.scene === 'done') clearSlot(slot); }, until - Date.now());
+    }
+    return;
+  }
+  if (!slot) return;
+  if (slot.dataset.scene !== spec.kind) {
+    clearInterval(prior?.timer);
+    slot.innerHTML = sceneMarkup(spec.kind);
+    slot.dataset.scene = spec.kind;
+    const entry = { kind: spec.kind, step: 1 };
+    entry.timer = setInterval(() => {
+      const node = slot.isConnected ? slot.querySelector('.scene-caption') : null;
+      if (!node) return clearInterval(entry.timer);
+      const list = sceneCaptions[spec.kind];
+      node.textContent = list[entry.step++ % list.length];
+      node.classList.remove('swap');
+      void node.offsetWidth;
+      node.classList.add('swap');
+    }, 3200);
+    sceneState.set(slotId, entry);
+  }
+  const bar = slot.querySelector('.scene-bar');
+  const fill = slot.querySelector('.scene-fill');
+  const known = spec.total > 0;
+  bar?.classList.toggle('indeterminate', !known);
+  if (fill) fill.style.width = known ? Math.min(100, Math.round(100 * (spec.done ?? 0) / spec.total)) + '%' : '';
+  const count = slot.querySelector('.scene-count');
+  if (count) count.textContent = known ? (spec.done ?? 0) + '/' + spec.total + (spec.unit ? ' ' + spec.unit : '') : '';
 }
 
 // Messages Gemini left for a model that can read images, and the pass the user starts with "Tiếp tục bằng Codex".
@@ -305,6 +642,7 @@ const visionReasons = { evidence: 'Chữ OCR chưa đủ để xác minh giá ho
 const visionBlocked = {
   CODEX_CLI_UNAVAILABLE: 'Máy này chưa có Codex CLI.',
   CODEX_MODEL_SCAN_FAILED: 'Codex chưa đăng nhập hoặc chưa có model sẵn sàng.',
+  CODEX_QUOTA_EXHAUSTED: 'Codex đã hết quota 5 giờ hoặc 1 tuần.',
 };
 
 function visionSummary(vision) {
@@ -320,8 +658,10 @@ function visionSummary(vision) {
       (job.needsReview ? '<br>' + escape(job.needsReview) + ' tin Codex vẫn không đọc rõ ảnh đã chuyển sang cần người duyệt.' : '') + '</p>');
   } else if (job?.status === 'blocked') {
     lines.push('<p class="notice warning"><strong>Chưa chạy được Codex.</strong> ' + escape(visionBlocked[job.error] ?? humanNotice(job.error)) +
-      ' Các tin chờ được giữ nguyên. Mở Kiểm tra hệ thống để cài hoặc đăng nhập Codex, rồi bấm Tiếp tục bằng Codex.</p>' +
-      '<div class="actions">' + button('Mở Kiểm tra hệ thống', 'open-preflight', 'outline') + '</div>');
+      (job.error === 'CODEX_QUOTA_EXHAUSTED'
+        ? ' Các tin chờ được giữ nguyên. Xem giờ mở lại ở mục Phân tích AI, rồi bấm Tiếp tục bằng Codex.</p>'
+        : ' Các tin chờ được giữ nguyên. Mở Kiểm tra hệ thống để cài hoặc đăng nhập Codex, rồi bấm Tiếp tục bằng Codex.</p>' +
+          '<div class="actions">' + button('Mở Kiểm tra hệ thống', 'open-preflight', 'outline') + '</div>'));
   } else if (job?.status === 'interrupted' || job?.status === 'failed') {
     lines.push('<p class="notice warning">' + escape(job.status === 'interrupted'
       ? 'Lượt Codex trước bị dừng giữa chừng. Các tin chờ được giữ nguyên; bấm Tiếp tục bằng Codex để chạy tiếp.'
@@ -343,7 +683,8 @@ function visionPanel(vision) {
   return panel('Tin chờ đọc ảnh gốc', '<div class="panel-body">' + head +
     '<div class="actions">' + button('Tiếp tục bằng Codex', 'vision-continue', 'secondary',
       'id="vision-continue"' + (!vision.waiting || visionActive(vision.job) ? ' disabled' : '')) + '</div>' +
-    '<div id="vision-status" class="scan-progress" role="status">' + visionSummary(vision) + '</div></div>', 'major', 'vision-queue');
+    '<div id="vision-status" class="scan-progress" role="status">' + visionSummary(vision) + '</div>' +
+    '<div id="vision-scene" class="scene-slot"></div></div>', 'major', 'vision-queue');
 }
 
 function applyVisionStatus(vision) {
@@ -351,6 +692,8 @@ function applyVisionStatus(vision) {
   if (target) target.innerHTML = visionSummary(vision);
   const control = byId('vision-continue');
   if (control) control.disabled = !vision?.waiting || visionActive(vision?.job);
+  const job = vision?.job;
+  setScene('vision-scene', visionActive(job) ? { kind: 'ai', done: (job.processed ?? 0) + (job.needsReview ?? 0), total: job.waitingBefore, unit: 'tin' } : null);
 }
 
 async function startVision() {
@@ -432,14 +775,21 @@ function applyMailScanStatus(result) {
   }
   const openBtn = byId('open-work-gmail');
   if (openBtn) openBtn.disabled = mailScanActive(result.mailScan);
+  const mail = result.mailScan;
+  setScene('mail-scene', mailScanActive(mail) && !result.mailBrowser?.interactiveOpen
+    ? { kind: 'mail', done: mail.threadsRead ?? 0, total: mail.threadsTotal ?? 0, unit: 'chuỗi thư' } : null);
 }
 
 function applyScanStatus(result) {
   const target=byId('manual-scan-status');
   if(!target) return;
   target.innerHTML=scanSummary(result.job,result.aiReady);
+  const job=result.job;
+  setScene('zalo-scene',!scanActive(job) ? null : job.status==='analyzing' ? {kind:'ai'} :
+    {kind:'zalo',done:job.done ?? 0,total:job.kind==='catalog' ? 0 : job.groups ?? 0,unit:'nhóm'});
   applyMailScanStatus(result);
   applyVisionStatus(result.vision);
+  applyAnalysisStatus(result);
   const issues=byId('manual-scan-errors');
   const rows=result.failures?.rows ?? [];
   const wasOpen=issues.querySelector('details')?.open;
@@ -454,16 +804,17 @@ function applyScanStatus(result) {
   }
 }
 
-function pollScan(job, mailJob, visionJob) {
+function pollScan(result) {
   clearTimeout(scanTimer);
-  if(!scanActive(job) && !mailScanActive(mailJob) && !visionActive(visionJob)) return;
+  if(!anyScanActive(result)) return;
   scanTimer=setTimeout(async()=>{
     if(state.view!=='operations') return;
     try {
       const next=await read('scan');
       if(state.view!=='operations') return;
-      applyScanStatus(next);
-      if(scanActive(next.job) || mailScanActive(next.mailScan) || visionActive(next.vision?.job)) pollScan(next.job, next.mailScan, next.vision?.job);
+      state.data={...state.data,...next};
+      applyScanStatus(state.data);
+      if(anyScanActive(next)) pollScan(next);
       else await refresh();
     } catch(error) { announce(displayError(error),'error'); }
   },2000);
@@ -994,6 +1345,7 @@ function pageMarkup(result) {
     const controls='<div class="panel-body"><div class="actions">' + ['catalog','next','history','saved'].map(kind=>
       button(scanKinds[kind],'manual-scan',kind==='catalog'?'secondary':'outline','data-scan-kind="'+kind+'"')).join('') +
       button('Chọn nhóm từ lượt quét','scan-catalog','outline','id="show-scan-catalog" hidden') + '</div>' +
+      '<div id="zalo-scene" class="scene-slot"></div>' +
       '<div id="manual-scan-status" class="scan-progress" role="status"></div><div id="manual-scan-errors"></div></div>';
     const mailControls='<div class="panel-body"><p class="subtle">Hộp thư: <strong>' +
       escape(result.mailAccount ?? 'Chưa cấu hình') + '</strong> · <span id="mail-last-mark">' +
@@ -1003,10 +1355,11 @@ function pageMarkup(result) {
       button('Quét tiếp','mail-scan','outline','id="mail-scan-next" data-mail-mode="next"') +
       button('Quét tùy chỉnh','mail-scan-custom','outline','id="mail-scan-custom"') +
       button('Mở Gmail DIMO','open-work-gmail','outline','id="open-work-gmail"') + '</div>' +
+      '<div id="mail-scene" class="scene-slot"></div>' +
       '<div id="mail-scan-status" class="scan-progress" role="status"></div></div>';
     const codex='<div id="codex-models-panel" class="panel-body">' + codexModelsMarkup(result.codex) + '</div>';
     return '<div class="stack">' + dailyNoticePanel(result.notice) + panel('Quét Zalo theo yêu cầu',controls,'major','zalo-scan') +
-      visionPanel(result.vision) +
+      analysisPanel(result) + visionPanel(result.vision) +
       panel('Quét Gmail nhà cung cấp',mailControls,'major','gmail-scan') +
       panel('Model phân tích',codex,'cyan','ai-model') + '</div>';
   }
@@ -1077,7 +1430,7 @@ async function refresh() {
     state.data = result;
     content.innerHTML = pageMarkup(result);
     if (state.view === 'offers') compare();
-    if (state.view === 'operations') { applyScanStatus(result); pollScan(result.job, result.mailScan, result.vision?.job); }
+    if (state.view === 'operations') { applyScanStatus(result); pollScan(result); }
     maybeStartTour();
   } catch (error) {
     if (version !== state.version) return;
@@ -1228,6 +1581,7 @@ dialog.addEventListener('close', async () => {
   try {
     if(action.action==='manual-scan') { await startScan(action.kind); return; }
     if(action.action==='vision-continue') { await startVision(); return; }
+    if(action.action==='analysis-continue') { await startAnalysis(); return; }
     if(action.action==='install-tool') { await openToolInstaller(action); return; }
     await request('/api/action', { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify(action) });
     await refresh();
@@ -1243,7 +1597,7 @@ async function startMailScan(spec) {
   })).json();
   if (state.data) state.data.mailScan = job;
   applyMailScanStatus(state.data ?? { mailScan: job });
-  pollScan(state.data?.job, job);
+  pollScan({...state.data, mailScan: job});
   announce(job.queuedNext
     ? 'Đang có lượt quét Gmail chạy nền. Hệ thống đã xếp hàng thêm 1 lượt quét tiếp theo.'
     : 'Đã bắt đầu ' + (job.label ?? 'quét Gmail').toLowerCase() + ' chạy nền.', 'info');
@@ -1352,6 +1706,18 @@ content.addEventListener('click', async event => {
     dialog.showModal();
     return;
   }
+  if(action==='analysis-continue') {
+    if(control.disabled) return;
+    const analysis=state.data?.analysis;
+    pendingAction={action};
+    byId('confirm-text').textContent='Phân tích tiếp ' + (analysis?.pending ?? 0) + ' tin đang chờ bằng ' +
+      (analysis?.engine==='gemini' ? 'Gemini' : 'Codex') + '? Lượt này không quét lại Zalo; các lô dang dở được chạy tiếp, mỗi tin chỉ xử lý một lần.';
+    byId('confirm-button').className='button';
+    dialog.returnValue='';
+    dialog.showModal();
+    return;
+  }
+  if(action==='quota-refresh') { await refreshQuota(true); return; }
   if(action==='open-preflight') { void runPreflight(); return; }
   if(action==='mail-scan') {
     const mode=control.dataset.mailMode || 'today';
@@ -1826,5 +2192,144 @@ document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !helpMenu.hidden) { event.preventDefault(); closeHelp(); }
 });
 
+// Weather background: the sky behind the page follows the weather in Trường Vinh (Open-Meteo, read by the dashboard
+// every 15 minutes) and the time of day, day from 06:00 and night from 18:00 Vietnam time. Panels and tables keep their
+// cream cards, so the data reads the same in any weather. The chip in the header shows the details and two switches.
+const sky = byId('weather-sky');
+const weatherChip = byId('weather-chip');
+const weatherPop = byId('weather-pop');
+const weatherIcons = {
+  day: { clear: '☀️', cloudy: '⛅', rain: '🌧️', storm: '⛈️', fog: '🌫️', none: '🌤️' },
+  night: { clear: '🌙', cloudy: '☁️', rain: '🌧️', storm: '⛈️', fog: '🌫️', none: '🌙' },
+};
+const skyArt = {
+  clear: { day: '<i class="sky-rays"></i><i class="sky-sun"></i><i class="sky-glow"></i><i class="sky-cloud c2"></i>',
+    night: '<i class="sky-stars"></i><i class="sky-stars near"></i><i class="sky-moon"></i>' },
+  cloudy: { day: '<i class="sky-cloud c5"></i><i class="sky-cloud c1"></i><i class="sky-cloud c2"></i><i class="sky-cloud c3"></i><i class="sky-cloud c4"></i>',
+    night: '<i class="sky-stars"></i><i class="sky-moon"></i><i class="sky-cloud c1"></i><i class="sky-cloud c3"></i><i class="sky-cloud c4"></i>' },
+  rain: '<i class="sky-cloud c5"></i><i class="sky-cloud c1"></i><i class="sky-cloud c3"></i><i class="sky-rain far"></i><i class="sky-rain"></i>' +
+    '<i class="sky-puddle"><b></b><b></b><b></b><b></b></i>',
+  storm: '<i class="sky-cloud c5"></i><i class="sky-cloud c1"></i><i class="sky-cloud c3"></i><i class="sky-rain far"></i><i class="sky-rain"></i>' +
+    '<i class="sky-flash"></i><i class="sky-bolt"></i><i class="sky-puddle"><b></b><b></b><b></b><b></b></i>',
+  fog: '<i class="sky-fog f1"></i><i class="sky-fog f2"></i><i class="sky-fog f3"></i>',
+  none: { day: '', night: '<i class="sky-stars"></i>' },
+};
+const vnHourFormat = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', hourCycle: 'h23' });
+const hourFormat = new Intl.DateTimeFormat('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit' });
+const daypartNow = () => { const hour = Number(vnHourFormat.format(new Date())); return hour >= 6 && hour < 18 ? 'day' : 'night'; };
+let weatherState = null;
+let weatherTimer;
+let skySwap;
+
+function weatherLook() {
+  const data = weatherState;
+  if (!data?.configured || data.prefs?.enabled === false) return null;
+  const part = daypartNow();
+  const kind = data.kind ?? 'none';
+  // Without a reading the day keeps the usual look; the night still turns dark.
+  return kind === 'none' && part === 'day' ? null : { kind, part };
+}
+
+function applySky() {
+  const root = document.documentElement;
+  const look = weatherLook();
+  if (weatherState?.prefs?.motion === false) root.dataset.weatherMotion = 'off';
+  else delete root.dataset.weatherMotion;
+  const key = look ? look.kind + '/' + look.part : '';
+  if ((sky.dataset.look ?? '') === key) return;
+  const paint = () => {
+    sky.dataset.look = key;
+    if (look) {
+      root.dataset.weather = look.kind;
+      root.dataset.daypart = look.part;
+      const art = skyArt[look.kind];
+      sky.innerHTML = typeof art === 'string' ? art : art[look.part];
+    } else {
+      delete root.dataset.weather;
+      delete root.dataset.daypart;
+      sky.innerHTML = '';
+    }
+    sky.classList.remove('swapping');
+  };
+  clearTimeout(skySwap);
+  // Fade the old sky out before the new one comes in; the first paint needs no fade.
+  if (sky.dataset.look === undefined) return paint();
+  sky.classList.add('swapping');
+  skySwap = setTimeout(paint, 600);
+}
+
+function weatherDetails() {
+  const data = weatherState;
+  const part = daypartNow();
+  const icon = (kind, when = part) => weatherIcons[when][kind ?? 'none'];
+  const now = data.available
+    ? '<div class="wx-now"><span class="wx-big" aria-hidden="true">' + icon(data.kind) + '</span><div><b>' + escape(data.temperature) + '°C</b> ' +
+      escape(data.label) + '<br><small>Cảm giác ' + escape(data.feelsLike) + '°C · Độ ẩm ' + escape(data.humidity) + '% · Gió ' + escape(data.wind) +
+      ' km/h</small></div></div>'
+    : '<p class="subtle">Chưa lấy được thời tiết. Nền vẫn đổi theo ngày và đêm.</p>';
+  const hours = (data.hours ?? []).map(hour => '<li><span>' + escape(hourFormat.format(new Date(hour.time))) + '</span><span aria-hidden="true">' +
+    icon(hour.kind, hour.daypart) + '</span><span>' + escape(hour.temperature) + '°</span><small title="Khả năng mưa">' +
+    (hour.rainChance == null ? '' : '☂ ' + escape(hour.rainChance) + '%') + '</small></li>').join('');
+  const prefs = data.prefs ?? { enabled: true, motion: true };
+  return '<div class="pop-head"><strong>Thời tiết · ' + escape(data.place) + '</strong><button type="button" class="pop-close" data-wx="close" aria-label="Đóng">×</button></div>' +
+    now + (hours ? '<ol class="wx-hours" aria-label="Vài giờ tới">' + hours + '</ol>' : '') +
+    '<p class="subtle">Giao diện đang là <strong>' + (part === 'day' ? 'ban ngày' : 'ban đêm') + '</strong> (ngày từ 6:00, đêm từ 18:00).</p>' +
+    '<label class="wx-toggle"><input type="checkbox" data-wx-pref="enabled"' + (prefs.enabled ? ' checked' : '') + '> Nền đổi theo thời tiết</label>' +
+    '<label class="wx-toggle"><input type="checkbox" data-wx-pref="motion"' + (prefs.motion ? ' checked' : '') + (prefs.enabled ? '' : ' disabled') +
+    '> Hiệu ứng động (mưa, mây, sao)</label>' +
+    '<small class="wx-foot">Nguồn Open-Meteo · cập nhật ' + escape(at(data.fetchedAt)) + (data.stale ? ' · lần đọc mới nhất chưa thành công' : '') + '</small>';
+}
+
+function renderWeather(data) {
+  if (data) weatherState = data;
+  if (!weatherState) return;
+  applySky();
+  weatherChip.hidden = !weatherState.configured;
+  if (weatherChip.hidden) return;
+  const data2 = weatherState;
+  const part = daypartNow();
+  byId('weather-icon').textContent = weatherIcons[part][data2.kind ?? 'none'];
+  byId('weather-text').textContent = data2.available ? data2.temperature + '°C · ' + data2.label : (part === 'day' ? 'Ban ngày' : 'Ban đêm') + ' · chưa có thời tiết';
+  weatherChip.setAttribute('aria-label', 'Thời tiết ' + weatherState.place + ': ' + byId('weather-text').textContent + '. Bấm để xem chi tiết.');
+  if (!weatherPop.hidden) weatherPop.innerHTML = weatherDetails();
+}
+
+function setWeatherOpen(open) {
+  weatherPop.hidden = !open;
+  weatherChip.setAttribute('aria-expanded', String(open));
+  if (open) weatherPop.innerHTML = weatherDetails();
+}
+
+async function pollWeather() {
+  clearTimeout(weatherTimer);
+  try { renderWeather(await (await request('/api/weather')).json()); } catch {}
+  weatherTimer = setTimeout(pollWeather, 5 * 60000);
+}
+
+weatherChip?.addEventListener('click', () => setWeatherOpen(weatherPop.hidden));
+weatherPop?.addEventListener('click', event => {
+  if (event.target.closest('[data-wx="close"]')) { setWeatherOpen(false); weatherChip.focus(); }
+});
+weatherPop?.addEventListener('change', async event => {
+  const input = event.target.closest('[data-wx-pref]');
+  if (!input || !weatherState) return;
+  const prefs = { ...(weatherState.prefs ?? { enabled: true, motion: true }), [input.dataset.wxPref]: input.checked };
+  try {
+    renderWeather(await (await request('/api/weather/prefs', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(prefs) })).json());
+  } catch (error) { announce(displayError(error), 'error'); }
+});
+document.addEventListener('click', event => {
+  if (weatherPop && !weatherPop.hidden && !event.target.closest('.weather')) setWeatherOpen(false);
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && weatherPop && !weatherPop.hidden) { setWeatherOpen(false); weatherChip.focus(); }
+});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') void pollWeather(); });
+// Day turns into night at 18:00 and back at 06:00 without a reload.
+setInterval(() => renderWeather(), 30000);
+
 if (launchPreflight) void runPreflight();
 else show(state.view);
+void pollQuota();
+void pollWeather();

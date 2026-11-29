@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,23 @@ export const now = () => new Date().toISOString();
 export const json = JSON.stringify;
 export const parse = JSON.parse;
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
+
+// Fingerprint of the code a process runs (names, sizes and change times under src/, frontend/ and prompts/).
+// "open" compares it with a running dashboard so an update is not hidden behind an older server.
+export function codeStamp(root = project) {
+  const rows = [];
+  for (const folder of ['src', 'frontend', 'prompts']) {
+    let names = [];
+    try { names = readdirSync(join(root, folder)).sort(); } catch { continue; }
+    for (const name of names) {
+      try {
+        const info = statSync(join(root, folder, name));
+        if (info.isFile()) rows.push(folder + '/' + name + ':' + info.size + ':' + Math.trunc(info.mtimeMs));
+      } catch {}
+    }
+  }
+  return sha256(rows.join('\n')).slice(0, 16);
+}
 export const maxAttachment = 8 * 1024 * 1024;
 
 function canonicalPath(path) {

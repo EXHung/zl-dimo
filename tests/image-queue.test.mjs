@@ -290,6 +290,21 @@ test('a pass started after an interruption counts the lease it resumed and finis
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM processing_runs WHERE extractor='codex' AND queue='image'").get().n, 1, 'the staged lease was resumed, not claimed again');
 });
 
+test('the Codex pass waits when the Codex quota is used up, before or during the pass', async t => {
+  const { dirs, db } = store(t);
+  geminiPass(db, seed(db, dirs));
+  const full = { checkedAt: new Date().toISOString(), allowed: false,
+    windows: [{ kind: '1w', minutes: 10080, usedPercent: 100, resetsAt: new Date(Date.now() + 3600000).toISOString() }] };
+  requestVisionRun(db);
+  const before = await runVisionJob(db, dirs, { checkCodex: async () => ({ ok: true }), quota: async () => full,
+    runSession: async () => { throw new Error('must not run'); } });
+  assert.deepEqual([before.status, before.error, before.remaining, before.resetsAt], ['blocked', 'CODEX_QUOTA_EXHAUSTED', 1, full.windows[0].resetsAt]);
+  requestVisionRun(db);
+  const during = await runVisionJob(db, dirs, { checkCodex: async () => ({ ok: true }), quota: async () => null, runSession: async () => 'quota' });
+  assert.deepEqual([during.status, during.error, during.remaining], ['blocked', 'CODEX_QUOTA_EXHAUSTED', 1]);
+  assert.equal(imageQueueSummary(db).waiting, 1, 'the waiting message is kept');
+});
+
 test('dashboard shows the waiting messages and runs "Tiếp tục bằng Codex" in Chrome', {
   skip: process.env.DIMO_TEST_BROWSER !== '1',
 }, async t => {

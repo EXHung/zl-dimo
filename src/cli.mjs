@@ -15,12 +15,14 @@ import { serve } from './mcp.mjs';
 import { runOcr } from './ocr.mjs';
 import { importWeeklyLocalOffers, weeklyLocalOffers } from './weekly-local-offers.mjs';
 import { startDashboard } from './dashboard.mjs';
+import { readCodexRateLimits } from './codex-quota.mjs';
+import { fetchOpenMeteo } from './weather.mjs';
 import { importSupplierMail,listSupplierMail } from './supplier-mail.mjs';
 import { runGmailScan } from './gmail-scan.mjs';
 import { excludedGroupKey } from './group-exclusions.mjs';
 import { createWorkBrowser, dashboardChromeProfile, desktopChromeExecutable, launchVisibleChrome, workChromeProfile } from './work-browser.mjs';
 import { buildReport, renderReport, writeReport } from './reporting.mjs';
-import { json, localDate, parse, paths, project } from './runtime.mjs';
+import { codeStamp, json, localDate, parse, paths, project } from './runtime.mjs';
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
 
 const textOption = {type: 'string'};
@@ -113,7 +115,7 @@ async function readHealthySession(sessionFile, needsWorkBrowser=false) {
     });
     if (!response.ok) return null;
     const health = await response.json();
-    return health?.ok && health?.preflight && (!needsWorkBrowser || health.workBrowser) ? info : null;
+    return health?.ok && health?.preflight && (!needsWorkBrowser || health.workBrowser) ? { ...info, health } : null;
   } catch {
     return null;
   }
@@ -131,9 +133,11 @@ async function run() {
   if (command === 'paths') { out(dirs); return; }
   if (command === 'dashboard') {
     const sessionFile = join(dirs.root, 'dashboard-session.json');
-    const dashboard = await startDashboard(dirs, { sessionFile });
+    let close = () => {};
+    const dashboard = await startDashboard(dirs, { sessionFile, onShutdown: () => close(),
+      ...(options.live ? { readQuota: readCodexRateLimits, weatherFetch: fetchOpenMeteo } : {}) });
     process.stdout.write('DIMO local dashboard · ' + dashboard.url + '\n');
-    const close = () => {
+    close = () => {
       process.off('SIGINT', close);
       process.off('SIGTERM', close);
       void dashboard.close();
@@ -146,6 +150,14 @@ async function run() {
     if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
     const sessionFile = join(dirs.root, 'dashboard-session.json');
     let session = await readHealthySession(sessionFile,options.live);
+    // A dashboard left running from before an update keeps serving old data to the new page; replace it when idle.
+    if (session && session.health.build !== codeStamp() && !session.health.busy) {
+      const stopped = await fetch(session.origin + '/api/shutdown', { method: 'POST',
+        headers: { Origin: session.origin, 'x-dimo-session': session.token, 'content-type': 'application/json' },
+        body: JSON.stringify({ confirmed: true }), signal: AbortSignal.timeout(3000) }).then(reply => reply.ok).catch(() => false);
+      for (let attempt = 0; stopped && attempt < 40 && await readHealthySession(sessionFile,options.live); attempt++) await delay(250);
+      if (stopped) session = null;
+    }
     if (!session) {
       const cliArgs = [join(project, 'src', 'cli.mjs'), 'dashboard', ...(options.live ? ['--live'] : []),
         ...(options['data-dir'] ? ['--data-dir', options['data-dir']] : [])];

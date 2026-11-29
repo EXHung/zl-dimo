@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { addGroup, endGap, setting, setSetting, transaction } from './database.mjs';
 import { selectedAnalysisModel } from './codex-models.mjs';
 import { aiAllowed, imageQueueSummary } from './extraction.mjs';
+import { quotaBlock, quotaMessage, recordQuotaSample, refreshCodexQuota } from './codex-quota.mjs';
 import { allowedGroupNames } from './group-exclusions.mjs';
 import { fold, now, project } from './runtime.mjs';
 
@@ -178,27 +179,44 @@ export function analysisArgs(db, dirs) {
   return codexArgs(dirs, { model: engine.id ?? null });
 }
 
-const pendingCount=db=>db.prepare(`SELECT COUNT(*) AS count FROM messages m JOIN groups g ON g.id=m.group_id
+export const pendingCount=db=>db.prepare(`SELECT COUNT(*) AS count FROM messages m JOIN groups g ON g.id=m.group_id
   WHERE g.state='active' AND m.processing_status='pending'`).get().count;
 
 // Runs short analysis sessions one after another until nothing is pending, a session makes no progress,
 // or the overall budget is used. Each session starts with a clean context. When only messages that need an image
 // reader remain, it stops with 'image_required' instead of calling the engine again: the user moves them to Codex.
-export async function analyze(db,dirs,signal,{runSession=analysisSession,maxSessions=12,budgetMs=45*60000}={}) {
+// With Codex, the usage windows are read before and after (no model call): a used-up window stops the run with
+// 'quota_exhausted' before Codex starts, and a run cut short by the limit reports the same, so the dashboard can offer
+// Tiếp tục phân tích once the window resets. Messages left are still pending and leases resume in the next run.
+export async function analyze(db,dirs,signal,{runSession=analysisSession,maxSessions=12,budgetMs=45*60000,
+  quota=runSession===analysisSession ? options=>refreshCodexQuota(db,options) : null}={}) {
   if(dirs.mode!=='live') return 'synthetic';
   if(!aiAllowed(db)) return 'approval_required';
   const settled=()=>imageQueueSummary(db).waiting ? 'image_required' : 'processed';
   if(!pendingCount(db)) return imageQueueSummary(db).waiting ? 'image_required' : 'no_pending';
+  const gate=quota && analysisEngine(db).provider==='codex' ? quota : null;
+  const readQuota=async options=>{ try { return await gate(options); } catch { return null; } };
+  const before=gate ? await readQuota({signal}) : null;
+  if(quotaBlock(before)) return 'quota_exhausted';
+  const pendingAtStart=pendingCount(db);
   const started=Date.now();
   let outcome='pending';
+  let result=null;
   for(let session=0; session<maxSessions && Date.now()-started<budgetMs && !signal?.aborted; session++) {
-    const before=pendingCount(db);
+    const prior=pendingCount(db);
     outcome=await runSession(db,dirs,signal);
     const after=pendingCount(db);
-    if(!after) return settled();
-    if(after>=before) return outcome==='failed' ? 'failed' : 'pending';
+    if(!after) { result=settled(); break; }
+    if(outcome==='quota' || after>=prior) break;
   }
-  return pendingCount(db) ? (outcome==='failed' ? 'failed' : 'pending') : settled();
+  result??=pendingCount(db) ? (outcome==='pending' || outcome==='processed' ? 'pending' : 'failed') : settled();
+  const unfinished=result==='pending' || result==='failed';
+  if(gate) {
+    const end=await readQuota({});
+    recordQuotaSample(db,before,end,Math.max(0,pendingAtStart-pendingCount(db)));
+    if(unfinished && (outcome==='quota' || quotaBlock(end))) return 'quota_exhausted';
+  } else if(unfinished && outcome==='quota') return 'quota_exhausted';
+  return result;
 }
 
 const hasPending=db=>!!db.prepare(`SELECT 1 FROM messages m JOIN groups g ON g.id=m.group_id
@@ -247,6 +265,7 @@ export async function codexSession(db,dirs,signal,{finishGraceMs=5000,timeoutMs:
     const child=spawn(executable,args,{cwd:project,stdio:['ignore','pipe','ignore'],windowsHide:true,
       signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)});
     let turnCompleted=false;
+    let quotaHit=false;
     let graceTimer=null;
     const stream=child.stdout ? createInterface({ input:child.stdout }) : null;
     const cleanup=()=>{
@@ -256,6 +275,8 @@ export async function codexSession(db,dirs,signal,{finishGraceMs=5000,timeoutMs:
     stream?.on('line',line=>{
       let event;
       try { event=JSON.parse(line); } catch { return; }
+      // Codex reports a used-up 5-hour or weekly window as an error event or a failed turn.
+      if((event?.type==='turn.failed' || event?.type==='error') && quotaMessage(event?.error?.message ?? event?.message)) quotaHit=true;
       if(event?.type==='turn.completed' && !turnCompleted) {
         turnCompleted=true;
         graceTimer=setTimeout(()=>{ try { child.kill(); } catch {} },finishGraceMs);
@@ -265,6 +286,7 @@ export async function codexSession(db,dirs,signal,{finishGraceMs=5000,timeoutMs:
     child.once('error',()=>{ cleanup(); resolve('failed'); });
     child.once('close',code=>{
       cleanup();
+      if(quotaHit && !signal?.aborted) return resolve('quota');
       if((code!==0 && !turnCompleted) || signal?.aborted) return resolve('failed');
       try { resolve(remaining() ? 'pending' : 'processed'); }
       catch { resolve('failed'); }

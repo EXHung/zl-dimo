@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setting, setSetting, transaction } from './database.mjs';
 import { aiAllowed, imageQueueSummary } from './extraction.mjs';
+import { quotaBlock } from './codex-quota.mjs';
 import { codexModelFor, codexSession } from './manual-scans.mjs';
 import { now } from './runtime.mjs';
 
@@ -52,8 +53,10 @@ export function requestVisionRun(db) {
 }
 
 // Runs the queued pass in this process. `checkCodex` is the Kiểm tra hệ thống step for Codex: when Codex is missing,
-// signed out or has no model, the pass stops before touching the queue and says which step to fix.
-export async function runVisionJob(db, dirs, { checkCodex, runSession = codexSession, maxSessions = 6, budgetMs = 45 * 60000, signal } = {}) {
+// signed out or has no model, the pass stops before touching the queue and says which step to fix. `quota` reads the
+// Codex usage windows: a used-up window, before or during the pass, blocks it with CODEX_QUOTA_EXHAUSTED.
+export async function runVisionJob(db, dirs, { checkCodex, runSession = codexSession, maxSessions = 6, budgetMs = 45 * 60000, signal,
+  quota = null } = {}) {
   const job = setting(db, jobKey, null);
   if (job?.status !== 'queued' || job.ownerPid !== process.pid) return job;
   const update = patch => {
@@ -70,6 +73,12 @@ export async function runVisionJob(db, dirs, { checkCodex, runSession = codexSes
         remaining: imageQueueSummary(db).waiting });
       return job;
     }
+    const readQuota = async () => { try { return quota ? await quota({ signal }) : null; } catch { return null; } };
+    const blocked = quotaBlock(await readQuota());
+    if (blocked) {
+      update({ status: 'blocked', error: 'CODEX_QUOTA_EXHAUSTED', resetsAt: blocked.resetsAt, remaining: imageQueueSummary(db).waiting });
+      return job;
+    }
     const model = codexModelFor(db);
     const started = Date.now();
     let outcome = 'pending';
@@ -79,10 +88,14 @@ export async function runVisionJob(db, dirs, { checkCodex, runSession = codexSes
       outcome = await runSession(db, dirs, signal, { queue: 'image', model });
       const after = imageQueueSummary(db).waiting;
       update({ sessions: session + 1, remaining: after, ...settledSince(db, job.startedAt) });
-      if (!after || after >= before) break;
+      if (!after || after >= before || outcome === 'quota') break;
     }
     const remaining = imageQueueSummary(db).waiting;
     const counts = settledSince(db, job.startedAt);
+    if (remaining && (outcome === 'quota' || (outcome === 'failed' && quotaBlock(await readQuota())))) {
+      update({ status: 'blocked', error: 'CODEX_QUOTA_EXHAUSTED', remaining, ...counts, finishedAt: now() });
+      return job;
+    }
     update({ status: outcome === 'failed' && !counts.processed && !counts.needsReview ? 'failed' : 'done', remaining, ...counts,
       error: outcome === 'failed' ? 'VISION_PASS_FAILED' : null, finishedAt: now() });
     return job;

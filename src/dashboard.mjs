@@ -8,7 +8,7 @@ import { aiAllowed, archiveExpiredPromotion, bounds, dateSchema, idSchema, promo
   restoreArchivedPromotion, reviewItems, verifyPromotion } from './extraction.mjs';
 import { buildReport, renderReport } from './reporting.mjs';
 import { identifier, systemStatus } from './collector.mjs';
-import { localDate } from './runtime.mjs';
+import { codeStamp, localDate } from './runtime.mjs';
 import { latestWeeklyScan, weeklyLocalOffers } from './weekly-local-offers.mjs';
 import { rateDashboard, rateSources, saveRateSourceLink } from './rate-sources.mjs';
 import { enrollScanGroups, manualScanKind, requestManualScan, scanCandidates, scanFailures, scanStatus } from './manual-scans.mjs';
@@ -21,6 +21,9 @@ import { createWorkBrowser } from './work-browser.mjs';
 import { buildDailyNotice } from './daily-notice.mjs';
 import { installableTool, openInstaller } from './tools.mjs';
 import { requestVisionRun, runVisionJob, visionState } from './vision-queue.mjs';
+import { analysisState, requestAnalysisRun, runAnalysisJob } from './analysis-job.mjs';
+import { cachedQuota, refreshCodexQuota } from './codex-quota.mjs';
+import { createWeather, saveWeatherPrefs, weatherPrefsSchema } from './weather.mjs';
 
 const publicFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -102,7 +105,7 @@ function data(db, dirs, params) {
   if (view === 'rates') return {...rateDashboard(dirs,term),
     mailRates:listSupplierMail(db,{kind:'rate_sheet',term}),mailPolicies:listSupplierMail(db,{kind:'policy',term})};
   if (view === 'scan') return {job:scanStatus(db),catalog:scanCandidates(db),failures:scanFailures(db),aiReady:aiAllowed(db),codex:codexModelState(db),
-    mailAccount:setting(db,'mail_expected_account'),notice:buildDailyNotice(db),vision:visionState(db)};
+    mailAccount:setting(db,'mail_expected_account'),notice:buildDailyNotice(db),vision:visionState(db),analysis:analysisState(db)};
   if (view === 'overview') {
     const active = queryPromotions(db, { status: 'active', limit: 101 });
     const weeklyScan = latestWeeklyScan(db, dirs);
@@ -154,7 +157,8 @@ function data(db, dirs, params) {
 
 export async function startDashboard(dirs, { port = 0, listCodexModels = scanCodexModels, preflightCheck = checkPreflightStep,
   gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
-  visionSession = null } = {}) {
+  visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null } = {}) {
+  const build = codeStamp();
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
   if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
@@ -164,13 +168,25 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   const gmailScanner = createGmailScanManager(db, dirs, workBrowser, gmailScanRunner ? { runner: gmailScanRunner } : {});
   const browserStatus = () => workBrowser.status?.() ?? { interactiveOpen: false, activeBackground: 0, queuedBackground: 0 };
   // The "Tiếp tục bằng Codex" pass runs in this process; Codex readiness is the same check as Kiểm tra hệ thống.
+  // Codex usage windows and the weather are read only when the caller passes a reader: `dashboard --live` passes the
+  // real ones (Codex CLI, Open-Meteo); tests pass their own or none, so they never start Codex or use the network.
+  const refreshQuota = readQuota ? options => refreshCodexQuota(db, { ...options, read: readQuota }) : null;
+  let quotaRead = null;
+  const weather = createWeather(db, { fetchWeather: weatherFetch });
   const visionAbort = new AbortController();
   let visionTask = null;
   const startVision = () => {
     visionTask ??= runVisionJob(db, dirs, {
       checkCodex: (store, paths, options) => preflightCheck(store, paths, 'codex', options),
-      ...(visionSession ? { runSession: visionSession } : {}), signal: visionAbort.signal,
+      ...(visionSession ? { runSession: visionSession } : {}), quota: refreshQuota, signal: visionAbort.signal,
     }).catch(() => {}).finally(() => { visionTask = null; });
+  };
+  // "Tiếp tục phân tích" analyses the pending backlog in this process, without a new Zalo scan.
+  let analysisTask = null;
+  const busy = () => !!visionTask || !!analysisTask || !!gmailScanner.status()?.busy;
+  const startAnalysis = () => {
+    analysisTask ??= runAnalysisJob(db, dirs, { ...(analysisRunner ? { runAnalyze: analysisRunner } : {}), signal: visionAbort.signal })
+      .catch(() => {}).finally(() => { analysisTask = null; });
   };
   const token = randomBytes(32).toString('hex');
   const tokenBytes = Buffer.from(token);
@@ -195,7 +211,17 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (received.length !== tokenBytes.length || !timingSafeEqual(received, tokenBytes) ||
         (request.headers.origin && request.headers.origin !== origin)) return fail(403, 'FORBIDDEN');
       if (request.method === 'GET' && url.pathname === '/api/health') {
-        return send(200, JSON.stringify({ ok: true, preflight: true, workBrowser: true, mailScan: true, pid: process.pid }));
+        return send(200, JSON.stringify({ ok: true, preflight: true, workBrowser: true, mailScan: true, pid: process.pid, build, busy: busy() }));
+      }
+      // "open" stops an idle dashboard that runs older code, then starts the current one. A dashboard with a scan or
+      // an AI pass in progress keeps running.
+      if (request.method === 'POST' && url.pathname === '/api/shutdown') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
+        if (!onShutdown) return fail(400, 'SHUTDOWN_UNAVAILABLE');
+        if (busy()) return fail(409, 'DASHBOARD_BUSY');
+        response.once('finish', () => setImmediate(onShutdown));
+        return send(202, JSON.stringify({ ok: true }));
       }
       if (request.method === 'GET' && url.pathname === '/api/mail-scan') {
         return send(200, JSON.stringify({
@@ -292,6 +318,36 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         if (started) startVision();
         return send(202, JSON.stringify({ job, started }));
       }
+      if (request.method === 'POST' && url.pathname === '/api/analysis/continue') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
+        if (dirs.mode !== 'live' && !analysisRunner) return fail(400, 'LIVE_MODE_REQUIRED');
+        const { job, started } = requestAnalysisRun(db);
+        if (started) startAnalysis();
+        return send(202, JSON.stringify({ job, started }));
+      }
+      // The quota bubble in the corner reads this on every page; reading again starts the Codex CLI, so automatic
+      // reads within a minute of the last one reuse it. "Kiểm tra lại" forces a new reading.
+      if (request.method === 'GET' && url.pathname === '/api/weather') return send(200, JSON.stringify(await weather()));
+      if (request.method === 'POST' && url.pathname === '/api/weather/prefs') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        saveWeatherPrefs(db, weatherPrefsSchema.parse(await body(request)));
+        return send(200, JSON.stringify(await weather()));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/codex-quota') {
+        return send(200, JSON.stringify({ ...analysisState(db), readable: !!refreshQuota }));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/codex-quota/refresh') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const { force = false } = z.strictObject({ force: z.boolean().optional() }).parse(await body(request));
+        const last = Date.parse(cachedQuota(db)?.checkedAt ?? '');
+        const fresh = Number.isFinite(last) && Date.now() - last < 60000;
+        if (refreshQuota && (force || !fresh)) {
+          quotaRead ??= refreshQuota({ signal: AbortSignal.timeout(20000) }).finally(() => { quotaRead = null; });
+          await quotaRead;
+        }
+        return send(200, JSON.stringify({ ...analysisState(db), readable: !!refreshQuota, checked: !!refreshQuota }));
+      }
       if (request.method === 'POST' && url.pathname === '/api/mail-scan') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         const parsed = mailScanRequestSchema.parse(await body(request));
@@ -360,6 +416,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       await gmailScanner.close().catch(() => {});
       visionAbort.abort();
       await visionTask?.catch(() => {});
+      await analysisTask?.catch(() => {});
       db.close();
       await workBrowser.close().catch(()=>{});
       if (error) reject(error);

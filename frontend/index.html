@@ -13,6 +13,7 @@
   <script src="/app.mjs" type="module"></script>
 </head>
 <body>
+  <div id="weather-sky" class="weather-sky" aria-hidden="true"></div>
   <a class="skip" href="#main">Đến nội dung</a>
   <div class="layout">
     <header class="mast">
@@ -20,6 +21,12 @@
       <div class="brand"><strong>DIMO TRAVEL</strong><span>Quản lý giá phòng</span></div>
       <div class="mast-data">
         <div class="mast-status" data-tour="system">
+          <div class="weather">
+            <button id="weather-chip" class="weather-chip" type="button" aria-expanded="false" aria-controls="weather-pop" hidden>
+              <span id="weather-icon" aria-hidden="true"></span><span id="weather-text"></span>
+            </button>
+            <div id="weather-pop" class="weather-pop" role="dialog" aria-label="Thời tiết" hidden></div>
+          </div>
           <span id="collector" class="badge info">Đang kết nối</span>
           <button id="open-preflight" class="button outline" type="button">Kiểm tra hệ thống</button>
           <button id="refresh" class="button secondary" type="button">Làm mới</button>
@@ -55,6 +62,21 @@
       <noscript><p class="notice error">Cần bật JavaScript để mở sổ giá.</p></noscript>
     </main>
   </div>
+  <aside id="quota-buddy" class="quota-buddy" data-mood="unknown" aria-label="Quota Codex" hidden>
+    <div id="quota-pop" class="quota-pop" role="dialog" aria-label="Quota Codex còn lại" hidden></div>
+    <button id="quota-orb" class="quota-orb" type="button" aria-expanded="false" aria-controls="quota-pop">
+      <span class="orb-glass">
+        <span class="orb-liquid"><i class="orb-wave w1"></i><i class="orb-wave w2"></i></span>
+        <span class="orb-bubble b1"></span><span class="orb-bubble b2"></span>
+        <span class="orb-face"><i class="orb-eye"></i><i class="orb-eye"></i><b class="orb-mouth"></b></span>
+        <span class="orb-shades"></span>
+      </span>
+      <span class="orb-cap" aria-hidden="true"></span>
+      <span class="orb-gear" aria-hidden="true"></span>
+      <span class="orb-zzz" aria-hidden="true">z<small>z</small></span>
+      <span id="quota-orb-value" class="orb-value">?</span>
+    </button>
+  </aside>
   <section id="preflight-screen" class="preflight-screen" aria-label="Kiểm tra hệ thống trước khi vào Dimo Travel" hidden>
     <div class="preflight-card">
       <div class="preflight-hero">
