@@ -38,6 +38,28 @@ jobs:
           node --version
           ls "/Applications/Google Chrome.app" >/dev/null && echo "Google Chrome có sẵn"
 
+      - name: Kiểm tra xác thực khóa OpenAI
+        if: env.HAS_CODEX_KEY == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          const response = await fetch('https://api.openai.com/v1/models', {
+            headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+            signal: AbortSignal.timeout(15000)
+          });
+          if (response.status === 401) {
+            const body = await response.json().catch(() => null);
+            const code = ['invalid_api_key', 'token_expired', 'missing_api_key'].includes(body?.error?.code)
+              ? body.error.code : 'unauthorized';
+            console.error(`OpenAI HTTP 401 (${code})`);
+            process.exitCode = 1;
+          } else {
+            // A restricted key may lack permission to list models. The Codex flow tests its inference access.
+            console.log(`OpenAI model-list probe HTTP ${response.status}`);
+          }
+          JS
+
       - name: Cài thư viện
         run: npm ci --ignore-scripts --no-fund
 
