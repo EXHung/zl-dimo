@@ -22,7 +22,7 @@
       <div class="mast-data">
         <div class="mast-status" data-tour="system">
           <div class="weather">
-            <button id="weather-chip" class="weather-chip" type="button" aria-expanded="false" aria-controls="weather-pop" hidden>
+            <button id="weather-chip" class="weather-chip" type="button" aria-expanded="false" aria-controls="weather-pop" data-tour="weather" hidden>
               <span id="weather-icon" aria-hidden="true"></span><span id="weather-text"></span>
             </button>
             <div id="weather-pop" class="weather-pop" role="dialog" aria-label="Thời tiết" hidden></div>
@@ -62,7 +62,7 @@
       <noscript><p class="notice error">Cần bật JavaScript để mở sổ giá.</p></noscript>
     </main>
   </div>
-  <aside id="quota-buddy" class="quota-buddy" data-mood="unknown" aria-label="Quota Codex" hidden>
+  <aside id="quota-buddy" class="quota-buddy" data-mood="unknown" aria-label="Quota Codex" data-tour="quota-buddy" hidden>
     <div id="quota-pop" class="quota-pop" role="dialog" aria-label="Quota Codex còn lại" hidden></div>
     <button id="quota-orb" class="quota-orb" type="button" aria-expanded="false" aria-controls="quota-pop">
       <span class="orb-glass">

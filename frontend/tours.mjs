@@ -17,7 +17,7 @@
 export const tours = {
   main: {
     id: 'main',
-    version: 1,
+    version: 2,
     auto: true,
     menu: { label: 'Xem lại hướng dẫn', hint: 'Làm quen các màn hình chính' },
     steps: [
@@ -39,7 +39,12 @@ export const tours = {
       {
         target: 'zalo-scan', view: 'operations',
         title: 'Quét Zalo theo yêu cầu',
-        text: 'Quét nhóm để tìm nhóm mới cần theo dõi, Quét tin tiếp để lấy tin từ lần quét trước. Quét nền vẫn tự chạy định kỳ cho các nhóm đang theo dõi.',
+        text: 'Quét nhóm để tìm nhóm mới cần theo dõi, Quét tin tiếp để lấy tin từ lần quét trước. Khi đang quét, thẻ hoạt hình cho biết đã qua bao nhiêu nhóm. Quét nền vẫn tự chạy định kỳ cho các nhóm đang theo dõi.',
+      },
+      {
+        target: 'ai-analysis', view: 'operations', since: 2,
+        title: 'Phân tích AI',
+        text: 'Cho biết còn bao nhiêu tin chờ AI đọc và quota Codex 5 giờ, 1 tuần còn lại bao nhiêu phần trăm. Nếu lượt phân tích bị gián đoạn hoặc hết quota, tin vẫn được giữ nguyên; bấm Tiếp tục phân tích khi quota mở lại, không cần quét lại Zalo.',
       },
       {
         target: 'gmail-scan', view: 'operations',
@@ -70,6 +75,16 @@ export const tours = {
         target: 'system', placement: 'bottom',
         title: 'Trạng thái hệ thống',
         text: 'Huy hiệu cho biết quét nền Zalo có đang chạy. Kiểm tra hệ thống chạy lại các bước Chrome, Zalo, Codex, Gemini và Gmail. Làm mới tải lại dữ liệu.',
+      },
+      {
+        target: 'weather', placement: 'bottom', since: 2,
+        title: 'Thời tiết và giao diện',
+        text: 'Nền trang đổi theo thời tiết ở Trường Vinh và theo buổi: ngày từ 6:00, đêm từ 18:00. Bảng và khung dữ liệu luôn giữ nền sáng. Bấm vào đây để xem dự báo vài giờ tới, tắt hiệu ứng động hoặc tắt nền thời tiết.',
+      },
+      {
+        target: 'quota-buddy', placement: 'left', since: 2,
+        title: 'Bình quota Codex',
+        text: 'Bình ở góc phải dưới cho biết quota Codex còn lại và tự cập nhật khoảng mỗi phút. Nước vơi dần khi dùng, bình ngủ khi hết quota. Bấm vào để xem giờ quota mở lại và ước tính số tin còn xử lý được.',
       },
       {
         target: 'help', placement: 'bottom', art: 'done',
