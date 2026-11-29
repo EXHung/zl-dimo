@@ -50,6 +50,7 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
           npm install -g @openai/codex
+          codex --version
           printenv OPENAI_API_KEY | codex login --with-api-key
 
       - name: Codex MCP smoke

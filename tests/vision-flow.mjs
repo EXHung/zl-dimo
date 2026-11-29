@@ -106,22 +106,29 @@ async function analyze(base, dataDir) {
   if (mac && process.env.DIMO_ALLOW_LAUNCHAGENT === '1') {
     const label = 'vn.dimotravel.acceptance.analyze.' + process.pid;
     const plist = join(base, label + '.plist');
+    const errors = join(base, 'analyze.err');
     const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;');
     writeFileSync(plist, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>${label}</string>
 <key>ProgramArguments</key><array>${[process.execPath, cli, 'analyze', '--live', '--data-dir', dataDir].map(arg => '<string>' + escape(arg) + '</string>').join('')}</array>
+<key>EnvironmentVariables</key><dict><key>DIMO_CODEX_DIAGNOSTICS</key><string>1</string></dict>
 <key>StandardOutPath</key><string>${escape(output)}</string>
-<key>StandardErrorPath</key><string>${escape(join(base, 'analyze.err'))}</string>
+<key>StandardErrorPath</key><string>${escape(errors)}</string>
 <key>RunAtLoad</key><true/>
 </dict></plist>
 `);
     const domain = 'gui/' + process.getuid();
     execFileSync('launchctl', ['bootstrap', domain, plist]);
     try {
-      return await until(() => { try { return JSON.parse(readFileSync(output, 'utf8')); } catch { return null; } },
+      const result = await until(() => { try { return JSON.parse(readFileSync(output, 'utf8')); } catch { return null; } },
         { timeoutMs: 15 * 60000, everyMs: 5000, what: 'LaunchAgent analysis' });
+      // Only DIMO's fixed diagnostic codes go into the public acceptance report.
+      const diagnostics = readFileSync(errors, 'utf8').split(/\r?\n/u)
+        .filter(line => line.startsWith('DIMO_CODEX_DIAGNOSTICS '))
+        .map(line => JSON.parse(line.slice('DIMO_CODEX_DIAGNOSTICS '.length)));
+      return { ...result, diagnostics };
     } finally { spawnSync('launchctl', ['bootout', domain + '/' + label]); }
   }
   const env = mac ? { HOME: homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', ...(process.env.GEMINI_API_KEY ? { GEMINI_API_KEY: process.env.GEMINI_API_KEY } : {}) } : process.env;
@@ -199,7 +206,7 @@ try {
       assert.equal(result.image.waiting, 1);
       return { outcome: result.outcome, waiting: result.image.waiting, reason: result.image.reasons[0]?.reason };
     }
-    assert.equal(result.outcome, 'processed');
+    assert.equal(result.outcome, 'processed', JSON.stringify({ outcome: result.outcome, pending: result.pending, diagnostics: result.diagnostics }));
     assert.equal(result.image.waiting, 0);
     const imageEvidence = json(['check-image', base, String(imagePrice)]);
     // A store prepared where Gemini runs can still hold messages waiting for an image reader.

@@ -260,32 +260,58 @@ export async function codexSession(db,dirs,signal,{finishGraceMs=5000,timeoutMs:
   const executable=tool.command;
   const args=overrideArgs ?? [...tool.prefix,...codexArgs(dirs,{model,queue})];
   const remaining=queue==='image' ? ()=>imageQueueSummary(db).waiting>0 : ()=>hasPending(db);
+  const diagnose=process.env.DIMO_CODEX_DIAGNOSTICS==='1';
   return new Promise(resolve=>{
     // Codex CLI on Windows can stay alive after finishing its turn; watch `--json` events and stop it cleanly after a short grace period.
-    const child=spawn(executable,args,{cwd:project,stdio:['ignore','pipe','ignore'],windowsHide:true,
+    const child=spawn(executable,args,{cwd:project,stdio:['ignore','pipe',diagnose ? 'pipe' : 'ignore'],windowsHide:true,
       signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)});
     let turnCompleted=false;
     let quotaHit=false;
     let graceTimer=null;
     const stream=child.stdout ? createInterface({ input:child.stdout }) : null;
+    const errors=diagnose && child.stderr ? createInterface({ input:child.stderr }) : null;
+    const diagnostics=new Set();
+    // Keep only fixed codes. CLI messages may contain paths, credentials or partner data.
+    const inspectFailure=message=>{
+      if (/unauthorized|authentication|api key|invalid bearer|\b401\b/iu.test(message)) diagnostics.add('auth');
+      if (/model.*(?:not found|not supported|does not exist|access)|unsupported model/iu.test(message)) diagnostics.add('model');
+      if (/sandbox|seatbelt|operation not permitted/iu.test(message)) diagnostics.add('sandbox');
+      if (/mcp.*(?:fail|error|timeout)|(?:fail|error|timeout).*mcp/iu.test(message)) diagnostics.add('mcp');
+      if (/stream disconnected|connection refused|timed out|service unavailable|\b50[0234]\b/iu.test(message)) diagnostics.add('network');
+      if (quotaMessage(message)) diagnostics.add('quota');
+    };
+    errors?.on('line',inspectFailure);
     const cleanup=()=>{
       if(graceTimer) { clearTimeout(graceTimer); graceTimer=null; }
       stream?.close();
+      errors?.close();
     };
     stream?.on('line',line=>{
       let event;
       try { event=JSON.parse(line); } catch { return; }
       // Codex reports a used-up 5-hour or weekly window as an error event or a failed turn.
-      if((event?.type==='turn.failed' || event?.type==='error') && quotaMessage(event?.error?.message ?? event?.message)) quotaHit=true;
+      if(event?.type==='turn.failed' || event?.type==='error') {
+        const message=event.error?.message ?? event.message;
+        if(quotaMessage(message)) quotaHit=true;
+        if(diagnose) {
+          diagnostics.add(event.type);
+          inspectFailure(String(message ?? ''));
+        }
+      }
       if(event?.type==='turn.completed' && !turnCompleted) {
         turnCompleted=true;
         graceTimer=setTimeout(()=>{ try { child.kill(); } catch {} },finishGraceMs);
         graceTimer.unref?.();
       }
     });
-    child.once('error',()=>{ cleanup(); resolve('failed'); });
-    child.once('close',code=>{
+    child.once('error',error=>{
+      if (diagnose) diagnostics.add(error.code === 'ENOENT' ? 'not_found' : error.name === 'AbortError' ? 'aborted' : 'spawn_error');
       cleanup();
+      resolve('failed');
+    });
+    child.once('close',(code,signalName)=>{
+      cleanup();
+      if(diagnose) process.stderr.write('DIMO_CODEX_DIAGNOSTICS '+JSON.stringify({queue,code,signal:signalName,turnCompleted,events:[...diagnostics]})+'\n');
       if(quotaHit && !signal?.aborted) return resolve('quota');
       if((code!==0 && !turnCompleted) || signal?.aborted) return resolve('failed');
       try { resolve(remaining() ? 'pending' : 'processed'); }
