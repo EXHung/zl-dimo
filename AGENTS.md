@@ -2,6 +2,12 @@
 
 Hệ thống nội bộ dùng Zalo Web hoặc Mock Collector, SQLite cục bộ, MCP và Codex để theo dõi khuyến mãi du lịch.
 
+## Khi được giao cài DIMO trên macOS
+
+Nếu đang làm việc trên máy Mac đích, hãy tự thực hiện [quy trình cài và bàn giao](docs/CROSS_PLATFORM.md#dành-cho-agent-cài-macos). Cài các phụ thuộc còn thiếu, chạy bộ cài và bộ kiểm thử, mở chính shortcut trên Desktop để kiểm tra dashboard. Chỉ báo hoàn thành khi các bước kiểm tra đạt. Sau đó báo người dùng ra Desktop và bấm đúp **Dimo Travel**. Nếu thiếu quyền, phiên Desktop hoặc cần người dùng đăng nhập, hãy báo cụ thể phần còn chờ.
+
+## Khi phát triển hoặc vận hành
+
 1. Đọc [ROADMAP.md](ROADMAP.md), tiếp tục từ hàng chưa nghiệm thu, cập nhật chứng cứ sau mỗi phase.
 2. Dùng `npm ci --ignore-scripts --no-fund` và `npm test`. Trên máy có Chrome, chạy thêm `DIMO_TEST_BROWSER=1` trước lệnh test, hoặc đặt `$env:DIMO_TEST_BROWSER='1'` trong PowerShell. `node tests/codex-smoke.mjs` kiểm tra Codex App Server và MCP bằng dữ liệu tổng hợp.
 3. Adapter và vòng lặp ở `src/collector.mjs`, `src/web.mjs`. Storage, extraction, MCP và báo cáo là các module trong `src/`. Deployment ở `deploy/`.

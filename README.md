@@ -4,6 +4,10 @@ Hệ thống cục bộ thu thập và lưu tin nhắn từ nhóm được duy�
 
 **Trạng thái** · Bộ lõi đã qua kiểm thử tổng hợp trên Windows. Collector nền hỗ trợ nhiều nhóm Zalo đã được duyệt. Xem phạm vi đang theo dõi trong dashboard và tiến độ kiểm thử trong [ROADMAP.md](ROADMAP.md).
 
+## Cài đặt
+
+Xem [cách cài và tạo shortcut trên Windows và macOS](docs/CROSS_PLATFORM.md). Nếu giao việc cài trên máy Mac cho agent, gửi repo này và yêu cầu agent làm theo [quy trình cài, kiểm tra và bàn giao](docs/CROSS_PLATFORM.md#dành-cho-agent-cài-macos). Khi agent báo đã kiểm tra xong, ra Desktop và bấm đúp **Dimo Travel**.
+
 ## Thiết lập lần đầu
 
 Bản clone tạo kho cục bộ trống. Cần Node.js 24.14 trở lên thuộc dòng 24.x và Google Chrome.

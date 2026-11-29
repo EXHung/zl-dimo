@@ -5,7 +5,7 @@ Cài sẵn Git, Node.js 24.14 trở lên thuộc dòng 24.x (kèm npm) và Googl
 | Nền tảng | Dữ liệu mặc định | Khởi động khi đăng nhập | Mức kiểm chứng |
 | --- | --- | --- | --- |
 | Windows x64 | `%LOCALAPPDATA%\DIMO Zalo Intelligence\mock` hoặc `live` | Task Scheduler trong phiên người dùng | Windows hiện tại chạy bộ test, Chrome và Codex MCP synthetic. |
-| macOS Apple Silicon / Intel | `~/Library/Application Support/DIMO Zalo Intelligence/mock` hoặc `live` | LaunchAgent | Kiểm tra cú pháp Bash. Cần thiết bị macOS để thử build/runtime. |
+| macOS Apple Silicon / Intel | `~/Library/Application Support/DIMO Zalo Intelligence/mock` hoặc `live` | LaunchAgent | Apple Silicon đã chạy bộ test Chrome và luồng Codex qua shortcut trên [GitHub Actions](https://github.com/EXHung/zl-dimo/actions/runs/46171482173). Intel chưa kiểm chứng. |
 | Windows ARM64 | Kiến trúc thư mục tương tự | Task Scheduler | Chưa kiểm chứng. |
 
 ## Windows
@@ -45,6 +45,24 @@ Cài xong, bấm đúp **Dimo Travel** trên Desktop để mở dashboard ở ch
 DIMO_LIVE=1 DIMO_INSTALL_AGENT=1 bash deploy/macos/install.sh
 DIMO_LIVE=1 bash deploy/macos/start.sh
 ```
+
+## Dành cho agent cài macOS
+
+Khi người dùng giao việc cài đặt, hãy thực hiện các bước dưới đây trên máy Mac của họ để bàn giao một shortcut đã kiểm tra.
+
+1. Dùng `uname -s` để xác nhận máy chạy lệnh trả về `Darwin`. Cài dưới tài khoản sẽ dùng DIMO và có phiên Desktop đang mở. Nếu đang ở runner hoặc máy khác, hãy báo rõ để người dùng biết cài đặt trên máy đích còn chờ.
+2. Kiểm tra Git, Node.js 24.14 trở lên thuộc dòng 24.x, npm và Google Chrome. Cài các phụ thuộc còn thiếu từ nguồn chính thức trong quyền hiện có. Với Codex, ưu tiên CLI hoặc bản đi kèm ứng dụng Codex đã có trên máy. Nếu thiếu, cài `@openai/codex` bằng npm khi tài khoản có quyền ghi. Dùng phiên Codex của người dùng hoặc để họ tự đăng nhập nếu cần. Gemini đang tạm khóa trên macOS.
+3. Clone repo vào thư mục sẽ giữ lâu dài, hoặc dùng bản clone đúng repo đã có. Dùng lệnh [cài macOS ở trên](#macos) để thiết lập kho thử nghiệm và tạo `~/Desktop/Dimo Travel.app`. Khi cài mới, bỏ các biến `DIMO_LIVE`, `DIMO_DATA_DIR`, `DIMO_SHORTCUT_DIR`, `DIMO_SKIP_SHORTCUT`, `DIMO_INSTALL_AGENT` và `DIMO_REGISTER_MCP` khỏi môi trường của lệnh để dùng đúng mặc định. Nếu đã có shortcut dùng kho thật hoặc trỏ sang bản cài khác, giữ shortcut và kho hiện có rồi xác định đúng bản cài trước khi thay đổi. Người dùng tự đăng nhập Zalo và Gmail khi chuyển sang dùng dữ liệu thật.
+4. Từ thư mục repo, xác nhận `node src/cli.mjs doctor` báo `integrity: "ok"` và chạy `DIMO_TEST_BROWSER=1 npm test`. Kiểm tra shortcut có tệp chạy và thông tin ứng dụng hợp lệ:
+
+   ```sh
+   test -x "$HOME/Desktop/Dimo Travel.app/Contents/MacOS/dimo-travel" &&
+     plutil -lint "$HOME/Desktop/Dimo Travel.app/Contents/Info.plist" &&
+     open "$HOME/Desktop/Dimo Travel.app"
+   ```
+
+   Xác nhận Chrome mở dashboard DIMO từ chính shortcut và màn **Kiểm tra hệ thống** tải được. Kiểm tra **Codex** báo sẵn sàng nếu đã đăng nhập, và **Gemini** hiện **Tạm khóa**. Việc cài thử chỉ cần kho mẫu, nên không cần đăng nhập Zalo hoặc Gmail để vượt qua bước này.
+5. Khi bộ test đạt và dashboard mở được, báo người dùng **“Đã cài và kiểm tra Dimo Travel. Bạn ra Desktop và bấm đúp Dimo Travel để mở.”** Kèm kết quả test và tình trạng Codex. Nếu còn lỗi hoặc cần đăng nhập, báo bước đã đạt và phần đang chờ. Giữ thư mục cài ở nguyên vị trí để shortcut tiếp tục hoạt động.
 
 ## Tùy chọn nâng cao
 
