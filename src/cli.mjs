@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
@@ -21,6 +22,7 @@ import { importSupplierMail,listSupplierMail } from './supplier-mail.mjs';
 import { runGmailScan } from './gmail-scan.mjs';
 import { excludedGroupKey } from './group-exclusions.mjs';
 import { createWorkBrowser, dashboardChromeProfile, desktopChromeExecutable, launchVisibleChrome, workChromeProfile } from './work-browser.mjs';
+import { createSharedChrome } from './shared-chrome.mjs';
 import { buildReport, renderReport, writeReport } from './reporting.mjs';
 import { codeStamp, json, localDate, parse, paths, project } from './runtime.mjs';
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
@@ -127,31 +129,46 @@ async function run() {
     return;
   }
   const dirs = paths(options.live ? 'live' : 'mock', options['data-dir']);
+  const sharedChrome = options.live && process.platform === 'darwin';
   const openMail=command==='mail' && action==='open';
   const checkMail=command==='mail' && action==='check';
+  const openZalo=command==='login' && sharedChrome;
   if(openMail || checkMail) live();
+  if(openZalo) confirmed();
   if (command === 'paths') { out(dirs); return; }
   if (command === 'dashboard') {
     const sessionFile = join(dirs.root, 'dashboard-session.json');
     let close = () => {};
-    const dashboard = await startDashboard(dirs, { sessionFile, onShutdown: () => close(),
-      ...(options.live ? { readQuota: readCodexRateLimits, weatherFetch: fetchOpenMeteo } : {}) });
+    // A previous dashboard can still be closing Chrome after its HTTP listener
+    // stops. Wait for it to release the profile before serving the new session.
+    const lock = sharedChrome ? new DatabaseSync(join(dirs.root, 'dashboard-lock.sqlite'), { timeout: 8000 }) : null;
+    let dashboard;
+    try {
+      lock?.exec('BEGIN EXCLUSIVE');
+      dashboard = await startDashboard(dirs, { sessionFile, onShutdown: () => close(),
+        sharedChrome: sharedChrome ? createSharedChrome(dirs) : null,
+        ...(options.live ? { readQuota: readCodexRateLimits, weatherFetch: fetchOpenMeteo } : {}) });
+    } catch (error) {
+      lock?.close();
+      throw error;
+    }
     process.stdout.write('DIMO local dashboard · ' + dashboard.url + '\n');
     close = () => {
       process.off('SIGINT', close);
       process.off('SIGTERM', close);
-      void dashboard.close();
+      void dashboard.close().finally(() => lock?.close());
     };
     process.on('SIGINT', close);
     process.on('SIGTERM', close);
     return;
   }
-  if (command === 'open' || openMail || checkMail) {
+  if (command === 'open' || openMail || checkMail || openZalo) {
     if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
     const sessionFile = join(dirs.root, 'dashboard-session.json');
     let session = await readHealthySession(sessionFile,options.live);
     // A dashboard left running from before an update keeps serving old data to the new page; replace it when idle.
-    if (session && session.health.build !== codeStamp() && !session.health.busy) {
+    const outdated = session && (session.health.build !== codeStamp() || (sharedChrome && !session.health.sharedChrome));
+    if (outdated && !session.health.busy) {
       const stopped = await fetch(session.origin + '/api/shutdown', { method: 'POST',
         headers: { Origin: session.origin, 'x-dimo-session': session.token, 'content-type': 'application/json' },
         body: JSON.stringify({ confirmed: true }), signal: AbortSignal.timeout(3000) }).then(reply => reply.ok).catch(() => false);
@@ -171,17 +188,21 @@ async function run() {
       if (!session) throw new Error('DASHBOARD_START_FAILED');
     }
     const target = session.origin + '/#session=' + session.token + '&preflight=1';
-    if (openMail || checkMail) {
-      const response = await fetch(session.origin + (checkMail ? '/api/preflight/gmail' : '/api/work-browser'), {
+    if (sharedChrome && !session.health.sharedChrome) throw new Error('DASHBOARD_BUSY');
+    if (openMail || checkMail || openZalo || sharedChrome) {
+      const route = checkMail ? '/api/preflight/gmail' : openMail ? '/api/work-browser'
+        : openZalo ? '/api/preflight/zalo-login' : '/api/dashboard-browser';
+      const response = await fetch(session.origin + route, {
         method: 'POST',
         headers: { Origin: session.origin, 'x-dimo-session': session.token, 'content-type': 'application/json' },
-        body: JSON.stringify(checkMail ? { confirmed: true } : { page: 'gmail' }),
+        body: JSON.stringify(openMail ? { page: 'gmail' } : { confirmed: true }),
         signal: AbortSignal.timeout(50000),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error ?? 'WORK_CHROME_UNAVAILABLE');
       if (checkMail) { out(result); if (!result.ok) process.exitCode = 1; return; }
-      out({ profile: workChromeProfile(dirs) });
+      if (openMail || openZalo) out({ profile: sharedChrome ? dirs.profile : workChromeProfile(dirs) });
+      else out({ opened: session.origin });
       return;
     }
     openDefaultBrowser(target, dirs);

@@ -155,7 +155,8 @@ async function serviceInstalled(mode, run) {
 }
 
 // Everything the machine needs before scanning. Each item: { id, label, ok, required, detail, install? }.
-export async function checkEnvironment(db, dirs, { chrome, selectors, env = process.env, run = runFile, platform = process.platform } = {}) {
+export async function checkEnvironment(db, dirs, { chrome, selectors, requireCollector = true,
+  env = process.env, run = runFile, platform = process.platform } = {}) {
   const items = [];
   const add = (id, label, ok, required, detail, install) => items.push({ id, label, ok, required, detail,
     ...(install && installCommand(install) ? { install, command: installCommand(install) } : {}) });
@@ -188,8 +189,10 @@ export async function checkEnvironment(db, dirs, { chrome, selectors, env = proc
   if (dirs.mode === 'live') {
     const service = await serviceInstalled(dirs.mode, run);
     const script = windows ? 'deploy\\windows\\install.ps1 -Live' : 'DIMO_LIVE=1 deploy/macos/install.sh';
-    add('service', 'Tác vụ quét nền Zalo', service, true, service ? 'Đã cài, tự chạy khi đăng nhập máy.'
-      : 'Chưa cài. Trong thư mục DIMO, chạy ' + script + '.');
+    const serviceDetail = service ? 'Đã cài, tự chạy khi đăng nhập máy.'
+      : requireCollector ? 'Chưa cài. Trong thư mục DIMO, chạy ' + script + '.'
+      : 'Chưa cài. Vẫn có thể kiểm tra phiên Zalo.';
+    add('service', 'Tác vụ quét nền Zalo', service, requireCollector, serviceDetail);
     add('selectors', 'Cấu hình Zalo Web', Boolean(selectors), true, selectors ? 'Đã có.' : 'Thiếu tệp cấu hình nhận diện Zalo Web.');
   }
   return items;

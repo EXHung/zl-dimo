@@ -70,11 +70,11 @@ export function defaultWebSelectors() {
   return webSelectors.parse(parse(readFileSync(new URL('../config/zalo-web.json', import.meta.url), 'utf8')));
 }
 
-export async function launchProfile(dirs, headless, { acceptDownloads = false } = {}) {
+export async function launchProfile(dirs, headless, { acceptDownloads = false, viewport } = {}) {
   privateDirectory(dirs.profile);
   try {
     return await chromium.launchPersistentContext(dirs.profile, {
-      channel: 'chrome', headless, acceptDownloads, timeout: 15000,
+      channel: 'chrome', headless, acceptDownloads, viewport, timeout: 15000,
     });
   } catch {
     throw fault('BROWSER_UNAVAILABLE');
@@ -87,6 +87,13 @@ async function loadHome(page) {
   } catch {
     throw fault(page.isClosed() ? 'BROWSER_CLOSED' : 'OFFLINE');
   }
+}
+
+export async function verifyZaloPage(dirs, accountId, page) {
+  const browser = new WebCollector(dirs, loadWebSelectors(dirs), accountId);
+  browser.page = page;
+  await loadHome(page);
+  await browser.ensureSession();
 }
 
 export async function interactiveLogin(dirs) {

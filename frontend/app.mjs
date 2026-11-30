@@ -2147,6 +2147,10 @@ preflightZaloLoginBtn.addEventListener('click', async () => {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ confirmed: true }),
     })).json();
+    if (result.pending) {
+      preflightCaption.textContent = 'Sau khi đăng nhập ở tab Zalo trong Chrome DIMO, quay lại đây và bấm Thử lại.';
+      return;
+    }
     // Logged in, but the background scan could not be switched back on: say so instead of re-checking at once.
     if (result.code === 'COLLECTOR_SERVICE_UNAVAILABLE') {
       preflightCaption.textContent = humanNotice(result.code);

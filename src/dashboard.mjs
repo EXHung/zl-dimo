@@ -18,6 +18,7 @@ import { listMailMessages, listSupplierMail, mailOffersByValidity, mailScanSnaps
   readSupplierMailFile } from './supplier-mail.mjs';
 import { createGmailScanManager, mailScanRequestSchema } from './gmail-scan.mjs';
 import { createWorkBrowser } from './work-browser.mjs';
+import { zaloUrl } from './web.mjs';
 import { buildDailyNotice } from './daily-notice.mjs';
 import { installableTool, openInstaller } from './tools.mjs';
 import { requestVisionRun, runVisionJob, visionState } from './vision-queue.mjs';
@@ -157,14 +158,15 @@ function data(db, dirs, params) {
 
 export async function startDashboard(dirs, { port = 0, listCodexModels = scanCodexModels, preflightCheck = checkPreflightStep,
   gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
-  visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null } = {}) {
+  visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null,
+  sharedChrome = null } = {}) {
   const build = codeStamp();
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
   if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
   // Use the existing SQLite schema as-is. Opening the dashboard does not run migrations.
   const db = new DatabaseSync(dirs.db, { timeout: 5000 });
-  const workBrowser = injectedWorkBrowser ?? createWorkBrowser(dirs);
+  const workBrowser = injectedWorkBrowser ?? createWorkBrowser(dirs, { sharedChrome });
   const gmailScanner = createGmailScanManager(db, dirs, workBrowser, gmailScanRunner ? { runner: gmailScanRunner } : {});
   const browserStatus = () => workBrowser.status?.() ?? { interactiveOpen: false, activeBackground: 0, queuedBackground: 0 };
   // The "Tiếp tục bằng Codex" pass runs in this process; Codex readiness is the same check as Kiểm tra hệ thống.
@@ -211,7 +213,14 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (received.length !== tokenBytes.length || !timingSafeEqual(received, tokenBytes) ||
         (request.headers.origin && request.headers.origin !== origin)) return fail(403, 'FORBIDDEN');
       if (request.method === 'GET' && url.pathname === '/api/health') {
-        return send(200, JSON.stringify({ ok: true, preflight: true, workBrowser: true, mailScan: true, pid: process.pid, build, busy: busy() }));
+        return send(200, JSON.stringify({ ok: true, preflight: true, workBrowser: true, mailScan: true,
+          sharedChrome: Boolean(sharedChrome), pid: process.pid, build, busy: busy() }));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dashboard-browser' && sharedChrome) {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
+        await sharedChrome.openTab('dashboard', origin + '/#session=' + token + '&preflight=1');
+        return send(200, JSON.stringify({ ok: true }));
       }
       // "open" stops an idle dashboard that runs older code, then starts the current one. A dashboard with a scan or
       // an AI pass in progress keeps running.
@@ -309,6 +318,10 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (request.method==='POST' && url.pathname==='/api/preflight/zalo-login') {
         if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
         z.strictObject({confirmed:z.literal(true)}).parse(await body(request));
+        if (sharedChrome) {
+          await sharedChrome.openTab('zalo', zaloUrl);
+          return send(200, JSON.stringify({ ok: true, pending: true }));
+        }
         return send(200,JSON.stringify(await launchZaloLogin(db,dirs)));
       }
       if (request.method === 'POST' && url.pathname === '/api/vision/continue') {
@@ -373,7 +386,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         const cancel=()=>{ if(!response.writableEnded) controller.abort(); };
         response.once('close',cancel);
         try {
-          const result=await preflightCheck(db,dirs,step,{signal:controller.signal,workBrowser});
+          const result=await preflightCheck(db,dirs,step,{signal:controller.signal,workBrowser,sharedChrome});
           if(response.writableEnded || controller.signal.aborted) return;
           return send(200,JSON.stringify(result));
         } catch(error) {
@@ -421,6 +434,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       await analysisTask?.catch(() => {});
       db.close();
       await workBrowser.close().catch(()=>{});
+      await sharedChrome?.close().catch(()=>{});
       if (error) reject(error);
       else resolve();
     })),

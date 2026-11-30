@@ -8,7 +8,7 @@ import { lockCollector, systemStatus } from './collector.mjs';
 import { queryCodexModels, queryGeminiModels, saveProviderModels, selectedAnalysisModel } from './codex-models.mjs';
 import { setSetting, setting } from './database.mjs';
 import { checkEnvironment, geminiLocked, geminiLockedMessage, installCommand, resolveTool } from './tools.mjs';
-import { interactiveLogin, loadWebSelectors, WebCollector } from './web.mjs';
+import { interactiveLogin, loadWebSelectors, verifyZaloPage, WebCollector } from './web.mjs';
 import { desktopChromeExecutable } from './work-browser.mjs';
 
 export const preflightStep = z.enum(['system', 'chrome', 'zalo', 'gmail', 'codex', 'gemini']);
@@ -65,7 +65,7 @@ async function checkChrome(db, dirs, signal) {
   };
 }
 
-function checkZalo(db, dirs) {
+async function checkZalo(db, dirs, { sharedChrome, signal }) {
   const status = systemStatus(db);
   const accountId = setting(db, 'account_id', null);
   if (!accountId) {
@@ -73,6 +73,19 @@ function checkZalo(db, dirs) {
       ok: false, step: 'zalo', code: 'LOGIN_REQUIRED', canLogin: true,
       message: 'Chưa thiết lập tài khoản Zalo trên máy này. Hãy đăng nhập Zalo rồi kiểm tra lại.',
     };
+  }
+  if (sharedChrome) {
+    try {
+      await sharedChrome.withTabs(async context => verifyZaloPage(dirs, accountId, await context.newPage()), signal);
+      return { ok: true, step: 'zalo', detail: 'Đã xác minh phiên Zalo trong Chrome DIMO.' };
+    } catch (error) {
+      if (signal?.aborted || error.message === 'PREFLIGHT_ABORTED') throw new Error('PREFLIGHT_ABORTED');
+      const code = Object.hasOwn(zaloSessionFaults, error.message) ? error.message : 'WEB_APP_NOT_READY';
+      const canLogin = code === 'LOGIN_REQUIRED' || code === 'ACCOUNT_MISMATCH';
+      return { ok: false, step: 'zalo', code, canLogin, message: canLogin
+        ? 'Mở tab Zalo trong Chrome DIMO và đăng nhập tài khoản đã cấu hình, rồi bấm Thử lại.'
+        : zaloSessionFaults[code] };
+    }
   }
   if (Object.hasOwn(zaloSessionFaults, status.browser_session)) {
     return {
@@ -95,10 +108,12 @@ function checkZalo(db, dirs) {
 }
 
 // First step: everything the machine needs, with an install button for what can be installed from a terminal.
-async function checkSystem(db, dirs, { environment = checkEnvironment } = {}) {
+async function checkSystem(db, dirs, { environment = checkEnvironment, sharedChrome } = {}) {
   let selectors = false;
   if (dirs.mode === 'live') { try { loadWebSelectors(dirs); selectors = true; } catch {} }
-  const items = await environment(db, dirs, { chrome: Boolean(desktopChromeExecutable()), selectors });
+  const items = await environment(db, dirs, {
+    chrome: Boolean(desktopChromeExecutable()), selectors, requireCollector: !sharedChrome,
+  });
   const blocking = items.filter(item => item.required && !item.ok);
   const optional = items.filter(item => !item.required && !item.ok);
   if (blocking.length) {
@@ -196,8 +211,19 @@ export async function checkPreflightStep(db, dirs, step, options = {}) {
     return { ok: false, step: parsed, demo: true, message: demoDetails[parsed] };
   }
   if (parsed === 'system') return checkSystem(db, dirs, options);
-  if (parsed === 'chrome') return checkChrome(db, dirs, options.signal);
-  if (parsed === 'zalo') return checkZalo(db, dirs);
+  if (parsed === 'chrome') {
+    if (options.sharedChrome) {
+      try {
+        await options.sharedChrome.ready();
+        return { ok: true, step: 'chrome', detail: 'Dashboard, Zalo và Gmail dùng chung hồ sơ Chrome của DIMO.' };
+      } catch {
+        return { ok: false, step: 'chrome', code: 'BROWSER_UNAVAILABLE',
+          message: 'Không mở được hồ sơ Chrome của DIMO. Hãy đóng phiên Chrome DIMO đang dùng hồ sơ này rồi thử lại.' };
+      }
+    }
+    return checkChrome(db, dirs, options.signal);
+  }
+  if (parsed === 'zalo') return checkZalo(db, dirs, options);
   if(parsed==='gmail') {
     const expected=setting(db,'mail_expected_account');
     if(!expected) return {ok:false,step:'gmail',code:'MAIL_ACCOUNT_REQUIRED',message:'DIMO chưa cấu hình hộp thư cần kiểm tra.'};
