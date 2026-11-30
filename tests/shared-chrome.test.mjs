@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { createSharedChrome } from '../src/shared-chrome.mjs';
+import { pathToFileURL } from 'node:url';
+import { paths } from '../src/runtime.mjs';
+import { createSharedChrome, profileHolder } from '../src/shared-chrome.mjs';
+import { launchProfile } from '../src/web.mjs';
 
 class Page extends EventEmitter {
   location = 'about:blank';
@@ -49,4 +56,112 @@ test('one persistent DIMO Chrome context reuses login and dashboard tabs and clo
   });
   assert.equal(taskPage.isClosed(), true);
   assert.ok(urls.every(([name]) => chrome.hasTab(name)));
+});
+
+
+// A dashboard that stopped abruptly (killed, or the Mac shut down) leaves its Chrome closing or a lock behind.
+test('the next dashboard waits for the old DIMO Chrome and says why it cannot open', async () => {
+  const context = () => Object.assign(new EventEmitter(), { pages: () => [], close: async () => {} });
+  const chromeFor = ({ holders, launch, releaseMs = 2000 }) => {
+    const seen = { launches: 0 };
+    const chrome = createSharedChrome({ profile: '/dimo/profile' }, {
+      holder: () => holders.length > 1 ? holders.shift() : holders[0],
+      launch: async (dirs, headless, options) => { seen.launches++; return launch(seen.launches, options); },
+      releaseMs, pollMs: 10,
+    });
+    return { chrome, seen };
+  };
+
+  let run = chromeFor({ holders: [4242, 4242, 4242, null], launch: () => context() });
+  await run.chrome.ready();
+  assert.equal(run.seen.launches, 1, 'waited for the old Chrome to close, then opened once');
+
+  run = chromeFor({ holders: [4242], launch: () => context(), releaseMs: 50 });
+  await assert.rejects(run.chrome.ready(), /BROWSER_PROFILE_IN_USE/);
+  assert.equal(run.seen.launches, 0, 'never starts a second Chrome on a profile another Chrome has open');
+  assert.equal(run.chrome.lastFailure().code, 'BROWSER_PROFILE_IN_USE');
+
+  run = chromeFor({ holders: [null], launch: attempt => {
+    if (attempt === 1) throw Object.assign(new Error('BROWSER_UNAVAILABLE'), { cause: new Error('Browser closed.') });
+    return context();
+  } });
+  await run.chrome.ready();
+  assert.equal(run.seen.launches, 2, 'one more try when the first start fails');
+  assert.equal(run.chrome.lastFailure(), null);
+
+  let timeouts = [];
+  run = chromeFor({ holders: [null], launch: (attempt, options) => {
+    timeouts.push(options.timeout);
+    const cause = Object.assign(new Error('browserType.launchPersistentContext: Timeout 45000ms exceeded.\n/Users/someone/Library/x'),
+      { name: 'TimeoutError' });
+    throw Object.assign(new Error('BROWSER_UNAVAILABLE'), { cause });
+  } });
+  await assert.rejects(run.chrome.ready(), /BROWSER_LAUNCH_TIMEOUT/);
+  assert.deepEqual(timeouts, [45000, 45000], 'a visible Chrome gets time for a slow first start');
+  assert.equal(run.chrome.lastFailure().detail, 'browserType.launchPersistentContext: Timeout 45000ms exceeded.');
+
+  run = chromeFor({ holders: [null], launch: () => {
+    throw Object.assign(new Error('BROWSER_UNAVAILABLE'), { cause: new Error('Failed to launch /Applications/Google Chrome.app/x at /Users/someone/y') });
+  } });
+  await assert.rejects(run.chrome.ready(), /BROWSER_UNAVAILABLE/);
+  assert.ok(!run.chrome.lastFailure().detail.includes('someone'), 'the reason carries no paths');
+});
+
+// Chrome's own lock on macOS: a symlink named SingletonLock that reads "host-pid".
+test('a live Chrome lock PID prevents a second launch and stale locks stay with the browser', {
+  skip: process.platform === 'win32' && 'Chrome on Windows frees the profile when it exits',
+}, () => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-lock-'));
+  try {
+    const profile = join(root, 'browser-profile');
+    mkdirSync(profile);
+    assert.equal(profileHolder(profile), null);
+    symlinkSync('synthetic-host-999999999', join(profile, 'SingletonLock'));
+    assert.equal(profileHolder(profile), null, 'the process that wrote the lock is gone');
+    assert.equal(readlinkSync(join(profile, 'SingletonLock')), 'synthetic-host-999999999');
+    rmSync(join(profile, 'SingletonLock'));
+    symlinkSync('synthetic-host-' + process.pid, join(profile, 'SingletonLock'));
+    assert.equal(readlinkSync(join(profile, 'SingletonLock')), 'synthetic-host-' + process.pid);
+    assert.equal(profileHolder(profile), process.pid, 'a live PID is treated as a possible profile holder');
+    assert.equal(profileHolder(profile, { platform: 'win32' }), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('after the dashboard holding DIMO Chrome is killed, the next dashboard opens the same profile', {
+  skip: process.env.DIMO_TEST_BROWSER !== '1' && 'Run with DIMO_TEST_BROWSER=1 and desktop Chrome installed',
+  timeout: 120000,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-shared-kill-'));
+  let chrome = null;
+  let holder = null;
+  try {
+    const dirs = paths('mock', root);
+    const headless = (profileDirs, _visible, options) => launchProfile(profileDirs, true, options);
+    // A dashboard process with its Chrome open, then killed without any chance to close Chrome.
+    const source = `
+      const { createSharedChrome } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), 'src', 'shared-chrome.mjs')).href)});
+      const { launchProfile } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), 'src', 'web.mjs')).href)});
+      const chrome = createSharedChrome(${JSON.stringify(dirs)}, { launch: (d, v, o) => launchProfile(d, true, o) });
+      await chrome.openTab('dashboard', 'about:blank');
+      await chrome.zaloPage();
+      console.log('ready');
+      setInterval(() => {}, 1000);`;
+    holder = spawn(process.execPath, ['--input-type=module', '-e', source], { stdio: ['ignore', 'pipe', 'inherit'] });
+    await new Promise((resolve, reject) => {
+      holder.stdout.on('data', data => { if (String(data).includes('ready')) resolve(); });
+      holder.once('exit', code => reject(new Error('the first dashboard exited with ' + code)));
+    });
+    holder.kill('SIGKILL');
+    chrome = createSharedChrome(dirs, { launch: headless });
+    await chrome.ready();
+    await chrome.openTab('dashboard', 'about:blank');
+    assert.ok(chrome.isOpen());
+    assert.equal(chrome.lastFailure(), null);
+  } finally {
+    holder?.kill('SIGKILL');
+    await chrome?.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+  }
 });

@@ -231,9 +231,12 @@ export async function checkPreflightStep(db, dirs, step, options = {}) {
       try {
         await options.sharedChrome.ready();
         return { ok: true, step: 'chrome', detail: 'Dashboard, Zalo và Gmail dùng chung hồ sơ Chrome của DIMO.' };
-      } catch {
-        return { ok: false, step: 'chrome', code: 'BROWSER_UNAVAILABLE',
-          message: 'Không mở được hồ sơ Chrome của DIMO. Hãy đóng phiên Chrome DIMO đang dùng hồ sơ này rồi thử lại.' };
+      } catch (error) {
+        const code = ['BROWSER_PROFILE_IN_USE', 'BROWSER_LAUNCH_TIMEOUT'].includes(error.message) ? error.message : 'BROWSER_UNAVAILABLE';
+        return { ok: false, step: 'chrome', code, message: {
+          BROWSER_PROFILE_IN_USE: 'Một cửa sổ Chrome DIMO cũ vẫn đang giữ hồ sơ này. Thoát hẳn Chrome đó (Cmd+Q) rồi bấm Thử lại.',
+          BROWSER_LAUNCH_TIMEOUT: 'Chrome DIMO khởi động quá lâu. Đợi máy rảnh hơn rồi bấm Thử lại.',
+        }[code] ?? 'Không mở được hồ sơ Chrome của DIMO. Kiểm tra Google Chrome đã cài, rồi bấm Thử lại.' };
       }
     }
     return checkChrome(db, dirs, options.signal);

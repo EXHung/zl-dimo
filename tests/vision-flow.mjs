@@ -87,6 +87,22 @@ function shortcutError(base) {
   } catch { return null; }
 }
 
+// macOS: the shortcut opens DIMO's own Chrome for the dashboard, Zalo and Gmail. Wait until it is open; if it never
+// opens, say why (the shortcut's error code and the dashboard's reason, which carries no paths).
+async function sharedChromeOpen(current, base) {
+  if (!mac) return null;
+  let health = null;
+  try {
+    return await until(async () => {
+      health = await fetch(current.origin + '/api/health', { headers: { 'x-dimo-session': current.token } })
+        .then(reply => reply.json()).catch(() => null);
+      return health?.chromeOpen === true;
+    }, { timeoutMs: 150000, everyMs: 1000, what: 'DIMO Chrome to open' });
+  } catch (error) {
+    throw new Error(`${error.message} (shortcut: ${shortcutError(base) ?? 'no error code'}; chrome: ${JSON.stringify(health?.chromeFailure ?? null)})`);
+  }
+}
+
 function visionJob(dataDir) {
   const out = spawnSync(process.execPath, ['-e', `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});
     const row=db.prepare("SELECT value FROM settings WHERE key='vision_job'").get();console.log(row?.value ?? 'null');`,
@@ -172,6 +188,7 @@ try {
   await step('open the shortcut and detect the CLIs', async () => {
     launch(shortcut);
     current = await session(dataDir);
+    const chrome = await sharedChromeOpen(current, base);
     browser = await chromium.launch({ channel: 'chrome' });
     page = await browser.newPage({ viewport: { width: 1366, height: 900 } });
     await page.goto(current.origin + '/#session=' + current.token + '&preflight=1');
@@ -185,7 +202,7 @@ try {
       assert.match(text, /Gemini \(lệnh agy\)\s*Tạm khóa trên macOS/u);
       assert.equal(await page.locator('[data-step="gemini"]').getAttribute('data-status'), 'locked');
     } else if (engine === 'gemini') assert.match(text, /Gemini \(lệnh agy\)\s*Đã cài/u);
-    return { pid: current.pid, gemini: await page.locator('[data-step="gemini"]').getAttribute('data-status') };
+    return { pid: current.pid, gemini: await page.locator('[data-step="gemini"]').getAttribute('data-status'), ...(mac ? { chrome } : {}) };
   });
   await step(engine === 'gemini' ? 'choose Gemini in the dashboard' : 'choose Codex in the dashboard', async () => {
     await page.getByRole('button', { name: 'Chỉ xem dữ liệu đã lưu' }).click();
@@ -270,6 +287,8 @@ try {
     launch(shortcut);
     try { current = await session(dataDir, previous); }
     catch (error) { throw new Error(`${error.message} (shortcut: ${shortcutError(base) ?? 'no error code'})`); }
+    // The Chrome of the killed dashboard has closed (checked above); the new dashboard opens DIMO's Chrome again.
+    const chromeAgain = await sharedChromeOpen(current, base);
     await page.goto(current.origin + '/#session=' + current.token);
     await page.getByText('Lượt Codex trước bị dừng giữa chừng.', { exact: false }).waitFor();
     await continueWithCodex();
@@ -277,7 +296,7 @@ try {
       const job = visionJob(dataDir);
       return job && job.id !== running.jobId ? job : null;
     }, { timeoutMs: 30000, everyMs: 500, what: 'resumed pass recorded' });
-    return { childProcesses: started.length, resumed: await completedPass(page, dataDir, resumed.id) };
+    return { childProcesses: started.length, ...(mac ? { chromeAgain } : {}), resumed: await completedPass(page, dataDir, resumed.id) };
   });
   await step('store check', () => {
     const output = execFileSync(process.execPath, [helper, 'check', base, engine], { encoding: 'utf8' });

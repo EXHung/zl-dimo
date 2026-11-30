@@ -36,8 +36,10 @@ const launcher = `#!/bin/bash
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 ${[nodeBin, cliPath, 'open', ...options].map(quote).join(' ')} >/dev/null 2>&1 || \\
-  osascript -e 'display alert "Dimo Travel" message "Không khởi chạy được Dimo Travel. Hãy kiểm tra lại cài đặt Node.js và kho dữ liệu."'
+  (osascript -e 'display alert "Dimo Travel" message "Không khởi chạy được Dimo Travel. Nếu một cửa sổ Chrome DIMO cũ còn mở, hãy thoát hẳn nó (Cmd+Q) rồi bấm lại. Nếu vẫn lỗi, kiểm tra cài đặt Node.js và kho dữ liệu."' >/dev/null 2>&1 &)
 `;
+// The alert runs on its own and the launcher ends at once. While an alert waited for a click, macOS kept the app
+// running, and a second click on the shortcut only brought it to the front instead of trying again.
 writeFileSync(join(appDir, 'Contents', 'Info.plist'), plist, { mode: 0o644 });
 const binPath = join(appDir, 'Contents', 'MacOS', 'dimo-travel');
 writeFileSync(binPath, launcher, { mode: 0o755 });

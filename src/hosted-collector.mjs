@@ -32,35 +32,36 @@ export function hostZaloScans(dirs, sharedChrome, { intervalMs = 120000, pollMs 
     },
   });
 
+  // The loop never ends the dashboard: a failure here only means trying again a little later.
   const done = (async () => {
-    const db = new DatabaseSync(dirs.db, { timeout: 5000 });
-    try {
-      while (!stop.signal.aborted) {
+    let db = null;
+    while (!stop.signal.aborted) {
+      let adapter = null;
+      try {
+        db ??= new DatabaseSync(dirs.db, { timeout: 5000 });
         const accountId = setting(db, 'account_id', dirs.mode === 'mock' ? 'synthetic' : null);
-        let adapter = null;
         if (accountId && sharedChrome.isOpen()) {
           try { web = open(accountId); adapter = serialized(web); } catch { web = null; }
         }
-        if (adapter) {
-          const chromeGone = new AbortController();
-          const watch = setInterval(() => { if (!sharedChrome.isOpen()) chromeGone.abort(); }, pollMs);
-          running = true;
-          try {
-            await collect(db, dirs, adapter, { intervalMs, background: () => setting(db, 'enabled', false),
-              signal: AbortSignal.any([stop.signal, chromeGone.signal]) });
-          } catch {
-            // Lock held by another collector, no account yet, or Chrome closed: try again shortly.
-          } finally {
-            clearInterval(watch);
-            running = false;
-            web = null;
-          }
+      } catch {}
+      if (adapter) {
+        const chromeGone = new AbortController();
+        const watch = setInterval(() => { if (!sharedChrome.isOpen()) chromeGone.abort(); }, pollMs);
+        running = true;
+        try {
+          await collect(db, dirs, adapter, { intervalMs, background: () => setting(db, 'enabled', false),
+            signal: AbortSignal.any([stop.signal, chromeGone.signal]) });
+        } catch {
+          // Lock held by another collector, no account yet, or Chrome closed: try again shortly.
+        } finally {
+          clearInterval(watch);
+          running = false;
+          web = null;
         }
-        await sleep(pollMs, undefined, { signal: stop.signal }).catch(() => {});
       }
-    } finally {
-      db.close();
+      await sleep(pollMs, undefined, { signal: stop.signal }).catch(() => {});
     }
+    try { db?.close(); } catch {}
   })();
 
   return {

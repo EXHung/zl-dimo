@@ -217,7 +217,9 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         (request.headers.origin && request.headers.origin !== origin)) return fail(403, 'FORBIDDEN');
       if (request.method === 'GET' && url.pathname === '/api/health') {
         return send(200, JSON.stringify({ ok: true, preflight: true, workBrowser: true, mailScan: true,
-          sharedChrome: Boolean(sharedChrome), pid: process.pid, build, busy: busy() }));
+          sharedChrome: Boolean(sharedChrome), pid: process.pid, build, busy: busy(),
+          // macOS: whether DIMO's Chrome is open, and why it last failed to open (a code and a line without paths).
+          ...(sharedChrome ? { chromeOpen: sharedChrome.isOpen(), chromeFailure: sharedChrome.lastFailure() } : {}) }));
       }
       if (request.method === 'POST' && url.pathname === '/api/dashboard-browser' && sharedChrome) {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');

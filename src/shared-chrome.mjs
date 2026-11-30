@@ -1,11 +1,29 @@
+import { readlinkSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { launchProfile, zaloUrl } from './web.mjs';
+
+// A live PID may still own the profile. Leave ambiguous or stale locks for Chrome itself to resolve atomically.
+export function profileHolder(profile, { platform = process.platform } = {}) {
+  if (platform === 'win32') return null;
+  let target;
+  try { target = readlinkSync(join(profile, 'SingletonLock')); } catch { return null; }
+  const pid = Number(String(target).split('-').at(-1));
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return null;
+  try { process.kill(pid, 0); } catch (error) { if (error.code === 'ESRCH') return null; }
+  return pid;
+}
+
+// The reason a launch failed, in words without paths, for Kiểm tra hệ thống and the acceptance report.
+const launchDetail = error => String(error?.cause?.message ?? error?.message ?? '').split('\n')[0]
+  .replace(/(?:[A-Za-z]:)?[\\/][^\s'"]*/gu, '<path>').slice(0, 200);
 
 // The live macOS dashboard owns one persistent Chrome context. The existing
 // Zalo profile is reused in place, including on a dashboard restart.
 // DIMO keeps one Zalo Web tab in it: sign-in, the session check and the scans all
 // use that tab, so Zalo Web never runs in two tabs of the same browser.
-export function createSharedChrome(dirs, { launch = launchProfile } = {}) {
+export function createSharedChrome(dirs, { launch = launchProfile, holder = profile => profileHolder(profile),
+  launchTimeoutMs = 45000, releaseMs = 20000, pollMs = 500 } = {}) {
   let opening = null;
   let context = null;
   let spare = null;
@@ -14,12 +32,40 @@ export function createSharedChrome(dirs, { launch = launchProfile } = {}) {
   const tabs = new Map();
   const targets = new WeakMap();
   const isOpen = page => Boolean(page && !page.isClosed());
+  let lastFailure = null;
+
+  // After an abrupt stop Chrome may still be closing. Wait for it, then let Chrome claim the profile itself.
+  async function launchShared() {
+    const started = Date.now();
+    let failure = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let holding = holder(dirs.profile);
+      while (holding && Date.now() - started < releaseMs) {
+        await delay(pollMs);
+        holding = holder(dirs.profile);
+      }
+      if (holding) {
+        failure = { code: 'BROWSER_PROFILE_IN_USE', detail: 'Another Chrome process still has the DIMO profile open.' };
+        break;
+      }
+      try {
+        return await launch(dirs, false, { acceptDownloads: true, viewport: null, timeout: launchTimeoutMs });
+      } catch (error) {
+        const timedOut = error?.cause?.name === 'TimeoutError' || error?.name === 'TimeoutError';
+        failure = { code: timedOut ? 'BROWSER_LAUNCH_TIMEOUT' : 'BROWSER_UNAVAILABLE', detail: launchDetail(error) };
+        if (attempt === 0) await delay(pollMs * 2);
+      }
+    }
+    lastFailure = { ...failure, at: new Date().toISOString() };
+    throw Object.assign(new Error(failure.code), { detail: failure.detail });
+  }
 
   async function ready() {
     if (closing) throw new Error('BROWSER_CLOSED');
     if (context) return context;
     opening ??= (async () => {
-      const browser = await launch(dirs, false, { acceptDownloads: true, viewport: null });
+      const browser = await launchShared();
+      lastFailure = null;
       context = browser;
       spare = browser.pages().find(page => page.url() === 'about:blank');
       browser.once('close', () => {
@@ -151,6 +197,7 @@ export function createSharedChrome(dirs, { launch = launchProfile } = {}) {
     zaloPage,
     withTabs,
     isOpen: () => Boolean(context) && !closing,
+    lastFailure: () => lastFailure,
     hasTab: name => isOpen(tabs.get(name)?.page),
     close: async () => {
       closing = true;

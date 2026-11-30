@@ -70,14 +70,15 @@ export function defaultWebSelectors() {
   return webSelectors.parse(parse(readFileSync(new URL('../config/zalo-web.json', import.meta.url), 'utf8')));
 }
 
-export async function launchProfile(dirs, headless, { acceptDownloads = false, viewport } = {}) {
+export async function launchProfile(dirs, headless, { acceptDownloads = false, viewport, timeout = 15000 } = {}) {
   privateDirectory(dirs.profile);
   try {
     return await chromium.launchPersistentContext(dirs.profile, {
-      channel: 'chrome', headless, acceptDownloads, viewport, timeout: 15000,
+      channel: 'chrome', headless, acceptDownloads, viewport, timeout,
     });
-  } catch {
-    throw fault('BROWSER_UNAVAILABLE');
+  } catch (error) {
+    // The code stays generic; the shared Chrome of the Mac dashboard reads the cause to say why.
+    throw Object.assign(fault('BROWSER_UNAVAILABLE'), { cause: error });
   }
 }
 

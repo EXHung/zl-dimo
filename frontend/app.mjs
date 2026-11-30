@@ -226,6 +226,8 @@ const notices = {
   WEB_APP_NOT_READY: 'Zalo Web chưa tải xong, hệ thống sẽ thử lại.',
   BROWSER_CLOSED: 'Cửa sổ trình duyệt nền đã bị đóng.',
   BROWSER_UNAVAILABLE: 'Không mở được trình duyệt Chrome của hệ thống.',
+  BROWSER_PROFILE_IN_USE: 'Một cửa sổ Chrome DIMO cũ vẫn đang giữ hồ sơ. Thoát hẳn Chrome đó (Cmd+Q) rồi bấm lại shortcut Dimo Travel.',
+  BROWSER_LAUNCH_TIMEOUT: 'Chrome DIMO khởi động quá lâu. Đợi máy rảnh hơn rồi thử lại.',
   GROUP_UNAVAILABLE: 'Zalo Web chưa tìm hoặc chưa mở được nhóm này.',
   GROUP_ID_MISMATCH: 'Khung chat đang mở không khớp đúng nhóm đã chọn.',
   GROUP_HISTORY_NOT_VISIBLE: 'Đã mở đúng nhóm nhưng Zalo Web chưa hiển thị tin nhắn.',

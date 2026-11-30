@@ -205,7 +205,7 @@ async function run() {
         method: 'POST',
         headers: { Origin: session.origin, 'x-dimo-session': session.token, 'content-type': 'application/json' },
         body: JSON.stringify(openMail ? { page: 'gmail' } : { confirmed: true }),
-        signal: AbortSignal.timeout(50000),
+        signal: AbortSignal.timeout(sharedChrome && !checkMail ? 150000 : 50000),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error ?? 'WORK_CHROME_UNAVAILABLE');
