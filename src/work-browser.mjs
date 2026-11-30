@@ -245,7 +245,7 @@ export function createWorkBrowser(dirs, { sharedChrome = null } = {}) {
     const target = new URL(url);
     if (target.origin !== 'https://mail.google.com' || target.username || target.password) throw new Error('INVALID_ARGUMENTS');
     if (activeBackground > 0 || queuedBackground > 0) throw new Error('WORK_BROWSER_SCAN_BUSY');
-    if (sharedChrome) await sharedChrome.openTab('gmail', target.href);
+    if (sharedChrome) await sharedChrome.openTab('gmail', target.href, { force: true });
     else launchVisibleChrome(workChromeProfile(dirs), target.href);
     return { ok: true };
   }

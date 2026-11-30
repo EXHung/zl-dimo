@@ -89,16 +89,35 @@ test('the next dashboard waits for the old DIMO Chrome and says why it cannot op
   assert.equal(run.seen.launches, 2, 'one more try when the first start fails');
   assert.equal(run.chrome.lastFailure(), null);
 
-  let timeouts = [];
-  run = chromeFor({ holders: [null], launch: (attempt, options) => {
-    timeouts.push(options.timeout);
-    const cause = Object.assign(new Error('browserType.launchPersistentContext: Timeout 45000ms exceeded.\n/Users/someone/Library/x'),
-      { name: 'TimeoutError' });
-    throw Object.assign(new Error('BROWSER_UNAVAILABLE'), { cause });
-  } });
+  const timedOut = () => Object.assign(new Error('BROWSER_UNAVAILABLE'), { cause: Object.assign(new Error([
+    'browserType.launchPersistentContext: Timeout 45000ms exceeded.',
+    'Call log:',
+    '  - <launching> /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/someone/Library/p about:blank',
+    '  - [pid=4321][err] [1130/123456.789:ERROR:gpu_init.cc(526)] Passthrough is not supported, GL is disabled',
+  ].join('\n')), { name: 'TimeoutError' }) });
+  const calls = [];
+  run = chromeFor({ holders: [null], launch: (attempt, options) => { calls.push([options.timeout, options.args ?? []]); throw timedOut(); } });
   await assert.rejects(run.chrome.ready(), /BROWSER_LAUNCH_TIMEOUT/);
-  assert.deepEqual(timeouts, [45000, 45000], 'a visible Chrome gets time for a slow first start');
-  assert.equal(run.chrome.lastFailure().detail, 'browserType.launchPersistentContext: Timeout 45000ms exceeded.');
+  assert.deepEqual(calls, [[45000, []], [45000, ['--disable-gpu']]], 'a slow visible Chrome is tried again without the GPU');
+  const failure = run.chrome.lastFailure();
+  assert.equal(failure.detail, 'browserType.launchPersistentContext: Timeout 45000ms exceeded.');
+  assert.equal(failure.tries, 2);
+  assert.ok(failure.log.some(line => line.includes('[1130/123456.789:ERROR:gpu_init.cc(526)] Passthrough is not supported')),
+    'what Chrome printed while starting is kept');
+  assert.ok(!JSON.stringify(failure).includes('someone'), 'the reason carries no paths');
+  // Work in the background gets the same answer at once for a while; the shortcut tries again.
+  await assert.rejects(run.chrome.ready(), /BROWSER_LAUNCH_TIMEOUT/);
+  assert.equal(calls.length, 2, 'no new slow start for a background check right after a failure');
+  await assert.rejects(run.chrome.openTab('dashboard', 'about:blank', { force: true }), /BROWSER_LAUNCH_TIMEOUT/);
+  assert.equal(calls.length, 4, 'the shortcut tries again');
+
+  run = chromeFor({ holders: [null], launch: (attempt, options) => {
+    if (!options.args) throw timedOut();
+    return context();
+  } });
+  await run.chrome.ready();
+  assert.equal(run.chrome.mode(), 'gpu-disabled', 'the dashboard says the Chrome draws without the GPU');
+  assert.equal(run.chrome.lastFailure(), null);
 
   run = chromeFor({ holders: [null], launch: () => {
     throw Object.assign(new Error('BROWSER_UNAVAILABLE'), { cause: new Error('Failed to launch /Applications/Google Chrome.app/x at /Users/someone/y') });

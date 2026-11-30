@@ -87,20 +87,52 @@ function shortcutError(base) {
   } catch { return null; }
 }
 
-// macOS: the shortcut opens DIMO's own Chrome for the dashboard, Zalo and Gmail. Wait until it is open; if it never
-// opens, say why (the shortcut's error code and the dashboard's reason, which carries no paths).
+// What this runner allows by itself: a visible Chrome on a fresh profile started from this process, not through the
+// shortcut, first as DIMO starts it and then without the GPU. It tells a runner that cannot show a visible Chrome
+// apart from a fault in the way DIMO starts its Chrome.
+async function visibleChromeProbe(base) {
+  const result = {};
+  for (const [name, args] of [['standard', []], ['gpu-disabled', ['--disable-gpu']]]) {
+    const dir = join(base, 'visible-chrome-probe-' + name);
+    const started = Date.now();
+    let context = null;
+    try {
+      context = await chromium.launchPersistentContext(dir, { channel: 'chrome', headless: false, viewport: null, timeout: 45000,
+        ...(args.length ? { args } : {}) });
+      result[name] = { ok: true, seconds: Math.round((Date.now() - started) / 1000) };
+    } catch (error) {
+      result[name] = { ok: false, seconds: Math.round((Date.now() - started) / 1000), error: String(error.message).split('\n')[0].slice(0, 200) };
+    } finally {
+      await context?.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+    if (result[name].ok) break;
+  }
+  return result;
+}
+
+// macOS: the shortcut opens DIMO's own Chrome for the dashboard, Zalo and Gmail. Wait until it is open or has failed.
+// When it failed, the dashboard's reason (code, Chrome's own log, no paths) goes to the report, and a visible Chrome
+// is tried directly on this runner. If the runner opens one, DIMO is at fault and the step fails. If it cannot, the
+// check is recorded as not possible here and the Codex flow goes on; a real Mac covers the visible Chrome.
 async function sharedChromeOpen(current, base) {
   if (!mac) return null;
   let health = null;
-  try {
-    return await until(async () => {
-      health = await fetch(current.origin + '/api/health', { headers: { 'x-dimo-session': current.token } })
-        .then(reply => reply.json()).catch(() => null);
-      return health?.chromeOpen === true;
-    }, { timeoutMs: 150000, everyMs: 1000, what: 'DIMO Chrome to open' });
-  } catch (error) {
-    throw new Error(`${error.message} (shortcut: ${shortcutError(base) ?? 'no error code'}; chrome: ${JSON.stringify(health?.chromeFailure ?? null)})`);
+  await until(async () => {
+    health = await fetch(current.origin + '/api/health', { headers: { 'x-dimo-session': current.token } })
+      .then(reply => reply.json()).catch(() => null);
+    return health?.chromeOpen === true || (health && !health.chromeOpening && health.chromeFailure) ? true : null;
+  }, { timeoutMs: 150000, everyMs: 1000, what: 'DIMO Chrome to open' }).catch(() => null);
+  if (health?.chromeOpen) return { open: true, mode: health.chromeMode };
+  report.chrome ??= {};
+  report.chrome.failures = [...(report.chrome.failures ?? []), { shortcut: shortcutError(base), ...(health?.chromeFailure ?? { opening: !!health?.chromeOpening }) }];
+  report.chrome.probe ??= await visibleChromeProbe(base);
+  const failure = JSON.stringify(report.chrome.failures.at(-1)).slice(0, 400);
+  if (Object.values(report.chrome.probe).some(item => item.ok)) {
+    throw new Error('DIMO Chrome did not open although this runner opens a visible Chrome: ' + failure);
   }
+  console.log('NOTE this runner cannot open a visible Chrome; DIMO Chrome is left to the real Mac check', JSON.stringify(report.chrome.probe));
+  return { skipped: 'runner cannot open a visible Chrome', probe: report.chrome.probe };
 }
 
 function visionJob(dataDir) {

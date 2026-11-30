@@ -14,16 +14,23 @@ export function profileHolder(profile, { platform = process.platform } = {}) {
   return pid;
 }
 
-// The reason a launch failed, in words without paths, for Kiểm tra hệ thống and the acceptance report.
-const launchDetail = error => String(error?.cause?.message ?? error?.message ?? '').split('\n')[0]
-  .replace(/(?:[A-Za-z]:)?[\\/][^\s'"]*/gu, '<path>').slice(0, 200);
+// The reason a launch failed, in words without paths, for Kiểm tra hệ thống and the acceptance report: the first line
+// of the error, and the last lines of Playwright's call log, which carry what Chrome itself printed while starting.
+// A path starts a word (or follows = or a quote) and has at least one folder; Chrome's "[1130/1234.5:ERROR:…]" stays.
+const withoutPaths = line => line.replace(/(?<=^|[\s='"(])(?:[A-Za-z]:)?[\\/](?:[^\s'"\\/]+[\\/])+[^\s'"]*/gu, '<path>');
+const launchDetail = error => withoutPaths(String(error?.cause?.message ?? error?.message ?? '').split('\n')[0]).slice(0, 200);
+const launchLog = error => String(error?.cause?.message ?? '').split('\n').slice(1).map(line => line.trim())
+  .filter(line => line && !/^=+/u.test(line)).slice(-12).map(line => withoutPaths(line).slice(0, 160));
+// Chrome in a virtual Mac without graphics acceleration can hang while it opens its first window. When a visible
+// Chrome does not start in time, the second try draws without the GPU; a Mac where the first try works never needs it.
+const withoutGpu = ['--disable-gpu'];
 
 // The live macOS dashboard owns one persistent Chrome context. The existing
 // Zalo profile is reused in place, including on a dashboard restart.
 // DIMO keeps one Zalo Web tab in it: sign-in, the session check and the scans all
 // use that tab, so Zalo Web never runs in two tabs of the same browser.
 export function createSharedChrome(dirs, { launch = launchProfile, holder = profile => profileHolder(profile),
-  launchTimeoutMs = 45000, releaseMs = 20000, pollMs = 500 } = {}) {
+  launchTimeoutMs = 45000, releaseMs = 20000, pollMs = 500, cooldownMs = 180000 } = {}) {
   let opening = null;
   let context = null;
   let spare = null;
@@ -33,11 +40,13 @@ export function createSharedChrome(dirs, { launch = launchProfile, holder = prof
   const targets = new WeakMap();
   const isOpen = page => Boolean(page && !page.isClosed());
   let lastFailure = null;
+  let mode = null;
 
   // After an abrupt stop Chrome may still be closing. Wait for it, then let Chrome claim the profile itself.
   async function launchShared() {
     const started = Date.now();
     let failure = null;
+    let args = [];
     for (let attempt = 0; attempt < 2; attempt++) {
       let holding = holder(dirs.profile);
       while (holding && Date.now() - started < releaseMs) {
@@ -49,10 +58,15 @@ export function createSharedChrome(dirs, { launch = launchProfile, holder = prof
         break;
       }
       try {
-        return await launch(dirs, false, { acceptDownloads: true, viewport: null, timeout: launchTimeoutMs });
+        const browser = await launch(dirs, false, { acceptDownloads: true, viewport: null, timeout: launchTimeoutMs,
+          ...(args.length ? { args } : {}) });
+        mode = args.length ? 'gpu-disabled' : 'standard';
+        return browser;
       } catch (error) {
         const timedOut = error?.cause?.name === 'TimeoutError' || error?.name === 'TimeoutError';
-        failure = { code: timedOut ? 'BROWSER_LAUNCH_TIMEOUT' : 'BROWSER_UNAVAILABLE', detail: launchDetail(error) };
+        failure = { code: timedOut ? 'BROWSER_LAUNCH_TIMEOUT' : 'BROWSER_UNAVAILABLE', detail: launchDetail(error),
+          log: launchLog(error), tries: attempt + 1 };
+        if (timedOut) args = withoutGpu;
         if (attempt === 0) await delay(pollMs * 2);
       }
     }
@@ -60,9 +74,15 @@ export function createSharedChrome(dirs, { launch = launchProfile, holder = prof
     throw Object.assign(new Error(failure.code), { detail: failure.detail });
   }
 
-  async function ready() {
+  // After Chrome failed to open, work in the background (Kiểm tra hệ thống, a Gmail check) reports that at once for a
+  // few minutes instead of waiting for another slow start; what the user asks for (the shortcut, Mở đăng nhập Zalo,
+  // Mở Gmail DIMO) passes force and tries again.
+  async function ready({ force = false } = {}) {
     if (closing) throw new Error('BROWSER_CLOSED');
     if (context) return context;
+    if (!force && !opening && lastFailure && Date.now() - Date.parse(lastFailure.at) < cooldownMs) {
+      throw Object.assign(new Error(lastFailure.code), { detail: lastFailure.detail });
+    }
     opening ??= (async () => {
       const browser = await launchShared();
       lastFailure = null;
@@ -134,9 +154,9 @@ export function createSharedChrome(dirs, { launch = launchProfile, holder = prof
     return next;
   }
 
-  function openTab(name, url) {
+  function openTab(name, url, { force = false } = {}) {
     return serialized(async () => {
-      const browser = await ready();
+      const browser = await ready({ force });
       const previous = tabs.get(name);
       let page = previous?.page;
       if (!isOpen(page)) {
@@ -198,6 +218,8 @@ export function createSharedChrome(dirs, { launch = launchProfile, holder = prof
     withTabs,
     isOpen: () => Boolean(context) && !closing,
     lastFailure: () => lastFailure,
+    isOpening: () => Boolean(opening),
+    mode: () => mode,
     hasTab: name => isOpen(tabs.get(name)?.page),
     close: async () => {
       closing = true;

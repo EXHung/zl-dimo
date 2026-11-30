@@ -70,11 +70,11 @@ export function defaultWebSelectors() {
   return webSelectors.parse(parse(readFileSync(new URL('../config/zalo-web.json', import.meta.url), 'utf8')));
 }
 
-export async function launchProfile(dirs, headless, { acceptDownloads = false, viewport, timeout = 15000 } = {}) {
+export async function launchProfile(dirs, headless, { acceptDownloads = false, viewport, timeout = 15000, args } = {}) {
   privateDirectory(dirs.profile);
   try {
     return await chromium.launchPersistentContext(dirs.profile, {
-      channel: 'chrome', headless, acceptDownloads, viewport, timeout,
+      channel: 'chrome', headless, acceptDownloads, viewport, timeout, ...(args?.length ? { args } : {}),
     });
   } catch (error) {
     // The code stays generic; the shared Chrome of the Mac dashboard reads the cause to say why.

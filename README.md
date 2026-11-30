@@ -86,6 +86,7 @@ Tại **Thao tác**, **Quét nhóm** đọc danh sách hội thoại và mở h�
 - Tab Zalo mở phía sau để không che dashboard. Đừng mở thêm tab Zalo Web khác trong Chrome DIMO.
 - Nếu thoát Chrome DIMO, lượt quét dừng và chờ. DIMO không tự mở lại Chrome; bấm shortcut **Dimo Travel** để mở lại.
 - Nếu dashboard bị tắt đột ngột, lần bấm shortcut sau chờ Chrome DIMO cũ đóng hẳn tối đa 20 giây rồi để Chrome mở lại hồ sơ. Nếu vẫn có tiến trình có thể giữ hồ sơ, DIMO báo `BROWSER_PROFILE_IN_USE`. Thoát hẳn Chrome DIMO (Cmd+Q) rồi bấm lại.
+- Nếu Chrome DIMO khởi động quá 45 giây, DIMO thử lại một lần với GPU tắt (gặp ở máy Mac ảo không tăng tốc đồ họa). Nếu vẫn không mở được, Kiểm tra hệ thống báo `BROWSER_LAUNCH_TIMEOUT`; trong 3 phút sau đó các bước chạy ngầm báo ngay lỗi này thay vì chờ, còn bấm shortcut thì luôn thử lại.
 - Khi shortcut không mở được, hộp báo lỗi không chặn lần bấm tiếp theo. Shortcut tạo trước bản này cần tạo lại bằng `DIMO_LIVE=1 bash deploy/macos/create-shortcut.sh` để có thay đổi đó.
 
 **Quét người** nằm cạnh Quét nhóm. Nút này chỉ đọc danh sách hội thoại để tìm các cuộc trò chuyện 1–1, không mở hay đọc tin nhắn, rồi mở hộp chọn. Tick người cần theo dõi và bấm **Thêm vào theo dõi**.

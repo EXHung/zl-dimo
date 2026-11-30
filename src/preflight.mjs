@@ -234,8 +234,8 @@ export async function checkPreflightStep(db, dirs, step, options = {}) {
       } catch (error) {
         const code = ['BROWSER_PROFILE_IN_USE', 'BROWSER_LAUNCH_TIMEOUT'].includes(error.message) ? error.message : 'BROWSER_UNAVAILABLE';
         return { ok: false, step: 'chrome', code, message: {
-          BROWSER_PROFILE_IN_USE: 'Một cửa sổ Chrome DIMO cũ vẫn đang giữ hồ sơ này. Thoát hẳn Chrome đó (Cmd+Q) rồi bấm Thử lại.',
-          BROWSER_LAUNCH_TIMEOUT: 'Chrome DIMO khởi động quá lâu. Đợi máy rảnh hơn rồi bấm Thử lại.',
+          BROWSER_PROFILE_IN_USE: 'Một cửa sổ Chrome DIMO cũ vẫn đang giữ hồ sơ này. Thoát hẳn Chrome đó (Cmd+Q) rồi bấm lại shortcut Dimo Travel.',
+          BROWSER_LAUNCH_TIMEOUT: 'Chrome DIMO khởi động quá lâu. Đợi máy rảnh hơn rồi bấm lại shortcut Dimo Travel.',
         }[code] ?? 'Không mở được hồ sơ Chrome của DIMO. Kiểm tra Google Chrome đã cài, rồi bấm Thử lại.' };
       }
     }

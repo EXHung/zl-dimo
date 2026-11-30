@@ -219,12 +219,13 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         return send(200, JSON.stringify({ ok: true, preflight: true, workBrowser: true, mailScan: true,
           sharedChrome: Boolean(sharedChrome), pid: process.pid, build, busy: busy(),
           // macOS: whether DIMO's Chrome is open, and why it last failed to open (a code and a line without paths).
-          ...(sharedChrome ? { chromeOpen: sharedChrome.isOpen(), chromeFailure: sharedChrome.lastFailure() } : {}) }));
+          ...(sharedChrome ? { chromeOpen: sharedChrome.isOpen(), chromeOpening: sharedChrome.isOpening(),
+            chromeMode: sharedChrome.mode(), chromeFailure: sharedChrome.lastFailure() } : {}) }));
       }
       if (request.method === 'POST' && url.pathname === '/api/dashboard-browser' && sharedChrome) {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
-        await sharedChrome.openTab('dashboard', origin + '/#session=' + token + '&preflight=1');
+        await sharedChrome.openTab('dashboard', origin + '/#session=' + token + '&preflight=1', { force: true });
         return send(200, JSON.stringify({ ok: true }));
       }
       // "open" stops an idle dashboard that runs older code, then starts the current one. A dashboard with a scan or
@@ -324,7 +325,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
         z.strictObject({confirmed:z.literal(true)}).parse(await body(request));
         if (sharedChrome) {
-          await sharedChrome.openTab('zalo', zaloUrl);
+          await sharedChrome.openTab('zalo', zaloUrl, { force: true });
           return send(200, JSON.stringify({ ok: true, pending: true }));
         }
         return send(200,JSON.stringify(await launchZaloLogin(db,dirs)));
