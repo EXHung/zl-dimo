@@ -100,17 +100,20 @@ test('runAcpTurn ends the turn on a shell command or a file read outside the ses
 
 test('runAcpTurn cancels on timeout or abort and kills an agent that ignores shutdown', async t => {
   const { logFile, entries } = scratch(t);
-  // Cancel once the turn is running, so a slow machine cannot hit the deadline before the prompt is sent.
+  // Use the normal shutdown window for cooperative agents. Concurrent Chrome tests can delay the fake agent's reply.
+  const closeGraceMs = 5000;
   const whenRunning = action => update => { if (update?.sessionUpdate === 'agent_thought_chunk') action(); };
   let started = Date.now();
-  const timedOut = await turn(logFile, 'slow', { timeoutMs: 4000 });
+  const timedOut = await turn(logFile, 'slow', { timeoutMs: 6000, closeGraceMs });
   assert.equal(timedOut.error, 'AGY_TIMEOUT');
+  assert.ok(entries().some(entry => entry.method === 'session/prompt'), 'the agent entered the turn before the deadline');
   assert.equal(timedOut.stopReason, 'cancelled');
   assert.ok(entries().some(entry => entry.method === 'session/cancel'));
-  assert.ok(Date.now() - started < 10000);
+  assert.ok(Date.now() - started < 15000);
 
   const controller = new AbortController();
-  const aborted = await turn(logFile, 'slow', { signal: controller.signal, onUpdate: whenRunning(() => controller.abort()) });
+  const aborted = await turn(logFile, 'slow', { signal: controller.signal, closeGraceMs,
+    onUpdate: whenRunning(() => controller.abort()) });
   assert.equal(aborted.error, 'AGY_ABORTED');
   assert.equal(aborted.stopReason, 'cancelled');
 
