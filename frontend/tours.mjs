@@ -39,7 +39,7 @@ export const tours = {
       {
         target: 'zalo-scan', view: 'operations',
         title: 'Quét Zalo theo yêu cầu',
-        text: 'Quét nhóm để tìm nhóm mới cần theo dõi, Quét tin tiếp để lấy tin từ lần quét trước. Khi đang quét, thẻ hoạt hình cho biết đã qua bao nhiêu nhóm. Quét nền vẫn tự chạy định kỳ cho các nhóm đang theo dõi.',
+        text: 'Quét nhóm để tìm nhóm mới cần theo dõi, Quét người để chọn cuộc trò chuyện 1–1 cần theo dõi, Quét tin tiếp để lấy tin từ lần quét trước của từng nhóm và liên hệ. Khi đang quét, thẻ hoạt hình cho biết đã qua bao nhiêu nhóm. Quét nền vẫn tự chạy định kỳ cho các nhóm đang theo dõi.',
       },
       {
         target: 'ai-analysis', view: 'operations', since: 2,

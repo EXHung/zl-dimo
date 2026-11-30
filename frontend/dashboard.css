@@ -106,6 +106,7 @@ h3 { font-size: 1rem; line-height: 1.35; font-weight: 700; }
 .badge.warning, .notice.warning { background: var(--status-warning); }
 .badge.error, .notice.error { background: var(--status-error); }
 .badge.info { background: var(--status-info); }
+.badge.contact { background: #F3E3F7; }
 .overview { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: var(--space-md); margin-bottom: var(--space-xl); }
 .stat { display: grid; align-content: start; gap: 2px; min-width: 0; padding: var(--space-md) var(--space-lg); background: var(--bg-card); border: var(--border-width) solid; border-radius: var(--radius-md); }
 .stat strong { font-weight: 700; font-size: 1.65rem; line-height: 1.1; }

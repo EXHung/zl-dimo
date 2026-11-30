@@ -46,7 +46,11 @@ const escape = value => String(value ?? '—').replace(/[&<>"']/g, c => ({
 const day = value => value ? value.split('-').reverse().join('/') : '—';
 const at = value => value && Number.isFinite(Date.parse(value)) ? dateFmt.format(new Date(value)) : '—';
 const normalized = value => String(value ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('đ','d');
-const groupName = id => state.overview?.groups.find(group => group.id === id)?.name ?? '—';
+// A 1–1 chat with a person shows as "Liên hệ · name" wherever a source conversation is named.
+const sourceName = id => {
+  const group = state.overview?.groups.find(item => item.id === id);
+  return group ? (group.kind === 'contact' ? 'Liên hệ · ' : '') + group.name : '—';
+};
 const statusLabels = {
   active: ['Còn hiệu lực','success'], expired: ['Hết hạn','warning'], paused: ['Tạm dừng','warning'],
   running: ['Đang chạy','success'], retrying: ['Đang thử kết nối','warning'], connecting: ['Đang kết nối','info'],
@@ -148,7 +152,7 @@ function sourceDetail({ versions, sources }) {
     (rateRows ? table(['Hạng phòng', 'Áp dụng', 'Lưu trú', 'Giá'], rateRows, 'offer-table') : '') +
     (conditions.length ? '<dl class="offer-conditions">' + conditions.map(([label, value]) => fact(label, emphasize(value))).join('') + '</dl>' : '') : '';
   const excerpts = sources.map(source => '<div class="entry"><div class="entry-top"><strong>' +
-    escape(groupName(source.group_id)) + '</strong><time>' + escape(at(source.sent_at)) +
+    escape(sourceName(source.group_id)) + '</strong><time>' + escape(at(source.sent_at)) +
     '</time></div><p class="quote">' + emphasize(source.excerpt) + '</p></div>').join('');
   return '<div class="panel-body offer-detail">' + overview +
     '<details class="source-section"><summary>Trích đoạn tin Zalo (' + sources.length + ')</summary>' +
@@ -275,7 +279,8 @@ const humanNotice = (code, fallback = 'Có sự cố tạm thời khi đồng b�
 const displayError = error => humanNotice(error?.message,
   'Không tải được dữ liệu hoặc không thể áp dụng thao tác. Hãy làm mới rồi thử lại.');
 
-const scanKinds={catalog:'Quét nhóm',next:'Quét tin tiếp',history:'Quét tin tất cả',saved:'Quét tin nhóm đã lưu',retry:'Quét lại nhóm lỗi'};
+const scanKinds={catalog:'Quét nhóm',contacts:'Quét người',next:'Quét tin tiếp',history:'Quét tin tất cả',saved:'Quét tin nhóm đã lưu',retry:'Quét lại nhóm lỗi'};
+const listScan=kind=>kind==='catalog' || kind==='contacts';
 const scanLabels={queued:'Đã xếp hàng',running:'Đang quét',analyzing:'Đang phân tích bằng AI',done:'Đã xong',failed:'Lượt quét bị gián đoạn'};
 const scanActive=job=>['queued','running','analyzing'].includes(job?.status);
 const analysisLabels={approval_required:'Đã lưu tin cục bộ. Codex đang chờ quyền phân tích dữ liệu đối tác.',
@@ -294,9 +299,9 @@ function scanSummary(job,aiReady) {
   const successful=Math.max(0,job.done-job.partial-remaining);
   const label=analysisCut(job) ? 'Đã quét xong, phân tích bị gián đoạn' :
     job.status==='done' && (remaining || job.partial) ? 'Kết thúc, còn nhóm chưa quét đủ' : scanLabels[job.status];
-  const counts=job.kind==='catalog' ? (job.status==='done' ? ' · ' + job.groups + ' nhóm chưa theo dõi' : '') :
-    ' · Đã thử ' + job.done + '/' + job.groups + ' nhóm · ' + successful + ' nhóm quét thành công · ' + job.saved + ' bản ghi mới hoặc đổi' +
-    (job.partial ? ' · ' + job.partial + ' nhóm quét một phần' : '') + (job.errors.length ? ' · ' + job.errors.length + ' nhóm lỗi' : '');
+  const counts=listScan(job.kind) ? (job.status==='done' ? ' · ' + job.groups + (job.kind==='contacts' ? ' liên hệ' : ' nhóm') + ' chưa theo dõi' : '') :
+    ' · Đã thử ' + job.done + '/' + job.groups + ' hội thoại · ' + successful + ' hội thoại quét thành công · ' + job.saved + ' bản ghi mới hoặc đổi' +
+    (job.partial ? ' · ' + job.partial + ' hội thoại quét một phần' : '') + (job.errors.length ? ' · ' + job.errors.length + ' hội thoại lỗi' : '');
   const analysis=job.analysis==='processed' && (remaining || job.partial) ?
     'Codex đã xử lý tin có sẵn trong hàng đợi. Các nhóm chưa quét đủ cần được kiểm tra riêng.' : job.analysis==='approval_required' && aiReady ?
     'Đã lưu quyền phân tích. Codex sẽ dùng quyền này trong lượt quét tin tiếp theo.' : analysisLabels[job.analysis];
@@ -704,12 +709,23 @@ async function startVision() {
   await refresh();
 }
 
+// The list a Quét nhóm or Quét người pass found. Two people with the same display name are told apart by the end of
+// their conversation id, which is what DIMO tracks them by.
 function showCatalog(catalog) {
   if(!catalog || scanDialog.open) return;
   selectedCatalog=catalog.id;
+  const people=catalog.kind==='contact';
+  const names=new Map();
+  for(const row of catalog.rows) names.set(row.name,(names.get(row.name) ?? 0)+1);
+  byId('scan-groups-title').textContent=people ? 'Liên hệ chưa theo dõi' : 'Nhóm chưa theo dõi';
+  byId('scan-groups-intro').textContent=people
+    ? 'Chọn cuộc trò chuyện 1–1 cho phép DIMO mở và đọc khi bạn bấm các nút quét tin. DIMO chỉ đọc: không gửi tin, không thả cảm xúc. Mở hội thoại có thể khiến người kia thấy “Đã xem”.'
+    : 'Chọn nhóm cho phép hệ thống mở và đọc định kỳ. Mở nhóm có thể đổi trạng thái đã đọc.';
+  byId('scan-groups-add').textContent=people ? 'Thêm vào theo dõi' : 'Thêm nhóm đã chọn';
   byId('scan-groups-options').innerHTML=catalog.rows.length ? catalog.rows.map(row=>
-    '<label><input type="checkbox" name="ids" value="'+escape(row.id)+'"> '+escape(row.name)+'</label>').join('') :
-    empty('Không có nhóm mới để thêm.');
+    '<label><input type="checkbox" name="ids" value="'+escape(row.id)+'"> '+escape(row.name)+
+    (names.get(row.name)>1 ? ' <span class="subtle">· mã …'+escape(row.id.slice(-4))+'</span>' : '')+'</label>').join('') :
+    empty(people ? 'Không có liên hệ mới để thêm.' : 'Không có nhóm mới để thêm.');
   byId('scan-groups-add').disabled=true;
   scanDialog.showModal();
 }
@@ -798,6 +814,7 @@ function applyScanStatus(result) {
     button(scanKinds.retry,'manual-scan','secondary','data-scan-kind="retry"') + '</details>' : '';
   for(const control of content.querySelectorAll('[data-scan-kind]')) control.disabled=scanActive(result.job);
   byId('show-scan-catalog').hidden=!result.catalog;
+  if(result.catalog) byId('show-scan-catalog').textContent=result.catalog.kind==='contact' ? 'Chọn liên hệ từ lượt quét' : 'Chọn nhóm từ lượt quét';
   if(openCatalogAfter && result.job?.id===openCatalogAfter && result.job.status==='done' && result.catalog?.id===openCatalogAfter) {
     openCatalogAfter=null;
     showCatalog(result.catalog);
@@ -823,7 +840,7 @@ function pollScan(result) {
 async function startScan(kind) {
   const job=await (await request('/api/scan',{method:'POST',headers:{'content-type':'application/json'},
     body:JSON.stringify({kind,confirmed:true})})).json();
-  if(kind==='catalog') openCatalogAfter=job.id;
+  if(listScan(kind)) openCatalogAfter=job.id;
   await refresh();
 }
 
@@ -838,14 +855,14 @@ scanForm.addEventListener('submit',async event=>{
       body:JSON.stringify({catalogId:selectedCatalog,ids,confirmed:true})})).json();
     scanDialog.close();
     await refresh();
-    announce('Đã thêm '+result.added+' nhóm vào danh sách theo dõi.','success');
+    announce('Đã thêm '+result.added+(result.kind==='contact' ? ' liên hệ' : ' nhóm')+' vào danh sách theo dõi.','success');
   } catch(error) { scanDialog.close(); announce(displayError(error),'error'); }
 });
 
 function groupOptions() {
   return '<option value="">Tất cả nhóm</option>' + (state.overview?.groups ?? [])
     .filter(g => g.state === 'active').map(g =>
-      '<option value="' + escape(g.id) + '"' + (g.id === state.filters.group ? ' selected' : '') + '>' + escape(g.name) + '</option>').join('');
+      '<option value="' + escape(g.id) + '"' + (g.id === state.filters.group ? ' selected' : '') + '>' + escape(sourceName(g.id)) + '</option>').join('');
 }
 
 function filters(fields, submit = 'Áp dụng') {
@@ -971,13 +988,13 @@ function mailOfferProgram(items, showSender) {
 function offers(result) {
   const rows = result.rows.map(item => cells(
     '<strong>' + escape(item.property) + '</strong>',
-    escape(item.supplier || groupName(item.group_id)),
+    escape(item.supplier || sourceName(item.group_id)),
     '<strong class="amount">' + escape(amount(item)) + '</strong>',
     escape(day(item.expires_on)),
     button('Xem chi tiết','history','outline','data-id="' + item.id + '"'),
     '<label class="subtle"><input type="checkbox" data-compare="' + item.id + '"' +
       (state.selected.has(item.id) ? ' checked' : '') + ' aria-label="' + escape('Chọn so sánh ' + item.property + ', ' +
-        (item.supplier || groupName(item.group_id))) + '"> So sánh</label>',
+        (item.supplier || sourceName(item.group_id))) + '"> So sánh</label>',
   )).join('');
   const term = normalized(state.filters.term);
   const weeklyRows = result.weekly.filter(item => normalized(item.property).includes(term)).map(item => cells(
@@ -1085,7 +1102,7 @@ function compare() {
     Number.isFinite(a.price) && Number.isFinite(b.price) && typeof left.conditions?.taxes_fees === 'string' &&
     normalized(left.conditions.taxes_fees) === normalized(right.conditions?.taxes_fees);
   const difference = termsMatch ? Math.abs(a.price - b.price) : null;
-  const supplier = item => item.supplier || groupName(item.group_id);
+  const supplier = item => item.supplier || sourceName(item.group_id);
   const detailedPrice = item => item.rates.length > 1 && item.conditions?.discount_percent == null
     ? item.rates.map(rate => [rate.room || 'Chưa nêu hạng', rateDayLabel(rate.conditions),
       money(rate.price, rate.currency)].filter(Boolean).join(' · ')).join('\n')
@@ -1200,15 +1217,32 @@ function sourceTabs() {
 }
 
 function zaloGroupsPanel() {
-  const rows = state.overview.groups.map(group => cells(
+  const rows = state.overview.groups.filter(group => group.kind !== 'contact').map(group => cells(
     '<strong>' + escape(group.name) + '</strong>', badge(group.state, group.state === 'active' ? 'Đang theo dõi' : undefined),
     escape(group.supplier), '<span class="numbers">' + group.messages + '</span>', escape(at(group.last_collected_at)),
     button(group.state === 'active' ? 'Tạm dừng' : 'Tiếp tục', group.state === 'active' ? 'pause' : 'resume',
       'outline', 'data-id="' + escape(group.id) + '"'),
   )).join('');
-  return panel('Nhóm Zalo theo dõi định kỳ (' + state.overview.groups.length + ')',
+  const count = state.overview.groups.filter(group => group.kind !== 'contact').length;
+  return panel('Nhóm Zalo theo dõi định kỳ (' + count + ')',
     rows ? table(['Nhóm','Trạng thái','Nhà cung cấp','Số tin','Lần quét cuối','Thao tác'], rows,'offer-table')
       : empty('Chưa có nhóm nào được cấu hình.'), 'major');
+}
+
+// 1–1 chats the user added with Quét người. They are read only by the scan buttons, never by the background round.
+function zaloContactsPanel() {
+  const contacts = state.overview.groups.filter(group => group.kind === 'contact');
+  const rows = contacts.map(group => cells(
+    '<strong>' + escape(group.name) + '</strong> <span class="badge contact">Liên hệ</span>',
+    badge(group.state, group.state === 'active' ? 'Đang theo dõi' : undefined),
+    '<span class="numbers">' + group.messages + '</span>', escape(at(group.last_collected_at)),
+    '<div class="actions">' + button(group.state === 'active' ? 'Tạm dừng' : 'Tiếp tục', group.state === 'active' ? 'pause' : 'resume',
+      'outline', 'data-id="' + escape(group.id) + '"') + button('Bỏ theo dõi', 'remove', 'outline', 'data-id="' + escape(group.id) + '"') + '</div>',
+  )).join('');
+  return panel('Liên hệ Zalo 1–1 (' + contacts.length + ')', '<div class="panel-body"><p class="subtle">Liên hệ chỉ được đọc khi bạn bấm các nút quét tin ở Thao tác, ' +
+    'không chạy trong quét nền. DIMO không gửi tin hay thả cảm xúc trong các hội thoại này.</p></div>' +
+    (rows ? table(['Liên hệ','Trạng thái','Số tin','Lần quét cuối','Thao tác'], rows, 'offer-table')
+      : empty('Chưa có liên hệ nào. Bấm Quét người ở Thao tác để chọn.')), 'major', 'zalo-contacts');
 }
 
 function gmailPanel(result) {
@@ -1342,8 +1376,8 @@ function dailyNoticePanel(notice) {
 
 function pageMarkup(result) {
   if (state.view === 'operations') {
-    const controls='<div class="panel-body"><div class="actions">' + ['catalog','next','history','saved'].map(kind=>
-      button(scanKinds[kind],'manual-scan',kind==='catalog'?'secondary':'outline','data-scan-kind="'+kind+'"')).join('') +
+    const controls='<div class="panel-body"><div class="actions">' + ['catalog','contacts','next','history','saved'].map(kind=>
+      button(scanKinds[kind],'manual-scan',listScan(kind)?'secondary':'outline','data-scan-kind="'+kind+'"')).join('') +
       button('Chọn nhóm từ lượt quét','scan-catalog','outline','id="show-scan-catalog" hidden') + '</div>' +
       '<div id="zalo-scene" class="scene-slot"></div>' +
       '<div id="manual-scan-status" class="scan-progress" role="status"></div><div id="manual-scan-errors"></div></div>';
@@ -1367,12 +1401,12 @@ function pageMarkup(result) {
   if (state.view === 'rates') return ratePage(result);
   if (state.view === 'groups') {
     return '<div class="stack">' + panel('Lượt quét Zalo theo tuần', scannedGroups(state.overview.weeklyScan), 'cyan') +
-      gmailPanel(result) + zaloGroupsPanel() + '</div>';
+      gmailPanel(result) + zaloGroupsPanel() + zaloContactsPanel() + '</div>';
   }
   if (state.view === 'messages') {
     const source = result.source ?? 'all';
     const zaloEntries = result.rows.map(item =>
-      '<article class="entry"><div class="entry-top"><h3>' + escape(groupName(item.group_id)) +
+      '<article class="entry"><div class="entry-top"><h3>' + escape(sourceName(item.group_id)) +
       '</h3><time>' + escape(at(item.sent_at)) + '</time></div><details><summary>Xem nội dung</summary><p class="quote">' +
       emphasize(item.body ?? 'Tin này chưa có văn bản lưu.') + '</p></details></article>').join('');
     const mailRows = result.mail?.rows ?? [];
@@ -1544,8 +1578,9 @@ content.addEventListener('change', ({ target }) => {
 const confirmations = {
   archive: 'Chuyển ưu đãi hết hạn vào lưu trữ? Tin nguồn và lịch sử được giữ lại.',
   restore: 'Đưa ưu đãi ra khỏi lưu trữ?',
-  pause: 'Tạm dừng theo dõi nhóm này?',
-  resume: 'Tiếp tục theo dõi nhóm này theo cấu hình đã có?',
+  pause: 'Tạm dừng theo dõi hội thoại này?',
+  resume: 'Tiếp tục theo dõi hội thoại này theo cấu hình đã có?',
+  remove: 'Bỏ theo dõi liên hệ này? DIMO sẽ không mở hội thoại này nữa. Tin đã lưu vẫn ở trong kho trên máy.',
 };
 let pendingAction;
 const installLabels = { codex: 'Cài Codex CLI', gemini: 'Cài Gemini', deps: 'Cài thư viện' };
@@ -1566,7 +1601,7 @@ async function openToolInstaller({ tool, control }) {
 }
 
 function confirmAction(action, id, version) {
-  pendingAction = { action, id: ['pause','resume'].includes(action) ? id : Number(id), confirmed: true };
+  pendingAction = { action, id: ['pause','resume','remove'].includes(action) ? id : Number(id), confirmed: true };
   if (action === 'archive') pendingAction.version = Number(version);
   byId('confirm-text').textContent = confirmations[action];
   byId('confirm-button').className = action === 'archive' ? 'button destructive' : 'button';
@@ -1682,13 +1717,14 @@ content.addEventListener('click', async event => {
   const { action, id, version, next } = control.dataset;
   if(action==='manual-scan') {
     const kind=control.dataset.scanKind;
-    if(kind==='catalog') { try { await startScan(kind); } catch(error){ announce(displayError(error),'error'); } }
+    if(listScan(kind)) { try { await startScan(kind); } catch(error){ announce(displayError(error),'error'); } }
     else {
       pendingAction={action,kind};
-      byId('confirm-text').textContent=kind==='retry' ? 'Quét lại các nhóm trong danh sách lỗi? Mở nhóm có thể đổi trạng thái đã đọc.' :
-        kind==='history' ? 'Đọc lịch sử Zalo còn truy cập được trong các nhóm đã duyệt? Mở nhóm có thể đổi trạng thái đã đọc.' :
-          kind==='next' ? 'Chỉ lưu tin từ giây liền sau thời điểm quét gần nhất của từng nhóm? Mở nhóm có thể đổi trạng thái đã đọc.' :
-          'Đọc tin từ mốc lần trước của các nhóm đang theo dõi? Mở nhóm có thể đổi trạng thái đã đọc.';
+      const opened=' Mở nhóm hoặc liên hệ có thể đổi trạng thái đã đọc; người trong hội thoại 1–1 có thể thấy “Đã xem”.';
+      byId('confirm-text').textContent=(kind==='retry' ? 'Quét lại các hội thoại trong danh sách lỗi?' :
+        kind==='history' ? 'Đọc lịch sử Zalo còn truy cập được trong các nhóm và liên hệ đã duyệt?' :
+          kind==='next' ? 'Chỉ lưu tin từ giây liền sau thời điểm quét gần nhất của từng nhóm và liên hệ?' :
+          'Đọc tin từ mốc lần trước của các nhóm và liên hệ đang theo dõi?')+opened;
       byId('confirm-button').className='button';
       dialog.returnValue='';
       dialog.showModal();

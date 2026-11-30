@@ -11,6 +11,13 @@ export const json = JSON.stringify;
 export const parse = JSON.parse;
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 
+// A tracked conversation is a Zalo group unless its metadata marks it as a 1–1 chat with a person (kind "contact").
+// Rows saved before 1–1 chats existed have no kind and stay groups.
+export function isContact(group) {
+  try { return (typeof group?.metadata === 'string' ? JSON.parse(group.metadata) : group?.metadata)?.kind === 'contact'; }
+  catch { return false; }
+}
+
 // Fingerprint of the code a process runs (names, sizes and change times under src/, frontend/ and prompts/).
 // "open" compares it with a running dashboard so an update is not hidden behind an older server.
 export function codeStamp(root = project) {

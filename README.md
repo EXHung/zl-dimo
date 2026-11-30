@@ -80,6 +80,15 @@ Nội dung các bước nằm trong `frontend/tours.mjs`. Để thêm bước, g
 
 Tại **Thao tác**, **Quét nhóm** đọc danh sách hội thoại và mở hộp chọn nhóm mới. **Quét tin tất cả** đọc lịch sử Zalo Web còn mở được của các nhóm đang theo dõi và đã được duyệt. **Quét tin nhóm đã lưu** tiếp tục từ checkpoint. Các nút cần Collector đang chạy. Tiến độ và lỗi hiển thị trên trang. Khi quyền phân tích nhóm đủ, lượt quét tin có thể chạy Codex CLI cục bộ qua MCP sau khi lưu dữ liệu.
 
+**Quét người** nằm cạnh Quét nhóm. Nút này chỉ đọc danh sách hội thoại để tìm các cuộc trò chuyện 1–1, không mở hay đọc tin nhắn, rồi mở hộp chọn. Tick người cần theo dõi và bấm **Thêm vào theo dõi**.
+- DIMO phân biệt người theo ID hội thoại của Zalo. Hai người trùng tên vẫn là hai dòng (hộp chọn ghi thêm 4 số cuối của mã). Người đổi tên vẫn là cùng một dòng và tên được cập nhật ở lần Quét người sau.
+- Hội thoại của chính tài khoản (Cloud của tôi) và các dòng nhóm không được đưa vào danh sách.
+- Người đã chọn hiện ở **Nhóm & lượt quét**, mục **Liên hệ Zalo 1–1**, có nhãn **Liên hệ** và các nút **Tạm dừng** hoặc **Bỏ theo dõi**. Bỏ theo dõi thì không mở hội thoại đó nữa; tin đã lưu vẫn ở trong kho trên máy.
+- Các nút **Quét tin tiếp**, **Quét tin tất cả**, **Quét tin nhóm đã lưu** và **Quét lại nhóm lỗi** đọc cả nhóm lẫn liên hệ đã duyệt, mỗi hội thoại theo mốc riêng. Quét nền định kỳ chỉ đọc nhóm, không mở hội thoại 1–1.
+- Liên hệ chưa được chọn không bao giờ bị mở, kể cả với kho mẫu. DIMO chỉ đọc: không gửi tin, không thả cảm xúc. Mở hội thoại có thể khiến người kia thấy "Đã xem".
+- Tin từ hội thoại 1–1 đi qua cùng quy trình lọc ưu đãi, bảng giá TA và chính sách. Nguồn của mỗi bản ghi là chính hội thoại đó; MCP ghi `conversation: contact` cho các tin này.
+- DIMO chỉ mở liên hệ khi tìm thấy đúng ID trong danh sách hội thoại. Khi đọc, hệ thống đối chiếu dòng đang chọn, tiêu đề và mã tin với hội thoại đã duyệt. Nếu không khớp, hệ thống dừng đọc hội thoại đó. Luồng này đã được kiểm thử bằng dữ liệu mẫu và còn chờ xác minh giao diện chat 1–1 trên Zalo Web thật.
+
 Mở **Xem nhóm gặp lỗi** để dùng **Quét lại nhóm lỗi**. Lượt chạy lại giữ chế độ của lượt trước và bỏ các nhóm đã tạm dừng. Chấp thuận phân tích cho các nhóm đã duyệt theo dõi có thể lưu một lần bằng `node src/cli.mjs privacy approve-tracked-ai --live --confirmed`.
 
 Dùng `node src/cli.mjs groups exclude --live --name "Tên nhóm nội bộ" --confirmed` để loại nhóm khỏi danh sách gợi ý, thao tác quét trên dashboard và lần nhập kết quả quét tuần sau này. Dùng `groups unexclude` với các tùy chọn tương tự để gỡ loại trừ. Nếu nhóm đã được bật quét nền, dùng thêm `groups pause --live --id ID --confirmed`.

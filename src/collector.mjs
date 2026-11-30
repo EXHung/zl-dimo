@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 import { beginGap, endGap, ingest, setting, setSetting, transaction } from './database.mjs';
-import { now, parse, paths, privateDirectory, sha256 } from './runtime.mjs';
+import { isContact, now, parse, paths, privateDirectory, sha256 } from './runtime.mjs';
 import { runManualScan } from './manual-scans.mjs';
 
 export const identifier = z.string().min(1).max(160).regex(/^[\p{L}\p{N}_.:@-]+$/u);
@@ -93,9 +93,11 @@ export class MockCollector {
       })),
     })) };
   }
-  async catalog() {
+  // Groups are the fixture's message lists; 1–1 chats are listed under "contacts" as id → display name.
+  async catalog({kind='group'}={}) {
     const input=this.fixture ? parse(readFileSync(this.fixture,'utf8')) : {};
-    return Object.keys(input.groups ?? {}).map(id=>({id,name:id}));
+    if(kind==='contact') return Object.entries(input.contacts ?? {}).map(([id,name])=>({id,name:String(name)}));
+    return Object.keys(input.groups ?? {}).filter(id=>!Object.hasOwn(input.contacts ?? {},id)).map(id=>({id,name:id}));
   }
   async close() {}
 }
@@ -150,7 +152,7 @@ export async function backfillGroup(db,dirs,adapter,group,accountId,shouldRun,pe
 const settledFile = status => ['stored', 'too_large', 'unsupported'].includes(status);
 
 const zaloMessageTime = sourceId => {
-  const epoch = Number(/^\d{13}@(\d{13})_\d{5,24}_[a-z]\d{8,24}$/.exec(sourceId ?? '')?.[1]);
+  const epoch = Number(/^\d{13}@(\d{13})_\d{5,24}_[a-z]?\d{5,24}$/.exec(sourceId ?? '')?.[1]);
   return Number.isSafeInteger(epoch) && epoch >= Date.UTC(2015, 0, 1) ? epoch : null;
 };
 
@@ -280,7 +282,8 @@ export async function runCollector(db, dirs, adapter, { once = false, intervalMs
   const shouldRun = () => !signal?.aborted && (once || setting(db, 'enabled', false));
   const readRequestedGroup=async (id,kind,active)=>{
     const group=db.prepare("SELECT * FROM groups WHERE id=? AND state='active'").get(id);
-    if(!group || (dirs.mode==='live' && !group.open_approved)) throw fault('READ_APPROVAL_REQUIRED');
+    // A 1–1 chat is read only after the user confirmed it, whatever the mode.
+    if(!group || ((dirs.mode==='live' || isContact(group)) && !group.open_approved)) throw fault('READ_APPROVAL_REQUIRED');
     if(kind==='history') return backfillGroup(db,dirs,adapter,group,accountId,active);
     if(kind==='next') {
       const previous=Date.parse(group.last_collected_at);
@@ -320,7 +323,9 @@ export async function runCollector(db, dirs, adapter, { once = false, intervalMs
       }
       setSetting(db, 'heartbeat', now());
       await requested();
-      const active = db.prepare("SELECT * FROM groups WHERE state='active' ORDER BY id").all();
+      // The background round reads groups only. 1–1 chats are read when the user presses a scan button, so a person
+      // does not see their chat opened every few minutes.
+      const active = db.prepare("SELECT * FROM groups WHERE state='active' ORDER BY id").all().filter(group => !isContact(group));
       wasActive = !!active.length;
       if (wasActive) setSetting(db, 'collector_status', 'connecting');
       else setSetting(db, 'collector_status', 'waiting_groups');

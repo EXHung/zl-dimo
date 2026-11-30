@@ -38,7 +38,7 @@ const actionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('verify'), id: idSchema, version: idSchema, confirmed: z.literal(true) }),
   z.strictObject({ action: z.literal('archive'), id: idSchema, version: idSchema, confirmed: z.literal(true) }),
   z.strictObject({ action: z.literal('restore'), id: idSchema, confirmed: z.literal(true) }),
-  z.strictObject({ action: z.enum(['pause','resume']), id: identifier, confirmed: z.literal(true) }),
+  z.strictObject({ action: z.enum(['pause','resume','remove']), id: identifier, confirmed: z.literal(true) }),
 ]);
 
 // Product tour progress lives in SQLite: the dashboard listens on a new port each launch, so browser storage
@@ -112,8 +112,8 @@ function data(db, dirs, params) {
     const sources = sourceSummary(dirs);
     return {
       today: localDate(), collector: systemStatus(db).collector,
-      groups: groups(db).map(({ id, name, state, supplier, messages, last_collected_at }) => ({
-        id, name, state, supplier, messages, last_collected_at,
+      groups: groups(db).map(({ id, name, state, supplier, messages, last_collected_at, metadata }) => ({
+        id, name, state, supplier, messages, last_collected_at, kind: metadata?.kind === 'contact' ? 'contact' : 'group',
       })),
       active: active.length, expired: queryPromotions(db, { status: 'expired', limit: 101 }).length,
       weekly: weeklyLocalOffers(db, { through: weeklyScan?.through, limit: 101 }).length,
@@ -262,6 +262,8 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
           case 'restore': restoreArchivedPromotion(db, action.id); break;
           case 'pause': changeGroup(db, action.id, 'paused'); break;
           case 'resume': changeGroup(db, action.id, 'active'); break;
+          // Bỏ theo dõi: the chat is no longer opened; messages already saved stay in the local store.
+          case 'remove': changeGroup(db, action.id, 'removed'); break;
         }
         return send(200, '{"ok":true}');
       }

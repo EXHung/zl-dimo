@@ -12,19 +12,25 @@ import { selectedAnalysisModel } from './codex-models.mjs';
 import { aiAllowed, imageQueueSummary } from './extraction.mjs';
 import { quotaBlock, quotaMessage, recordQuotaSample, refreshCodexQuota } from './codex-quota.mjs';
 import { allowedGroupNames } from './group-exclusions.mjs';
-import { fold, now, project } from './runtime.mjs';
+import { fold, isContact, now, project } from './runtime.mjs';
 
-export const manualScanKind = z.enum(['catalog','next','history','saved','retry']);
+// 'catalog' lists groups and 'contacts' lists 1–1 chats; both only read the conversation list. The message scans
+// ('next', 'history', 'saved', 'retry') read every approved group and 1–1 chat, each from its own checkpoint.
+export const manualScanKind = z.enum(['catalog','contacts','next','history','saved','retry']);
 const jobKey = 'manual_scan_job';
 const catalogKey = 'manual_scan_catalog';
 const failureKey = 'manual_scan_failures';
 const busy = new Set(['queued','running','analyzing']);
 const nameKey = name => fold(name.normalize('NFKC')).replace(/\s+/gu,' ').trim();
 
+// Tracked conversations a message scan reads. Group name exclusions apply to groups only, and a 1–1 chat needs the
+// user's confirmation in every mode.
 function activeGroups(db) {
   const allowedName=allowedGroupNames(db);
-  return db.prepare("SELECT id,name FROM groups WHERE state='active' AND (? OR open_approved=1) ORDER BY name,id")
-    .all(Number(setting(db,'mode')==='mock')).filter(group=>allowedName(group.name));
+  return db.prepare("SELECT id,name,metadata,open_approved FROM groups WHERE state='active' AND (? OR open_approved=1) ORDER BY name,id")
+    .all(Number(setting(db,'mode')==='mock'))
+    .filter(group=>isContact(group) ? !!group.open_approved : allowedName(group.name))
+    .map(({id,name})=>({id,name}));
 }
 
 export function scanStatus(db) {
@@ -67,15 +73,28 @@ export function requestManualScan(db,kind) {
   });
 }
 
-function availableGroups(db,rows) {
+// Conversations from the list that are not tracked yet, one row per conversation id: two people with the same name
+// stay two rows, and the account's own chat (Cloud của tôi) and group rows are never offered as people.
+function availableGroups(db,rows,kind='group') {
   const allowedName=allowedGroupNames(db);
   const registered=new Set(db.prepare("SELECT id FROM groups WHERE state!='removed' AND open_approved=1").all().map(row=>row.id));
-  return rows.filter(row=>allowedName(row.name) && !registered.has(row.id));
+  const own=setting(db,'account_id',null);
+  const unique=new Map();
+  for(const row of rows) if(!unique.has(row.id)) unique.set(row.id,row);
+  return [...unique.values()].filter(row=>!registered.has(row.id) &&
+    (kind==='contact' ? row.id!==own && !row.id.startsWith('g') : allowedName(row.name)));
+}
+
+// A person who changed their display name keeps the same conversation id: the tracked row takes the new name.
+function renameContacts(db,rows) {
+  const update=db.prepare("UPDATE groups SET name=?,updated_at=? WHERE id=? AND name!=? AND json_extract(metadata,'$.kind')='contact'");
+  for(const row of rows) update.run(row.name,now(),row.id,row.name);
 }
 
 export function scanCandidates(db) {
   const catalog=setting(db,catalogKey);
-  return catalog && Date.now()-Date.parse(catalog.updatedAt)<=3600000 ? {...catalog,rows:availableGroups(db,catalog.rows)} : null;
+  const kind=catalog?.kind ?? 'group';
+  return catalog && Date.now()-Date.parse(catalog.updatedAt)<=3600000 ? {...catalog,kind,rows:availableGroups(db,catalog.rows,kind)} : null;
 }
 
 export function enrollScanGroups(db,catalogId,ids) {
@@ -85,16 +104,18 @@ export function enrollScanGroups(db,catalogId,ids) {
     const byId=new Map(catalog.rows.map(row=>[row.id,row]));
     const selected=[...new Set(ids)].map(id=>byId.get(id));
     if(selected.some(row=>!row)) throw new Error('SCAN_GROUP_NOT_IN_CATALOG');
+    const contact=catalog.kind==='contact';
     for(const row of selected) {
       const existing=db.prepare('SELECT supplier,metadata,state FROM groups WHERE id=?').get(row.id);
+      const metadata=existing ? JSON.parse(existing.metadata) : undefined;
       addGroup(db,{...row,openApproved:true,supplier:existing?.supplier,
-        metadata:existing ? JSON.parse(existing.metadata) : undefined});
+        metadata:contact ? {...metadata,kind:'contact'} : metadata});
       if(existing && existing.state!=='active') {
         db.prepare("UPDATE groups SET state='active',checkpoint=NULL WHERE id=?").run(row.id);
         endGap(db,row.id,now());
       }
     }
-    return { added:selected.length };
+    return { added:selected.length, kind:catalog.kind };
   });
 }
 
@@ -336,11 +357,14 @@ export async function runManualScan(db,dirs,adapter,readGroup,shouldRun,signal) 
   inspectHeartbeat.unref();
   try {
     update({status:'running'});
-    if(job.kind==='catalog') {
-      const catalog=await adapter.catalog({full:true,shouldRun});
+    if(job.kind==='catalog' || job.kind==='contacts') {
+      // Only the conversation list is read here: no chat is opened.
+      const kind=job.kind==='contacts' ? 'contact' : 'group';
+      const catalog=await adapter.catalog({full:true,shouldRun,kind});
       if(!shouldRun()) throw new Error('SCAN_INTERRUPTED');
-      const rows=availableGroups(db,catalog);
-      setSetting(db,catalogKey,{id:job.id,updatedAt:now(),rows});
+      if(kind==='contact') renameContacts(db,catalog);
+      const rows=availableGroups(db,catalog,kind);
+      setSetting(db,catalogKey,{id:job.id,kind,updatedAt:now(),rows});
       update({status:'done',groups:rows.length,done:rows.length});
       return true;
     }

@@ -224,7 +224,7 @@ test('dashboard navigation, comparison, archive, restore, group control and expo
     await page.getByRole('heading',{name:'Thao tác',exact:true}).waitFor();
     await page.locator('#content[aria-busy=false]').waitFor();
     assert.deepEqual(await page.locator('[data-scan-kind]').allTextContents(),
-      ['Quét nhóm','Quét tin tiếp','Quét tin tất cả','Quét tin nhóm đã lưu']);
+      ['Quét nhóm','Quét người','Quét tin tiếp','Quét tin tất cả','Quét tin nhóm đã lưu']);
     await page.getByRole('button',{name:'Quét nhóm',exact:true}).click();
     const candidateDialog=page.getByRole('dialog',{name:'Nhóm chưa theo dõi'});
     await candidateDialog.waitFor();
@@ -236,7 +236,7 @@ test('dashboard navigation, comparison, archive, restore, group control and expo
     await page.getByRole('button',{name:'Quét tin tất cả'}).click();
     await page.getByRole('button',{name:'Xác nhận',exact:true}).click();
     await page.getByText(/Quét tin tất cả · Kết thúc, còn nhóm chưa quét đủ/).waitFor();
-    assert.match(await page.locator('#manual-scan-status').innerText(),/2 nhóm quét thành công/);
+    assert.match(await page.locator('#manual-scan-status').innerText(),/2 hội thoại quét thành công/);
     assert.equal(workerDb.prepare("SELECT COUNT(*) AS count FROM messages WHERE body='Lịch sử mẫu'").get().count,2);
     assert.ok(opened.includes('fresh'));
     assert.ok(!opened.includes('unselected') && !opened.includes('excluded'));

@@ -394,7 +394,9 @@ export function importHistoricalEvidence(db, dirs, { groupId, day, sourceId, sen
   });
 }
 
-const messageFields = `m.id,m.group_id,g.name AS group_name,g.supplier,m.source,m.source_id,m.sent_at,
+// `conversation` says whether the message comes from a Zalo group or a 1–1 chat with a person ('contact').
+const messageFields = `m.id,m.group_id,g.name AS group_name,g.supplier,
+ CASE WHEN json_extract(g.metadata,'$.kind')='contact' THEN 'contact' ELSE 'group' END AS conversation,m.source,m.source_id,m.sent_at,
  m.collected_at,m.updated_at,m.kind,m.body,m.reply_id,m.edited,m.recalled,m.revision,m.processing_status`;
 
 export function messages(db, { groupId, from, until, kind, term, after = 0, limit = 50 } = {}) {

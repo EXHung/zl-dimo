@@ -3,7 +3,7 @@ import { extname } from 'node:path';
 import { chromium } from 'playwright';
 import { z } from 'zod';
 import { fault, formatMessage, identifier, timestamp } from './collector.mjs';
-import { dateWindow, maxAttachment, parse, privateDirectory, sha256 } from './runtime.mjs';
+import { dateWindow, isContact, maxAttachment, parse, privateDirectory, sha256 } from './runtime.mjs';
 
 export const zaloUrl = 'https://chat.zalo.me/';
 const origin = new URL(zaloUrl).origin;
@@ -26,6 +26,8 @@ export const webSelectors = z.strictObject({
   account: css,
   accountIdAttribute: attribute,
   groupRow: css,
+  // One-to-one chats in the same conversation list. Group ids start with "g"; every other row with an id is a 1–1 chat.
+  contactRow: css.optional(),
   groupIdAttribute: attribute,
   groupName: css,
   messagePanel: css,
@@ -58,6 +60,11 @@ export function loadWebSelectors(dirs) {
     throw fault('WEB_SELECTORS_REQUIRED');
   }
 }
+
+// 1–1 chats share the conversation list with groups. Older saved selector files have no contactRow: the default below
+// is the same list without the group rows. Without Zalo's own message ids there is no safe way to tell them apart.
+export const contactRowFor = s => s.contactRow ?? (s.zaloMessageIds
+  ? '#conversationList .msg-item[' + s.groupIdAttribute + ']:not([' + s.groupIdAttribute + '^="g"])' : null);
 
 export function defaultWebSelectors() {
   return webSelectors.parse(parse(readFileSync(new URL('../config/zalo-web.json', import.meta.url), 'utf8')));
@@ -187,24 +194,30 @@ export class WebCollector {
     if (!(await this.catalogVisible()).length) throw fault('WEB_APP_NOT_READY');
   }
 
-  async catalogVisible() {
-    const found = await this.page.locator(this.config.groupRow).evaluateAll((rows, s) => rows
+  // Rows of the conversation list on screen: names and ids only, nothing inside a chat is opened or read.
+  // For 1–1 chats, the account's own row (Cloud của tôi) and any group row are left out.
+  async catalogVisible(kind = 'group') {
+    const selector = kind === 'contact' ? contactRowFor(this.config) : this.config.groupRow;
+    if (!selector) throw fault('WEB_LAYOUT_CHANGED');
+    const found = await this.page.locator(selector).evaluateAll((rows, s) => rows
       .filter(row => row.getClientRects().length).slice(0, 200).map(row => ({
         id: row.getAttribute(s.groupIdAttribute),
         name: row.querySelector(s.groupName)?.textContent?.trim().slice(0, 250),
       })), this.config);
-    return found.filter(row => identifier.safeParse(row.id).success && row.name);
+    return found.filter(row => identifier.safeParse(row.id).success && row.name &&
+      (kind !== 'contact' || (!row.id.startsWith('g') && row.id !== this.accountId &&
+        groupLabel(row.name).toLowerCase() !== 'cloud của tôi')));
   }
 
-  async catalog({full=false,shouldRun=()=>true}={}) {
+  async catalog({full=false,shouldRun=()=>true,kind='group'}={}) {
     await this.ensureSession();
-    if(!full || !this.config.zaloMessageIds) return this.catalogVisible();
+    if(!full || !this.config.zaloMessageIds) return this.catalogVisible(kind);
     const rows=new Map();
     let top=0, lastBottom=null;
     for(let pass=0;pass<500;pass++) {
       if(!shouldRun()) throw fault('SCAN_INTERRUPTED');
       const bounds=await this.groupPage(top);
-      for(const row of await this.catalogVisible()) rows.set(row.id,row);
+      for(const row of await this.catalogVisible(kind)) rows.set(row.id,row);
       if(!bounds.view) throw fault('WEB_APP_NOT_READY');
       if(bounds.top+bounds.view>=bounds.height-3) {
         if(lastBottom===bounds.height) return [...rows.values()];
@@ -225,14 +238,14 @@ export class WebCollector {
       return {top:container.scrollTop,height:container.scrollHeight,view:container.clientHeight};
     },top);
     await this.page.waitForTimeout(250);
-    const rows=await this.catalogVisible();
+    const rows=[...await this.catalogVisible(), ...(contactRowFor(this.config) ? await this.catalogVisible('contact') : [])];
     for(const row of rows) this.groupOffsets.set(row.id,bounds.top);
     return bounds;
   }
 
-  async locateGroup(id) {
+  async locateGroup(id, contact = false) {
     const s = this.config;
-    const row = this.page.locator(s.groupRow).and(this.page.locator('[' + s.groupIdAttribute + '="' + id + '"]'));
+    const row = this.page.locator(contact ? contactRowFor(s) : s.groupRow).and(this.page.locator('[' + s.groupIdAttribute + '="' + id + '"]'));
     if (await row.count() === 1 || !s.zaloMessageIds) return row;
     if (this.groupOffsets.has(id)) {
       await this.groupPage(this.groupOffsets.get(id));
@@ -271,7 +284,7 @@ export class WebCollector {
       await this.page.waitForTimeout(400);
       for(let pass=0;;pass++) {
         if(!shouldRun()) throw fault('SCAN_INTERRUPTED');
-        const rows=await readVisible(this.page,this.config,group.id,this.searchedTitle);
+        const rows=await readVisible(this.page,this.config,group.id,this.searchedTitle,isContact(group));
         if(pass===0) tail=rows.at(-1)?.sourceId ?? null;
         const firstTime=[];
         for(const row of rows) {
@@ -295,9 +308,11 @@ export class WebCollector {
   }
 
   async openFromSearch(group) {
+    // Use only a matching conversation-list row for a contact until its search result markup is verified.
+    if (isContact(group)) throw fault('GROUP_UNAVAILABLE');
     const s=this.config;
     const search=this.page.locator('#contact-search-input');
-    const result=this.page.locator('[id="group-item-'+group.id+'"]');
+    const result=this.page.locator('[id="group-item-'+group.id+'"]').first();
     if(!s.zaloMessageIds || !group.name || await search.count()!==1 || !await search.isVisible()) throw fault('GROUP_UNAVAILABLE');
     try {
       await search.fill(groupLabel(group.name));
@@ -317,7 +332,9 @@ export class WebCollector {
     await this.ensureSession();
     this.searchedTitle=null;
     const s = this.config;
-    const row = await this.locateGroup(group.id);
+    const contact = isContact(group);
+    if (contact && !contactRowFor(s)) throw fault('WEB_LAYOUT_CHANGED');
+    const row = await this.locateGroup(group.id, contact);
     if(await row.count()===1) {
       const panelMatches = s.zaloMessageIds ? await row.locator(s.activeGroup).count() === 1
         : await this.page.locator(s.messagePanel).count() === 1 &&
@@ -329,7 +346,7 @@ export class WebCollector {
     } else {
       this.searchedTitle=await this.openFromSearch(group);
     }
-    const check={s,id:group.id,origin,expectedTitle:this.searchedTitle,checkOnly:true};
+    const check={s,id:group.id,origin,expectedTitle:this.searchedTitle,checkOnly:true,contact};
     try { await this.page.waitForFunction(browserSnapshot,check,{timeout:7000}); }
     catch {
       if(await this.page.evaluate(browserSnapshot,{...check,checkOnly:'empty'}).catch(()=>false)) {
@@ -356,12 +373,12 @@ export class WebCollector {
       const photo = this.page.locator(s.messagePanel).locator('.card--group-photo__row__item').last();
       if (await photo.count()) await photo.locator(s.image).first().waitFor({ state: 'attached', timeout: 1800 }).catch(() => {});
     }
-    let rows=await readVisible(this.page, s, group.id, this.searchedTitle);
+    let rows=await readVisible(this.page, s, group.id, this.searchedTitle, contact);
     const savedTail=group.checkpoint ? (() => { try { return parse(group.checkpoint)?.tail ?? null; } catch { return null; } })() : null;
     if(s.zaloMessageIds && rows.length && rows.length<80 && !cutoff?.limited && savedTail && !rows.some(item=>item.sourceId===savedTail)) {
       await this.page.waitForFunction(browserSnapshot,{...check,checkOnly:'cutoff'},{timeout:2500}).catch(()=>{});
       cutoff=await this.page.evaluate(browserSnapshot,{...check,checkOnly:'cutoff'}).catch(()=>null);
-      rows=await readVisible(this.page, s, group.id, this.searchedTitle);
+      rows=await readVisible(this.page, s, group.id, this.searchedTitle, contact);
     }
     let webHistory;
     if(cutoff?.limited) {
@@ -387,7 +404,7 @@ export class WebCollector {
   }
 }
 
-function browserSnapshot({ s, id, origin, checkOnly, expectedTitle }) {
+function browserSnapshot({ s, id, origin, checkOnly, expectedTitle, contact }) {
   if (location.origin !== origin) return null;
   const panels = document.querySelectorAll(s.messagePanel);
   if (panels.length !== 1) return null;
@@ -395,9 +412,12 @@ function browserSnapshot({ s, id, origin, checkOnly, expectedTitle }) {
   if (!panel.getClientRects().length) return null;
   const get = (row, selector) => selector ? row?.querySelector(selector) : null;
   const visible = [...panel.querySelectorAll(s.messageRow)].filter(row => row.getClientRects().length).slice(-80);
-  const qid = /^(\d{13})@(\d{13})_\d{5,24}_([a-z]\d{8,24})$/;
+  const qid = /^(\d{13})@(\d{13})_\d{5,24}_([a-z]?\d{5,24})$/;
+  // A message belongs to this chat when its id ends with the chat id. For a 1–1 chat Zalo may put one letter before it.
+  const ours = suffix => !!suffix && (suffix === id || (contact && /^[a-z]$/.test(suffix[0]) && suffix.slice(1) === id));
+  const contactRow = s.contactRow ?? '#conversationList .msg-item[' + s.groupIdAttribute + ']:not([' + s.groupIdAttribute + '^="g"])';
   if (s.zaloMessageIds) {
-    const selected = [...document.querySelectorAll(s.groupRow)].filter(row =>
+    const selected = [...document.querySelectorAll(contact ? contactRow : s.groupRow)].filter(row =>
       row.getAttribute(s.groupIdAttribute) === id && get(row, s.activeGroup));
     const label = value => value?.normalize('NFKC').replace(/\s+/gu, ' ').trim();
     const title = label(document.querySelector(s.panelTitle)?.textContent);
@@ -417,7 +437,7 @@ function browserSnapshot({ s, id, origin, checkOnly, expectedTitle }) {
       return {limited:true,cutoffDay,empty:emptyCutoff};
     }
     if(visible.length) {
-      if(visible.some(row=>row.getAttribute(s.messageIdAttribute)?.match(qid)?.[3]!==id)) return null;
+      if(visible.some(row=>!ours(row.getAttribute(s.messageIdAttribute)?.match(qid)?.[3]))) return null;
     } else if(!emptyCutoff) return null;
   } else if (panel.getAttribute(s.panelGroupIdAttribute) !== id) return null;
   if (checkOnly) return true;
@@ -470,8 +490,8 @@ function browserSnapshot({ s, id, origin, checkOnly, expectedTitle }) {
   });
 }
 
-export async function readVisible(page, s, id, expectedTitle) {
-  const result = await page.evaluate(browserSnapshot, { s, id, origin, checkOnly: false, expectedTitle });
+export async function readVisible(page, s, id, expectedTitle, contact = false) {
+  const result = await page.evaluate(browserSnapshot, { s, id, origin, checkOnly: false, expectedTitle, contact });
   if (!result) throw fault('GROUP_ID_MISMATCH');
   return result.map(({ attachments, ...row }) => {
     const time = timestamp.safeParse(row.sentAt);
@@ -485,7 +505,7 @@ export async function readVisible(page, s, id, expectedTitle) {
       ({ ...item, url: url?.startsWith('blob:') ? 'blob' : url?.split('?')[0], edited: row.edited })))) : undefined;
     return { ...parsed.data, attachmentVersion, attachmentCount: attachments.length,
       loadAttachments: (limit = 8) => Promise.all(attachments.map((item, index) => index < limit
-        ? readAttachment(page, s, item, id, row.sourceId) : { kind: item.kind, name: item.name })) };
+        ? readAttachment(page, s, item, id, row.sourceId, contact) : { kind: item.kind, name: item.name })) };
   });
 }
 
@@ -504,10 +524,14 @@ const documentTypes = {
   '.png': ['image/png', data => data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'],
 };
 
-async function readDocument(page, config, item, groupId, sourceId) {
+// The message id ends with its chat id (for a 1–1 chat possibly after one letter): a file is read only from its own chat.
+const ownMessage = (sourceId, chatId, contact) => sourceId.endsWith('_' + chatId) ||
+  (contact && new RegExp('_[a-z]' + chatId.replace(/[^\p{L}\p{N}]/gu, '') + '$', 'u').test(sourceId));
+
+async function readDocument(page, config, item, groupId, sourceId, contact) {
   const kept = { kind: 'document', name: item.name };
   const type = documentTypes[extname(item.name ?? '').toLowerCase()];
-  if (!config.documentDownload || !config.zaloMessageIds || !sourceId.endsWith('_' + groupId)) return kept;
+  if (!config.documentDownload || !config.zaloMessageIds || !ownMessage(sourceId, groupId, contact)) return kept;
   if (!type) return { ...kept, downloadStatus: 'unsupported' };
   const row = page.locator(config.messagePanel).locator('[' + config.messageIdAttribute + '="' + sourceId + '"]').first();
   const button = row.locator('xpath=ancestor-or-self::*[contains(concat(" ", normalize-space(@class), " "), " chat-message ")][1]')
@@ -531,18 +555,18 @@ async function readDocument(page, config, item, groupId, sourceId) {
   }
 }
 
-async function readAttachment(page, config, item, groupId, sourceId) {
-  if (item.kind === 'document') return readDocument(page, config, item, groupId, sourceId);
+async function readAttachment(page, config, item, groupId, sourceId, contact) {
+  if (item.kind === 'document') return readDocument(page, config, item, groupId, sourceId, contact);
   if (item.kind !== 'image' || (!item.url && !config.zaloMessageIds) || item.url?.length > 4000) {
     return { kind: item.kind, name: item.name };
   }
-  const image = await page.evaluate(async ({ url, origins, max, s, groupId, sourceId }) => {
+  const image = await page.evaluate(async ({ url, origins, max, s, groupId, sourceId, owned }) => {
     const panel = document.querySelector(s.messagePanel);
     if (location.origin !== origins[0] || !panel) return null;
     if (s.zaloMessageIds) {
       const row = [...panel.querySelectorAll(s.messageRow)].find(item =>
         item.getClientRects().length && item.getAttribute(s.messageIdAttribute) === sourceId);
-      if (!sourceId.endsWith('_' + groupId) || !row) return null;
+      if (!owned || !row) return null;
       if (!url && s.image) {
         // Zalo loads a photo only when it comes into view: bring the bubble on screen and wait for the picture.
         const bubble = row.closest('.chat-message') ?? row;
@@ -587,7 +611,7 @@ async function readAttachment(page, config, item, groupId, sourceId) {
       return null;
     }
   }, { url: item.url, origins: [origin, ...config.attachmentOrigins], max: maxAttachment,
-    s: config, groupId, sourceId });
+    s: config, groupId, sourceId, owned: ownMessage(sourceId, groupId, contact) });
   return image ? {
     kind: 'image', mime: image.mime, bytes: Buffer.concat(image.output.map(chunk => Buffer.from(chunk, 'base64'))),
   } : { kind: 'image' };
