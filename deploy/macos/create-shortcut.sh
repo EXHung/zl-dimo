@@ -29,6 +29,8 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
   <string>dimo-travel</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSAppSleepDisabled</key>
+  <true/>
 </dict>
 </plist>
 `;

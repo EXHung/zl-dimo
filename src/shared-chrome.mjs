@@ -1,4 +1,5 @@
-import { readlinkSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { launchProfile, zaloUrl } from './web.mjs';
@@ -20,10 +21,20 @@ export function profileHolder(profile, { platform = process.platform } = {}) {
 const withoutPaths = line => line.replace(/(?<=^|[\s='"(])(?:[A-Za-z]:)?[\\/](?:[^\s'"\\/]+[\\/])+[^\s'"]*/gu, '<path>');
 const launchDetail = error => withoutPaths(String(error?.cause?.message ?? error?.message ?? '').split('\n')[0]).slice(0, 200);
 const launchLog = error => String(error?.cause?.message ?? '').split('\n').slice(1).map(line => line.trim())
-  .filter(line => line && !/^=+/u.test(line)).slice(-12).map(line => withoutPaths(line).slice(0, 160));
+  .filter(line => line && !/^=+/u.test(line)).slice(-30).map(line => withoutPaths(line).slice(0, 160));
 // Chrome in a virtual Mac without graphics acceleration can hang while it opens its first window. When a visible
 // Chrome does not start in time, the second try draws without the GPU; a Mac where the first try works never needs it.
 const withoutGpu = ['--disable-gpu'];
+// A store that holds a file named chrome-diagnostics (the acceptance store does) asks the second try to print Chrome's
+// own start-up log, which then appears in the reason. Real stores never have it.
+const startupLog = ['--enable-logging=stderr', '--v=1'];
+
+// macOS: the scheduling state of this process (priority 4 means macOS runs it as background work).
+function processState() {
+  if (process.platform !== 'darwin') return null;
+  const out = spawnSync('ps', ['-o', 'pri=,ni=,stat=', '-p', String(process.pid)], { encoding: 'utf8' }).stdout ?? '';
+  return out.trim().replace(/\s+/gu, ' ') || null;
+}
 
 // The live macOS dashboard owns one persistent Chrome context. The existing
 // Zalo profile is reused in place, including on a dashboard restart.
@@ -65,8 +76,8 @@ export function createSharedChrome(dirs, { launch = launchProfile, holder = prof
       } catch (error) {
         const timedOut = error?.cause?.name === 'TimeoutError' || error?.name === 'TimeoutError';
         failure = { code: timedOut ? 'BROWSER_LAUNCH_TIMEOUT' : 'BROWSER_UNAVAILABLE', detail: launchDetail(error),
-          log: launchLog(error), tries: attempt + 1 };
-        if (timedOut) args = withoutGpu;
+          log: launchLog(error), tries: attempt + 1, dashboard: processState() };
+        if (timedOut) args = existsSync(join(dirs.root ?? '', 'chrome-diagnostics')) ? [...withoutGpu, ...startupLog] : withoutGpu;
         if (attempt === 0) await delay(pollMs * 2);
       }
     }
