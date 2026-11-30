@@ -4,9 +4,9 @@ Hệ thống nội bộ dùng Zalo Web hoặc Mock Collector, SQLite cục bộ,
 
 ## Khi được giao cài DIMO trên macOS
 
-Nếu đang làm việc trên máy Mac đích, hãy tự thực hiện [quy trình cài và bàn giao](docs/CROSS_PLATFORM.md#dành-cho-agent-cài-macos). Cài các phụ thuộc còn thiếu, chạy bộ cài và bộ kiểm thử, mở chính shortcut trên Desktop để kiểm tra dashboard. Chỉ báo hoàn thành khi các bước kiểm tra đạt. Sau đó báo người dùng ra Desktop và bấm đúp **Dimo Travel**. Nếu thiếu quyền, phiên Desktop hoặc cần người dùng đăng nhập, hãy báo cụ thể phần còn chờ.
+Nếu đang làm việc trên máy Mac đích, hãy thực hiện [quy trình cài và bàn giao kho thật](docs/CROSS_PLATFORM.md#dành-cho-agent-cài-macos). Shortcut **Dimo Travel** trên Desktop phải mở dashboard với `--live`. Chạy bộ kiểm thử và mở chính shortcut để kiểm tra trạng thái đăng nhập Zalo và Gmail. Nếu cần đăng nhập lần đầu, mở đúng trình duyệt DIMO để người dùng tự đăng nhập. Báo bước đã đạt và phần còn chờ trước khi bàn giao.
 
-Nếu DIMO đã được cài trên máy này, làm theo [quy trình cập nhật tại chỗ](docs/CROSS_PLATFORM.md#cập-nhật-dimo-trên-macos). Dùng đúng thư mục mà shortcut đang mở, giữ kho hiện có và kiểm tra lại bằng chính shortcut.
+Nếu DIMO đã được cài trên máy này, làm theo [quy trình cập nhật tại chỗ](docs/CROSS_PLATFORM.md#cập-nhật-dimo-trên-macos). Dùng đúng thư mục mà shortcut đang mở và giữ kho thật hiện có. Nếu shortcut cũ dùng kho mẫu, chuẩn bị kho thật riêng và cập nhật shortcut để mở kho thật.
 
 ## Khi phát triển hoặc vận hành
 

@@ -29,31 +29,33 @@ Cài xong, bấm đúp **Dimo Travel** trên Desktop để mở dashboard ở ch
 
 ## macOS
 
-Mở Terminal và chạy lần lượt ba dòng sau.
+Với máy dùng DIMO hằng ngày, tạo shortcut **Dimo Travel** mở kho thật. Mở Terminal, tải repo nếu máy chưa có, rồi làm theo quy trình ngay bên dưới.
 
 ```sh
 git clone https://github.com/EXHung/zl-dimo.git
 cd zl-dimo
-bash deploy/macos/install.sh
 ```
 
-Cài xong, bấm đúp **Dimo Travel** trên Desktop để mở dashboard ở chế độ chạy thử.
-
-Để dùng Zalo và Gmail thật, làm theo [phần đăng nhập và chọn nhóm](../README.md#thiết-lập-lần-đầu), rồi chạy hai lệnh dưới đây trong thư mục `zl-dimo`. Lệnh cài cập nhật lối tắt **Dimo Travel** để mở kho thật. Lệnh thứ hai bật quét Zalo nền qua LaunchAgent.
-
-```sh
-DIMO_LIVE=1 DIMO_INSTALL_AGENT=1 bash deploy/macos/install.sh
-DIMO_LIVE=1 bash deploy/macos/start.sh
-```
+Bản dùng để bàn giao luôn mở kho thật. Kho mẫu dùng cho thử nghiệm và có thể cài riêng bằng `bash deploy/macos/install.sh` khi cần.
 
 ## Dành cho agent cài macOS
 
-Khi người dùng giao việc cài đặt, hãy thực hiện các bước dưới đây trên máy Mac của họ để bàn giao một shortcut đã kiểm tra.
+Khi người dùng giao việc cài đặt, hãy chuẩn bị kho thật và bàn giao shortcut đã kiểm tra trên máy Mac của họ.
 
 1. Dùng `uname -s` để xác nhận máy chạy lệnh trả về `Darwin`. Cài dưới tài khoản sẽ dùng DIMO và có phiên Desktop đang mở. Nếu đang ở runner hoặc máy khác, hãy báo rõ để người dùng biết cài đặt trên máy đích còn chờ.
 2. Kiểm tra Git, Node.js 24.14 trở lên thuộc dòng 24.x, npm và Google Chrome. Cài các phụ thuộc còn thiếu từ nguồn chính thức trong quyền hiện có. Với Codex, ưu tiên CLI hoặc bản đi kèm ứng dụng Codex đã có trên máy. Nếu thiếu, cài `@openai/codex` bằng npm khi tài khoản có quyền ghi. Dùng phiên Codex của người dùng hoặc để họ tự đăng nhập nếu cần. Gemini đang tạm khóa trên macOS.
-3. Clone repo vào thư mục sẽ giữ lâu dài, hoặc dùng bản clone đúng repo đã có. Dùng lệnh [cài macOS ở trên](#macos) để thiết lập kho thử nghiệm và tạo `~/Desktop/Dimo Travel.app`. Khi cài mới, bỏ các biến `DIMO_LIVE`, `DIMO_DATA_DIR`, `DIMO_SHORTCUT_DIR`, `DIMO_SKIP_SHORTCUT`, `DIMO_INSTALL_AGENT` và `DIMO_REGISTER_MCP` khỏi môi trường của lệnh để dùng đúng mặc định. Nếu đã có shortcut dùng kho thật hoặc trỏ sang bản cài khác, giữ shortcut và kho hiện có rồi xác định đúng bản cài trước khi thay đổi. Người dùng tự đăng nhập Zalo và Gmail khi chuyển sang dùng dữ liệu thật.
-4. Từ thư mục repo, xác nhận `node src/cli.mjs doctor` báo `integrity: "ok"` và chạy `DIMO_TEST_BROWSER=1 npm test`. Kiểm tra shortcut có tệp chạy và thông tin ứng dụng hợp lệ:
+3. Clone repo vào thư mục sẽ giữ lâu dài, hoặc dùng đúng bản clone hiện có. Nếu có shortcut live, giữ nguyên thư mục dữ liệu của nó. Nếu mới cài hoặc shortcut đang mở kho mẫu, chuẩn bị kho thật và tạo shortcut live ngay cả khi người dùng chưa đăng nhập. Với kho thật mặc định, chạy:
+
+   ```sh
+   npm ci --ignore-scripts --no-fund
+   node src/cli.mjs doctor --live
+   DIMO_LIVE=1 bash deploy/macos/create-shortcut.sh
+   ```
+
+   Nếu đã có kho thật ở đường dẫn tùy chỉnh, dùng `--data-dir` với CLI và `DIMO_DATA_DIR` với script. Dùng thư mục live riêng khi chuyển từ kho mẫu. Giữ dữ liệu và hồ sơ trình duyệt cũ tại chỗ.
+4. Mở **Kiểm tra hệ thống** trong dashboard live. Nếu cần thiết lập Zalo lần đầu và nút đăng nhập chưa xuất hiện, chạy `node src/cli.mjs login --live --confirmed` để mở đúng Chrome DIMO và để người dùng tự quét QR. Hỏi địa chỉ Gmail công việc nếu chưa cấu hình, lưu bằng `node src/cli.mjs mail account --live --account ĐỊA_CHỈ_EMAIL --confirmed` và để người dùng tự đăng nhập qua **Mở Gmail DIMO** hoặc `node src/cli.mjs mail open --live`. Kiểm tra lại sau khi người dùng đóng cửa sổ đăng nhập.
+5. Khi người dùng duyệt nhóm được đọc và yêu cầu quét nền, làm theo [phần thêm nhóm](../README.md#thiết-lập-lần-đầu). Sau khi đã có nhóm được duyệt, dùng `DIMO_LIVE=1 DIMO_INSTALL_AGENT=1 bash deploy/macos/install.sh` để đăng ký LaunchAgent nếu chưa có, rồi dùng `DIMO_LIVE=1 bash deploy/macos/start.sh` để bật. Với máy đã có LaunchAgent đúng kho, dùng tác vụ đó. Nếu chưa đủ điều kiện, báo rõ mục đang chờ trên màn kiểm tra.
+6. Xác nhận `doctor --live` báo `integrity: "ok"` và chạy `DIMO_TEST_BROWSER=1 npm test`. Kiểm tra shortcut có tệp chạy và thông tin ứng dụng hợp lệ:
 
    ```sh
    test -x "$HOME/Desktop/Dimo Travel.app/Contents/MacOS/dimo-travel" &&
@@ -61,14 +63,14 @@ Khi người dùng giao việc cài đặt, hãy thực hiện các bước dư�
      open "$HOME/Desktop/Dimo Travel.app"
    ```
 
-   Xác nhận Chrome mở dashboard DIMO từ chính shortcut và màn **Kiểm tra hệ thống** tải được. Kiểm tra **Codex** báo sẵn sàng nếu đã đăng nhập, và **Gemini** hiện **Tạm khóa**. Việc cài thử chỉ cần kho mẫu, nên không cần đăng nhập Zalo hoặc Gmail để vượt qua bước này.
-5. Khi bộ test đạt và dashboard mở được, báo người dùng **“Đã cài và kiểm tra Dimo Travel. Bạn ra Desktop và bấm đúp Dimo Travel để mở.”** Kèm kết quả test và tình trạng Codex. Nếu còn lỗi hoặc cần đăng nhập, báo bước đã đạt và phần đang chờ. Giữ thư mục cài ở nguyên vị trí để shortcut tiếp tục hoạt động.
+   Xác nhận shortcut truyền `--live`, Chrome mở đúng dashboard, và màn **Kiểm tra hệ thống** báo trạng thái Zalo và Gmail của kho thật. Kiểm tra **Codex** báo sẵn sàng nếu đã đăng nhập, và **Gemini** hiện **Tạm khóa**.
+7. Khi bộ test đạt và shortcut live mở được, báo người dùng ra Desktop bấm đúp **Dimo Travel**. Kèm kết quả test và từng mục còn chờ như đăng nhập, duyệt nhóm hoặc bật quét nền. Giữ thư mục cài ở nguyên vị trí để shortcut tiếp tục hoạt động.
 
 ## Cập nhật DIMO trên macOS
 
 Khi cập nhật máy Mac đã cài DIMO, dùng tài khoản đang sử dụng ứng dụng và làm theo các bước sau.
 
-1. Xác nhận `uname -s` trả về `Darwin`. Kiểm tra `~/Desktop/Dimo Travel.app/Contents/MacOS/dimo-travel` để tìm đúng thư mục repo mà shortcut đang mở. Ghi nhận tùy chọn `--live` và `--data-dir` nếu có. Giữ nguyên shortcut, chế độ kho, thư mục dữ liệu và các phiên đăng nhập hiện có.
+1. Xác nhận `uname -s` trả về `Darwin`. Kiểm tra `~/Desktop/Dimo Travel.app/Contents/MacOS/dimo-travel` để tìm đúng thư mục repo mà shortcut đang mở. Ghi nhận `--live` và `--data-dir` nếu có. Giữ kho thật và các phiên đăng nhập hiện có.
 2. Trong đúng thư mục repo, kiểm tra `git remote -v`, `git status --short` và nhánh đang dùng. Với bản cài theo `main` và cây làm việc sạch, chạy các lệnh sau. Nếu có sửa đổi cục bộ, nhánh riêng hoặc xung đột, báo rõ để bảo toàn thay đổi.
 
    ```sh
@@ -77,8 +79,8 @@ Khi cập nhật máy Mac đã cài DIMO, dùng tài khoản đang sử dụng �
    DIMO_TEST_BROWSER=1 npm test
    ```
 
-3. Chờ các lượt đang chạy kết thúc rồi mở lại shortcut bằng `open "$HOME/Desktop/Dimo Travel.app"`. Nếu dashboard cũ vẫn chạy, dừng đúng tiến trình dashboard của bản cài khi đã rảnh rồi mở lại shortcut. Giữ nguyên tác vụ quét nền.
-4. Mở **Kiểm tra hệ thống**. Với kho mẫu, ba bước **Kết nối Chrome**, **Đăng nhập Zalo** và **Đăng nhập Gmail** phải ghi **Chế độ mẫu**. Bấm **Mở sổ giá mẫu** để xác nhận dashboard mở được. Với kho thật, xem kết quả xác minh thực tế của Zalo và Gmail. Báo rõ mục cần người dùng đăng nhập hoặc bật quét nền nếu có. Chỉ kiểm tra trạng thái kết nối trong lượt cập nhật.
+3. Nếu shortcut cũ đang mở kho mẫu, thực hiện các bước chuẩn bị kho thật và tạo shortcut live trong [quy trình cài ở trên](#dành-cho-agent-cài-macos). Với shortcut live, giữ nguyên cấu hình. Chờ các lượt đang chạy kết thúc rồi mở lại shortcut bằng `open "$HOME/Desktop/Dimo Travel.app"`. Nếu dashboard cũ vẫn chạy, dừng đúng tiến trình dashboard khi đã rảnh rồi mở lại shortcut. Giữ nguyên tác vụ quét nền.
+4. Xác nhận shortcut truyền `--live`, rồi mở **Kiểm tra hệ thống** để xem trạng thái Zalo và Gmail của kho thật. Nếu cần đăng nhập lần đầu, mở đúng trình duyệt DIMO để người dùng tự đăng nhập theo quy trình cài. Báo rõ mục nào đang chờ. Chỉ kiểm tra trạng thái kết nối trong lượt cập nhật.
 5. Báo commit đã cài, kết quả test và tình trạng kiểm tra hệ thống. Khi shortcut đã mở được bản mới, báo người dùng có thể ra Desktop và bấm đúp **Dimo Travel**.
 
 ## Tùy chọn nâng cao
