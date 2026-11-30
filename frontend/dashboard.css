@@ -314,6 +314,7 @@ details summary { cursor: pointer; font-weight: 600; }
 .mascot-spark.s3 { top:10px; left:-4px; animation-delay:1s; }
 .preflight-mascot[data-mood="ready"] .mascot-body { background:var(--status-success); animation:dimo-pop .45s ease; }
 .preflight-mascot[data-mood="ready"] .mascot-ring { border-style:solid; border-color:#2e7d32; animation:none; }
+.preflight-mascot[data-mood="demo"] .mascot-ring { animation:none; }
 .preflight-mascot[data-mood="blocked"] .mascot-body { background:var(--status-error); animation:none; }
 .preflight-mascot[data-mood="blocked"] .mascot-ring { border-color:#b71c1c; animation:none; }
 .preflight-mascot[data-mood="blocked"] .mascot-smile { transform:rotate(180deg) translateY(-1px); }

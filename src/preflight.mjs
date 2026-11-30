@@ -23,16 +23,15 @@ const zaloSessionFaults = {
   WEB_ORIGIN_UNEXPECTED: 'Trình duyệt nền đang ở trang khác, không phải Zalo Web.',
 };
 
-const chromeConnectedSessions = new Set(['connected', 'synthetic', ...Object.keys(zaloSessionFaults)]);
+const chromeConnectedSessions = new Set(['connected', ...Object.keys(zaloSessionFaults)]);
+const demoDetails = {
+  chrome: 'Kho mẫu không kết nối Chrome để quét Zalo.',
+  zalo: 'Kho mẫu chưa xác minh tài khoản Zalo thật.',
+  gmail: 'Kho mẫu chưa xác minh tài khoản Gmail thật.',
+};
 
 async function checkChrome(db, dirs, signal) {
   let status = systemStatus(db);
-  if (dirs.mode === 'mock') {
-    if (status.browser_session === 'BROWSER_UNAVAILABLE' || status.browser_session === 'BROWSER_CLOSED') {
-      return { ok: false, step: 'chrome', code: status.browser_session, message: 'Trình duyệt Chrome của hệ thống chưa sẵn sàng.' };
-    }
-    return { ok: true, step: 'chrome', detail: 'Trình duyệt Chrome của hệ thống đã kết nối.' };
-  }
   if (!desktopChromeExecutable()) {
     return {
       ok: false, step: 'chrome', code: 'BROWSER_UNAVAILABLE',
@@ -68,20 +67,6 @@ async function checkChrome(db, dirs, signal) {
 
 function checkZalo(db, dirs) {
   const status = systemStatus(db);
-  if (dirs.mode === 'mock') {
-    if (Object.hasOwn(zaloSessionFaults, status.browser_session)) {
-      return {
-        ok: false, step: 'zalo', code: status.browser_session,
-        canLogin: status.browser_session === 'LOGIN_REQUIRED',
-        message: zaloSessionFaults[status.browser_session],
-      };
-    }
-    const activeCount = db.prepare("SELECT COUNT(*) AS c FROM groups WHERE state='active'").get().c;
-    return {
-      ok: true, step: 'zalo',
-      detail: activeCount ? 'Đã đăng nhập Zalo · đang theo dõi ' + activeCount + ' nhóm.' : 'Đã đăng nhập Zalo và sẵn sàng.',
-    };
-  }
   const accountId = setting(db, 'account_id', null);
   if (!accountId) {
     return {
@@ -207,11 +192,13 @@ async function checkGemini(db, { signal, queryGemini = queryGeminiModels, platfo
 
 export async function checkPreflightStep(db, dirs, step, options = {}) {
   const parsed = preflightStep.parse(step);
+  if (dirs.mode === 'mock' && Object.hasOwn(demoDetails, parsed)) {
+    return { ok: false, step: parsed, demo: true, message: demoDetails[parsed] };
+  }
   if (parsed === 'system') return checkSystem(db, dirs, options);
   if (parsed === 'chrome') return checkChrome(db, dirs, options.signal);
   if (parsed === 'zalo') return checkZalo(db, dirs);
   if(parsed==='gmail') {
-    if(dirs.mode==='mock') return {ok:true,step:'gmail',detail:'Hộp thư mẫu sẵn sàng.'};
     const expected=setting(db,'mail_expected_account');
     if(!expected) return {ok:false,step:'gmail',code:'MAIL_ACCOUNT_REQUIRED',message:'DIMO chưa cấu hình hộp thư cần kiểm tra.'};
     try {

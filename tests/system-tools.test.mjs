@@ -217,6 +217,48 @@ test('preflight shows missing tools with an install button that confirms the com
   assert.equal(existsSync(join(root, 'data')), true);
 });
 
+test('sample connections never count as real sign-ins on the API or dashboard', {
+  skip: process.env.DIMO_TEST_BROWSER !== '1',
+}, async t => {
+  const { root, closers } = scratch(t, 'dimo-demo-preflight-');
+  const dirs = paths('mock', join(root, 'sample'));
+  const db = openStore(dirs);
+  skipAutoTours(db);
+  const steps = ['chrome', 'zalo', 'gmail'];
+  for (const step of steps) {
+    const result = await checkPreflightStep(db, dirs, step);
+    assert.equal(result.ok, false);
+    assert.equal(result.demo, true);
+  }
+  db.close();
+
+  const live = paths('live', join(root, 'live'));
+  const liveDb = openStore(live);
+  try {
+    assert.equal((await checkPreflightStep(liveDb, live, 'zalo')).code, 'LOGIN_REQUIRED');
+    assert.equal((await checkPreflightStep(liveDb, live, 'gmail')).code, 'MAIL_ACCOUNT_REQUIRED');
+  } finally { liveDb.close(); }
+
+  const dashboard = await startDashboard(dirs, {
+    preflightCheck: (store, paths, step) => steps.includes(step)
+      ? checkPreflightStep(store, paths, step) : { ok: true, step },
+  });
+  closers.push(() => dashboard.close());
+  const browser = await chromium.launch({ channel: 'chrome' });
+  closers.push(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(dashboard.url + '&preflight=1');
+  await page.getByText('Đang dùng kho mẫu', { exact: true }).waitFor();
+  for (const step of steps) {
+    const item = page.locator('[data-step="' + step + '"][data-status="demo"]');
+    await item.waitFor();
+    assert.equal(await item.getAttribute('data-status'), 'demo');
+    assert.match(await item.innerText(), /Chế độ mẫu/u);
+  }
+  await page.getByRole('button', { name: 'Mở sổ giá mẫu' }).click();
+  await page.locator('#preflight-screen').waitFor({ state: 'hidden' });
+});
+
 test('the Codex CLI bundled with the Codex desktop app is found without PATH', () => {
   const packages = () => ['OpenAI.Codex_26.9.1.0_x64__abc', 'OpenAI.Codex_26.10.0.0_x64__abc', 'OpenAI.CodexPrimaryRuntime.v26_1.0_x64__def', 'bad;name'];
   assert.deepEqual(codexAppCandidates({ ProgramFiles: join('X:', 'PF') }, 'win32', { listPackages: packages }), [

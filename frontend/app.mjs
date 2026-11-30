@@ -1890,6 +1890,7 @@ function renderPreflight() {
     error: badge('cancelled', 'Lỗi'),
     skipped: badge('unknown', 'Đã bỏ qua'),
     locked: badge('unknown', 'Tạm khóa'),
+    demo: badge('info', 'Chế độ mẫu'),
   }[item.status] ?? '');
   const stepGlyph = status => status === 'ok' ? '✓' : status === 'error' ? '!' : status === 'skipped' ? '»' : status === 'locked' ? '–' : status === 'running' ? '' : '·';
   const installButton = (tool, command) => command
@@ -1916,6 +1917,8 @@ function renderPreflight() {
   const running = !!preflightState.runningStep;
   const allOk = preflightOrder.every(def => ['ok', 'locked'].includes(preflightState.steps[def.id]?.status));
   const anyError = preflightOrder.some(def => preflightState.steps[def.id]?.status === 'error');
+  const demo = preflightState.steps.chrome?.status === 'demo';
+  const demoComplete = demo && preflightOrder.every(def => !['pending', 'running'].includes(preflightState.steps[def.id]?.status));
   const canLogin = preflightState.steps.zalo?.canLogin && !running;
 
   preflightSkipBtn.disabled = !eligible;
@@ -1925,7 +1928,8 @@ function renderPreflight() {
   preflightRetryBtn.hidden = running || !anyError;
   preflightZaloLoginBtn.hidden = !canLogin;
   preflightGmailLoginBtn.hidden = running || !preflightState.steps.gmail?.canLogin;
-  preflightReadonlyBtn.hidden = running || eligible || !anyError;
+  preflightReadonlyBtn.hidden = running || eligible || (demo ? !demoComplete : !anyError);
+  preflightReadonlyBtn.textContent = demo ? 'Mở sổ giá mẫu' : 'Chỉ xem dữ liệu đã lưu';
 
   if (allOk && !running) {
     preflightMascot.dataset.mood = 'ready';
@@ -1940,6 +1944,11 @@ function renderPreflight() {
     preflightRuleEl.textContent = eligible
       ? 'Zalo và ít nhất một mô hình AI đã kết nối. Bạn có thể bấm Bỏ qua để dừng bước đang kiểm tra và vào ngay.'
       : 'Cần Zalo đã đăng nhập và ít nhất Codex hoặc Gemini kết nối thành công mới có thể bỏ qua.';
+  } else if (demo) {
+    preflightMascot.dataset.mood = 'demo';
+    preflightTitle.textContent = 'Đang dùng kho mẫu';
+    preflightCaption.textContent = 'Bạn có thể xem dữ liệu mẫu. Để quét thật, hãy thiết lập kho live và đăng nhập tài khoản của bạn.';
+    preflightRuleEl.textContent = '';
   } else if (eligible) {
     preflightMascot.dataset.mood = 'ready';
     preflightTitle.textContent = 'Đủ điều kiện để bắt đầu';
@@ -1982,7 +1991,7 @@ async function runPreflight() {
 
   for (const def of preflightOrder) {
     if (runId !== preflightState.runId) return;
-    if (def.id === 'zalo' && preflightState.steps.chrome?.status !== 'ok') {
+    if (def.id === 'zalo' && preflightState.steps.chrome?.status === 'error') {
       preflightState.steps.zalo = {
         status: 'error',
         detail: 'Chưa thể kiểm tra đăng nhập Zalo vì bước kết nối Chrome chưa thành công.',
@@ -2013,6 +2022,8 @@ async function runPreflight() {
           isSelectedEngine: !!result.isSelectedEngine,
           items: result.items ?? null,
         };
+      } else if (result.demo) {
+        preflightState.steps[def.id] = { status: 'demo', detail: result.message };
       } else if (result.locked) {
         preflightState.steps[def.id] = { status: 'locked', detail: result.message ?? humanNotice(result.code) };
       } else {
@@ -2086,6 +2097,10 @@ preflightGmailLoginBtn.addEventListener('click',async()=>{
   } finally {preflightGmailLoginBtn.disabled=false;}
 });
 preflightReadonlyBtn.addEventListener('click', () => {
+  if (preflightState.steps.chrome?.status === 'demo') {
+    finishPreflight('Đang mở sổ giá mẫu.', 'info');
+    return;
+  }
   finishPreflight('Đang mở chế độ xem dữ liệu đã lưu cục bộ. Một số kết nối hệ thống cần được kiểm tra lại trước khi quét mới.', 'warning');
 });
 preflightZaloLoginBtn.addEventListener('click', async () => {

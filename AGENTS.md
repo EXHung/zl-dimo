@@ -6,6 +6,8 @@ Hệ thống nội bộ dùng Zalo Web hoặc Mock Collector, SQLite cục bộ,
 
 Nếu đang làm việc trên máy Mac đích, hãy tự thực hiện [quy trình cài và bàn giao](docs/CROSS_PLATFORM.md#dành-cho-agent-cài-macos). Cài các phụ thuộc còn thiếu, chạy bộ cài và bộ kiểm thử, mở chính shortcut trên Desktop để kiểm tra dashboard. Chỉ báo hoàn thành khi các bước kiểm tra đạt. Sau đó báo người dùng ra Desktop và bấm đúp **Dimo Travel**. Nếu thiếu quyền, phiên Desktop hoặc cần người dùng đăng nhập, hãy báo cụ thể phần còn chờ.
 
+Nếu DIMO đã được cài trên máy này, làm theo [quy trình cập nhật tại chỗ](docs/CROSS_PLATFORM.md#cập-nhật-dimo-trên-macos). Dùng đúng thư mục mà shortcut đang mở, giữ kho hiện có và kiểm tra lại bằng chính shortcut.
+
 ## Khi phát triển hoặc vận hành
 
 1. Đọc [ROADMAP.md](ROADMAP.md), tiếp tục từ hàng chưa nghiệm thu, cập nhật chứng cứ sau mỗi phase.

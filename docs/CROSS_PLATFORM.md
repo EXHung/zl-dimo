@@ -64,6 +64,23 @@ Khi người dùng giao việc cài đặt, hãy thực hiện các bước dư�
    Xác nhận Chrome mở dashboard DIMO từ chính shortcut và màn **Kiểm tra hệ thống** tải được. Kiểm tra **Codex** báo sẵn sàng nếu đã đăng nhập, và **Gemini** hiện **Tạm khóa**. Việc cài thử chỉ cần kho mẫu, nên không cần đăng nhập Zalo hoặc Gmail để vượt qua bước này.
 5. Khi bộ test đạt và dashboard mở được, báo người dùng **“Đã cài và kiểm tra Dimo Travel. Bạn ra Desktop và bấm đúp Dimo Travel để mở.”** Kèm kết quả test và tình trạng Codex. Nếu còn lỗi hoặc cần đăng nhập, báo bước đã đạt và phần đang chờ. Giữ thư mục cài ở nguyên vị trí để shortcut tiếp tục hoạt động.
 
+## Cập nhật DIMO trên macOS
+
+Khi cập nhật máy Mac đã cài DIMO, dùng tài khoản đang sử dụng ứng dụng và làm theo các bước sau.
+
+1. Xác nhận `uname -s` trả về `Darwin`. Kiểm tra `~/Desktop/Dimo Travel.app/Contents/MacOS/dimo-travel` để tìm đúng thư mục repo mà shortcut đang mở. Ghi nhận tùy chọn `--live` và `--data-dir` nếu có. Giữ nguyên shortcut, chế độ kho, thư mục dữ liệu và các phiên đăng nhập hiện có.
+2. Trong đúng thư mục repo, kiểm tra `git remote -v`, `git status --short` và nhánh đang dùng. Với bản cài theo `main` và cây làm việc sạch, chạy các lệnh sau. Nếu có sửa đổi cục bộ, nhánh riêng hoặc xung đột, báo rõ để bảo toàn thay đổi.
+
+   ```sh
+   git pull --ff-only origin main
+   npm ci --ignore-scripts --no-fund
+   DIMO_TEST_BROWSER=1 npm test
+   ```
+
+3. Chờ các lượt đang chạy kết thúc rồi mở lại shortcut bằng `open "$HOME/Desktop/Dimo Travel.app"`. Nếu dashboard cũ vẫn chạy, dừng đúng tiến trình dashboard của bản cài khi đã rảnh rồi mở lại shortcut. Giữ nguyên tác vụ quét nền.
+4. Mở **Kiểm tra hệ thống**. Với kho mẫu, ba bước **Kết nối Chrome**, **Đăng nhập Zalo** và **Đăng nhập Gmail** phải ghi **Chế độ mẫu**. Bấm **Mở sổ giá mẫu** để xác nhận dashboard mở được. Với kho thật, xem kết quả xác minh thực tế của Zalo và Gmail. Báo rõ mục cần người dùng đăng nhập hoặc bật quét nền nếu có. Chỉ kiểm tra trạng thái kết nối trong lượt cập nhật.
+5. Báo commit đã cài, kết quả test và tình trạng kiểm tra hệ thống. Khi shortcut đã mở được bản mới, báo người dùng có thể ra Desktop và bấm đúp **Dimo Travel**.
+
 ## Tùy chọn nâng cao
 
 Để đăng ký MCP vào Codex, có thể thêm `-RegisterMcp` vào lệnh cài trên Windows hoặc đặt biến `DIMO_REGISTER_MCP=1` trước lệnh `bash deploy/macos/install.sh`.
