@@ -143,6 +143,7 @@ test('dashboard shows the Codex quota, waits for the reset and continues the ana
   setSetting(db, 'manual_scan_job', { id: 'scan', kind: 'next', status: 'done', updatedAt: new Date(Date.now() - 60000).toISOString(),
     groups: 1, done: 1, saved: 10, partial: 0, errors: [], analysis: 'quota_exhausted' });
   let reading = limits(12, 100);
+  setSetting(db, 'codex_quota', normalizeRateLimits(reading));
   const runs = [];
   const dashboard = await startDashboard(dirs, { readQuota: async () => reading,
     analysisRunner: async store => { runs.push(1); await new Promise(resolve => setTimeout(resolve, 600)); settle(store, 10); return 'processed'; } });
