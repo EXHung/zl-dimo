@@ -79,6 +79,14 @@ async function session(dataDir, previousPid = null) {
   }, { timeoutMs: 60000, everyMs: 500, what: 'dashboard session' });
 }
 
+function shortcutError(base) {
+  try {
+    const codes = readFileSync(join(base, 'shortcut.stderr'), 'utf8').trim().split(/\r?\n/u)
+      .filter(line => /^[A-Z][A-Z0-9_]{2,70}$/.test(line));
+    return codes.at(-1) ?? null;
+  } catch { return null; }
+}
+
 function visionJob(dataDir) {
   const out = spawnSync(process.execPath, ['-e', `const {DatabaseSync}=require('node:sqlite');const db=new DatabaseSync(process.argv[1],{readOnly:true});
     const row=db.prepare("SELECT value FROM settings WHERE key='vision_job'").get();console.log(row?.value ?? 'null');`,
@@ -154,6 +162,10 @@ try {
     if (mac) {
       const launcher = join(shortcut, 'Contents', 'MacOS', 'dimo-travel');
       assert.ok(spawnSync('test', ['-x', launcher]).status === 0, 'the app launcher is executable');
+      const target = "'" + join(base, 'shortcut.stderr').replaceAll("'", "'\\''") + "'";
+      const script = readFileSync(launcher, 'utf8');
+      assert.ok(script.includes('>/dev/null 2>&1'), 'the launcher has a diagnostics redirect');
+      writeFileSync(launcher, script.replace('>/dev/null 2>&1', '>/dev/null 2>> ' + target));
     }
     return { base, shortcut, spaceInPath: base.includes(' ') };
   });
@@ -247,15 +259,17 @@ try {
     const started = [...new Set([...running.pids, ...children(current.pid)])];
     assert.equal(visionJob(dataDir)?.status, 'running', 'Codex completed before the restart could be tested');
     process.kill(current.pid, 'SIGKILL');
-    const left = await until(() => { const rest = started.filter(alive); return rest.length ? null : 'none'; },
-      { timeoutMs: 180000, everyMs: 5000, what: 'Codex processes to exit' }).catch(() => started.filter(alive));
+    const stopped = [current.pid, ...started];
+    const left = await until(() => { const rest = stopped.filter(alive); return rest.length ? null : 'none'; },
+      { timeoutMs: 180000, everyMs: 5000, what: 'dashboard and child processes to exit' }).catch(() => stopped.filter(alive));
     if (Array.isArray(left)) {
       for (const pid of left) try { process.kill(pid, 'SIGKILL'); } catch {}
       throw new Error('processes still running after the dashboard died: ' + left.join(','));
     }
     const previous = current.pid;
     launch(shortcut);
-    current = await session(dataDir, previous);
+    try { current = await session(dataDir, previous); }
+    catch (error) { throw new Error(`${error.message} (shortcut: ${shortcutError(base) ?? 'no error code'})`); }
     await page.goto(current.origin + '/#session=' + current.token);
     await page.getByText('Lượt Codex trước bị dừng giữa chừng.', { exact: false }).waitFor();
     await continueWithCodex();

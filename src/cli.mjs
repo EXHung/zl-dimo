@@ -150,8 +150,10 @@ async function run() {
         ...(options.live ? { readQuota: readCodexRateLimits, weatherFetch: fetchOpenMeteo } : {}) });
     } catch (error) {
       lock?.close();
+      if (sharedChrome && [5, 6].includes(error.errcode)) throw new Error('DASHBOARD_BUSY');
       throw error;
     }
+    if (sharedChrome && process.connected) process.disconnect();
     process.stdout.write('DIMO local dashboard · ' + dashboard.url + '\n');
     close = () => {
       process.off('SIGINT', close);
@@ -178,14 +180,21 @@ async function run() {
     if (!session) {
       const cliArgs = [join(project, 'src', 'cli.mjs'), 'dashboard', ...(options.live ? ['--live'] : []),
         ...(options['data-dir'] ? ['--data-dir', options['data-dir']] : [])];
-      const child = spawn(process.execPath, cliArgs, { detached: true, stdio: 'ignore', windowsHide: true });
+      const child = spawn(process.execPath, cliArgs, { detached: true,
+        stdio: sharedChrome ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore', windowsHide: true });
+      let startupError = null;
+      child.once('error', () => { startupError = 'DASHBOARD_START_FAILED'; });
+      child.once('message', message => {
+        if (/^[A-Z][A-Z0-9_]{2,70}$/.test(message?.dashboardError ?? '')) startupError = message.dashboardError;
+      });
+      child.channel?.unref();
       child.unref();
       for (let attempt = 0; attempt < 40; attempt++) {
         await delay(250);
         session = await readHealthySession(sessionFile,options.live);
-        if (session) break;
+        if (session || startupError) break;
       }
-      if (!session) throw new Error('DASHBOARD_START_FAILED');
+      if (!session) throw new Error(startupError ?? 'DASHBOARD_START_FAILED');
     }
     const target = session.origin + '/#session=' + session.token + '&preflight=1';
     if (sharedChrome && !session.health.sharedChrome) throw new Error('DASHBOARD_BUSY');
@@ -519,5 +528,6 @@ run().catch(error => {
   const publicCode = /^[A-Z][A-Z0-9_]{2,70}$/.test(error.message) ? error.message :
     error instanceof z.ZodError ? 'INVALID_ARGUMENTS' : (error.code ?? 'DIMO_ERROR');
   process.stderr.write(publicCode + '\n');
+  if (process.connected) process.send({ dashboardError: publicCode }, () => { if (process.connected) process.disconnect(); });
   process.exitCode = 1;
 });
