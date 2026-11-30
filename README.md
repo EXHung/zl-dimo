@@ -18,7 +18,7 @@ cd zl-dimo
 npm ci --ignore-scripts --no-fund
 ```
 
-- **Zalo**. Chạy `node src/cli.mjs login --live --confirmed`, quét QR trong Chrome riêng rồi đóng cửa sổ. Thêm từng nhóm bạn đồng ý cho hệ thống đọc bằng `node src/cli.mjs groups enroll --live --name "Tên nhóm của bạn" --confirmed --approve-read`. Bước này thiết lập tài khoản Zalo và cấu hình Collector cho kho mới. Để bật quét nền, làm theo hướng dẫn live cho [Windows và macOS](docs/CROSS_PLATFORM.md).
+- **Zalo**. Chạy `node src/cli.mjs login --live --confirmed`, quét QR trong Chrome riêng rồi đóng cửa sổ. Thêm từng nhóm bạn đồng ý cho hệ thống đọc bằng `node src/cli.mjs groups enroll --live --name "Tên nhóm của bạn" --confirmed --approve-read`. Bước này thiết lập tài khoản Zalo và cấu hình Collector cho kho mới. Để bật quét nền, làm theo hướng dẫn live cho [Windows và macOS](docs/CROSS_PLATFORM.md). Trên macOS, dashboard giữ Chrome DIMO nên thêm nhóm bằng **Quét nhóm** ngay trong dashboard. Lệnh `groups enroll` chỉ chạy được khi dashboard đã đóng.
 - **Gmail**. Chạy `node src/cli.mjs mail account --live --account you@example.com --confirmed` với địa chỉ của bạn. Chạy `node src/cli.mjs mail open --live` và tự đăng nhập trong Chrome riêng. Đóng cửa sổ Gmail DIMO, rồi xác minh bằng `node src/cli.mjs mail check --live`.
 - **Dashboard**. Chạy `node src/cli.mjs dashboard --live` và mở liên kết cục bộ được in trong Terminal. Giữ cửa sổ Terminal mở khi dùng dashboard.
 
@@ -79,6 +79,12 @@ Khi đã hoàn thành hoặc bỏ qua, hướng dẫn không tự hiện lại. 
 Nội dung các bước nằm trong `frontend/tours.mjs`. Để thêm bước, gắn `data-tour="tên"` cho phần tử cần chỉ, rồi thêm một mục `{ target, view, title, text }` vào danh sách. Muốn giới thiệu tính năng mới cho người đã xem hướng dẫn, tăng `version` của hướng dẫn và đặt `since` cho các bước mới; khi đó chỉ những bước này hiện lại.
 
 Tại **Thao tác**, **Quét nhóm** đọc danh sách hội thoại và mở hộp chọn nhóm mới. **Quét tin tất cả** đọc lịch sử Zalo Web còn mở được của các nhóm đang theo dõi và đã được duyệt. **Quét tin nhóm đã lưu** tiếp tục từ checkpoint. Các nút cần Collector đang chạy. Tiến độ và lỗi hiển thị trên trang. Khi quyền phân tích nhóm đủ, lượt quét tin có thể chạy Codex CLI cục bộ qua MCP sau khi lưu dữ liệu.
+
+**Trên macOS**, dashboard, Zalo Web và Gmail dùng chung một Chrome DIMO. Vì hồ sơ Chrome đó chỉ mở được một lần, chính dashboard chạy các lượt quét Zalo trên **một tab Zalo duy nhất**. Đó cũng là tab dùng để đăng nhập và để Kiểm tra hệ thống xác minh phiên.
+- Các nút quét chạy khi dashboard đang mở, kể cả khi quét nền định kỳ đang tắt. Trạng thái quét hiện **Quét khi bấm nút**.
+- Quét nền định kỳ chạy sau khi bật bằng `node src/cli.mjs enable --live`, và cũng chỉ chạy khi dashboard đang mở. Không cần LaunchAgent. Tác vụ nền cũ nếu còn sẽ tự thoát, không mở Chrome thứ hai.
+- Tab Zalo mở phía sau để không che dashboard. Đừng mở thêm tab Zalo Web khác trong Chrome DIMO.
+- Nếu thoát Chrome DIMO, lượt quét dừng và chờ. DIMO không tự mở lại Chrome; bấm shortcut **Dimo Travel** để mở lại.
 
 **Quét người** nằm cạnh Quét nhóm. Nút này chỉ đọc danh sách hội thoại để tìm các cuộc trò chuyện 1–1, không mở hay đọc tin nhắn, rồi mở hộp chọn. Tick người cần theo dõi và bấm **Thêm vào theo dõi**.
 - DIMO phân biệt người theo ID hội thoại của Zalo. Hai người trùng tên vẫn là hai dòng (hộp chọn ghi thêm 4 số cuối của mã). Người đổi tên vẫn là cùng một dòng và tên được cập nhật ở lần Quét người sau.

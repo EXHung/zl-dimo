@@ -258,6 +258,9 @@ async function run() {
       }
       case 'collect': {
         if (options.live && options.fixture) throw new Error('FIXTURE_REQUIRES_MOCK');
+        // macOS: the dashboard's Chrome holds the Zalo profile and the dashboard runs the scan (src/hosted-collector.mjs).
+        // A background task left from an earlier install ends here instead of starting a second Chrome on that profile.
+        if (sharedChrome && !options.once) { out({ collector: 'dashboard' }); break; }
         if (options.live && !options.once && !setting(db, 'enabled', false)) break;
         const seconds = number('interval', z.number().int().min(90).max(1800)) ?? 120;
         const adapter = options.live

@@ -5,7 +5,7 @@ Cài sẵn Git, Node.js 24.14 trở lên thuộc dòng 24.x (kèm npm) và Googl
 | Nền tảng | Dữ liệu mặc định | Khởi động khi đăng nhập | Mức kiểm chứng |
 | --- | --- | --- | --- |
 | Windows x64 | `%LOCALAPPDATA%\DIMO Zalo Intelligence\mock` hoặc `live` | Task Scheduler trong phiên người dùng | Windows hiện tại chạy bộ test, Chrome và Codex MCP synthetic. |
-| macOS Apple Silicon / Intel | `~/Library/Application Support/DIMO Zalo Intelligence/mock` hoặc `live` | LaunchAgent | Apple Silicon đã chạy bộ test Chrome và luồng Codex qua shortcut trên [GitHub Actions](https://github.com/EXHung/zl-dimo/actions/runs/46171482173). Intel chưa kiểm chứng. |
+| macOS Apple Silicon / Intel | `~/Library/Application Support/DIMO Zalo Intelligence/mock` hoặc `live` | Dashboard, trên tab Zalo của Chrome DIMO dùng chung | Apple Silicon đã chạy bộ test Chrome và luồng Codex qua shortcut trên [GitHub Actions](https://github.com/EXHung/zl-dimo/actions/runs/46171482173). Intel chưa kiểm chứng. |
 | Windows ARM64 | Kiến trúc thư mục tương tự | Task Scheduler | Chưa kiểm chứng. |
 
 ## Windows
@@ -54,7 +54,7 @@ Khi người dùng giao việc cài đặt, hãy chuẩn bị kho thật và bà
 
    Nếu đã có kho thật ở đường dẫn tùy chỉnh, dùng `--data-dir` với CLI và `DIMO_DATA_DIR` với script. Dùng thư mục live riêng khi chuyển từ kho mẫu. Giữ dữ liệu và hồ sơ trình duyệt cũ tại chỗ.
 4. Mở **Kiểm tra hệ thống** trong dashboard live. Nếu cần thiết lập Zalo lần đầu và nút đăng nhập chưa xuất hiện, chạy `node src/cli.mjs login --live --confirmed` để mở đúng Chrome DIMO và để người dùng tự quét QR. Hỏi địa chỉ Gmail công việc nếu chưa cấu hình, lưu bằng `node src/cli.mjs mail account --live --account ĐỊA_CHỈ_EMAIL --confirmed` và để người dùng tự đăng nhập qua **Mở Gmail DIMO** hoặc `node src/cli.mjs mail open --live`. Kiểm tra lại sau khi người dùng đóng cửa sổ đăng nhập.
-5. Khi người dùng duyệt nhóm được đọc và yêu cầu quét nền, làm theo [phần thêm nhóm](../README.md#thiết-lập-lần-đầu). Sau khi đã có nhóm được duyệt, dùng `DIMO_LIVE=1 DIMO_INSTALL_AGENT=1 bash deploy/macos/install.sh` để đăng ký LaunchAgent nếu chưa có, rồi dùng `DIMO_LIVE=1 bash deploy/macos/start.sh` để bật. Với máy đã có LaunchAgent đúng kho, dùng tác vụ đó. Nếu chưa đủ điều kiện, báo rõ mục đang chờ trên màn kiểm tra.
+5. Trên Mac, dashboard tự chạy quét Zalo trong Chrome DIMO dùng chung, nên không cần LaunchAgent. Người dùng thêm nhóm và liên hệ bằng **Quét nhóm** và **Quét người** trong dashboard. Nếu người dùng muốn quét nền định kỳ, sau khi đã có nhóm được duyệt, chạy `node src/cli.mjs enable --live`; quét định kỳ chỉ chạy khi dashboard đang mở. Nếu chưa đủ điều kiện, báo rõ mục đang chờ trên màn kiểm tra.
 6. Xác nhận `doctor --live` báo `integrity: "ok"` và chạy `DIMO_TEST_BROWSER=1 npm test`. Kiểm tra shortcut có tệp chạy và thông tin ứng dụng hợp lệ:
 
    ```sh
@@ -79,7 +79,7 @@ Khi cập nhật máy Mac đã cài DIMO, dùng tài khoản đang sử dụng �
    DIMO_TEST_BROWSER=1 npm test
    ```
 
-3. Nếu shortcut cũ đang mở kho mẫu, thực hiện các bước chuẩn bị kho thật và tạo shortcut live trong [quy trình cài ở trên](#dành-cho-agent-cài-macos). Với shortcut live, giữ nguyên cấu hình. Chờ các lượt đang chạy kết thúc rồi mở lại shortcut bằng `open "$HOME/Desktop/Dimo Travel.app"`. Nếu dashboard cũ vẫn chạy, dừng đúng tiến trình dashboard khi đã rảnh rồi mở lại shortcut. Giữ nguyên tác vụ quét nền.
+3. Nếu shortcut cũ đang mở kho mẫu, thực hiện các bước chuẩn bị kho thật và tạo shortcut live trong [quy trình cài ở trên](#dành-cho-agent-cài-macos). Với shortcut live, giữ nguyên cấu hình. Chờ các lượt đang chạy kết thúc rồi mở lại shortcut bằng `open "$HOME/Desktop/Dimo Travel.app"`. Nếu dashboard cũ vẫn chạy, dừng đúng tiến trình dashboard khi đã rảnh rồi mở lại shortcut. Quét Zalo chạy trong dashboard. LaunchAgent cũ nếu còn sẽ tự thoát, không cần gỡ.
 4. Xác nhận shortcut truyền `--live`, rồi mở **Kiểm tra hệ thống** để xem trạng thái Zalo và Gmail của kho thật. Nếu cần đăng nhập lần đầu, mở đúng trình duyệt DIMO để người dùng tự đăng nhập theo quy trình cài. Báo rõ mục nào đang chờ. Chỉ kiểm tra trạng thái kết nối trong lượt cập nhật.
 5. Báo commit đã cài, kết quả test và tình trạng kiểm tra hệ thống. Khi shortcut đã mở được bản mới, báo người dùng có thể ra Desktop và bấm đúp **Dimo Travel**.
 

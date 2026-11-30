@@ -186,13 +186,17 @@ export async function checkEnvironment(db, dirs, { chrome, selectors, requireCol
   const roomy = freeGb === null || freeGb >= 1;
   add('storage', 'Thư mục dữ liệu', writable && roomy, true, !writable ? 'Không ghi được vào thư mục dữ liệu.'
     : freeGb === null ? 'Ghi được.' : 'Còn trống ' + freeGb.toFixed(1).replace('.', ',') + ' GB' + (roomy ? '.' : ', cần ít nhất 1 GB.'));
-  if (dirs.mode === 'live') {
+  if (dirs.mode === 'live' && !requireCollector) {
+    // macOS with the shared Chrome: the dashboard runs the Zalo scan in its own tab, no background task is used.
+    add('service', 'Quét Zalo', true, false, 'Chạy trong dashboard, trên tab Zalo của Chrome DIMO, khi dashboard đang mở. ' +
+      'Không cần tác vụ quét nền.');
+  } else if (dirs.mode === 'live') {
     const service = await serviceInstalled(dirs.mode, run);
     const script = windows ? 'deploy\\windows\\install.ps1 -Live' : 'DIMO_LIVE=1 deploy/macos/install.sh';
-    const serviceDetail = service ? 'Đã cài, tự chạy khi đăng nhập máy.'
-      : requireCollector ? 'Chưa cài. Trong thư mục DIMO, chạy ' + script + '.'
-      : 'Chưa cài. Vẫn có thể kiểm tra phiên Zalo.';
-    add('service', 'Tác vụ quét nền Zalo', service, requireCollector, serviceDetail);
+    add('service', 'Tác vụ quét nền Zalo', service, true, service ? 'Đã cài, tự chạy khi đăng nhập máy.'
+      : 'Chưa cài. Trong thư mục DIMO, chạy ' + script + '.');
+  }
+  if (dirs.mode === 'live') {
     add('selectors', 'Cấu hình Zalo Web', Boolean(selectors), true, selectors ? 'Đã có.' : 'Thiếu tệp cấu hình nhận diện Zalo Web.');
   }
   return items;

@@ -58,6 +58,7 @@ const statusLabels = {
   unverified: ['Chưa xác minh','info'], needs_review: ['Cần xác minh','warning'], cancelled: ['Đã hủy','error'],
   stop_sell: ['Đóng bán','error'], sold_out: ['Hết phòng','warning'],
   never_started: ['Chưa chạy','info'], waiting_groups: ['Chờ nhóm','info'], heartbeat_stale: ['Cần kiểm tra','warning'],
+  manual_only: ['Quét khi bấm nút','info'],
   action_required: ['Cần thao tác','warning'], crashed: ['Đã gặp lỗi','error'],
   done: ['Đã xong','success'], failed: ['Chưa hoàn tất','warning'], queued: ['Đã xếp hàng','info'],
 };

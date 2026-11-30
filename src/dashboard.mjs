@@ -11,7 +11,8 @@ import { identifier, systemStatus } from './collector.mjs';
 import { codeStamp, localDate } from './runtime.mjs';
 import { latestWeeklyScan, weeklyLocalOffers } from './weekly-local-offers.mjs';
 import { rateDashboard, rateSources, saveRateSourceLink } from './rate-sources.mjs';
-import { enrollScanGroups, manualScanKind, requestManualScan, scanCandidates, scanFailures, scanStatus } from './manual-scans.mjs';
+import { enrollScanGroups, manualScanKind, requestManualScan, scanCandidates, scanFailures, scanInProgress, scanStatus } from './manual-scans.mjs';
+import { hostZaloScans } from './hosted-collector.mjs';
 import { codexModelId, codexModelState, modelProvider, scanCodexModels, selectCodexModel } from './codex-models.mjs';
 import { checkPreflightStep, launchZaloLogin, preflightStep } from './preflight.mjs';
 import { listMailMessages, listSupplierMail, mailOffersByValidity, mailScanSnapshot, mailSourceUrl, mailStats,
@@ -159,7 +160,7 @@ function data(db, dirs, params) {
 export async function startDashboard(dirs, { port = 0, listCodexModels = scanCodexModels, preflightCheck = checkPreflightStep,
   gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
   visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null,
-  sharedChrome = null } = {}) {
+  sharedChrome = null, zaloScanOptions = {} } = {}) {
   const build = codeStamp();
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
@@ -185,7 +186,9 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   };
   // "Tiếp tục phân tích" analyses the pending backlog in this process, without a new Zalo scan.
   let analysisTask = null;
-  const busy = () => !!visionTask || !!analysisTask || !!gmailScanner.status()?.busy;
+  // With the shared Chrome (macOS), this process also runs the Zalo scan; it starts once the server listens.
+  let zaloScans = null;
+  const busy = () => !!visionTask || !!analysisTask || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
   const startAnalysis = () => {
     analysisTask ??= runAnalysisJob(db, dirs, { ...(analysisRunner ? { runAnalyze: analysisRunner } : {}), signal: visionAbort.signal })
       .catch(() => {}).finally(() => { analysisTask = null; });
@@ -293,7 +296,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (request.method==='POST' && url.pathname==='/api/scan') {
         if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
         const {kind}=z.strictObject({kind:manualScanKind,confirmed:z.literal(true)}).parse(await body(request));
-        return send(202,JSON.stringify(requestManualScan(db,kind)));
+        return send(202,JSON.stringify(requestManualScan(db,kind,{hosted:!!zaloScans?.running()})));
       }
       if (request.method==='POST' && url.pathname==='/api/scan-enroll') {
         if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
@@ -386,7 +389,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         const cancel=()=>{ if(!response.writableEnded) controller.abort(); };
         response.once('close',cancel);
         try {
-          const result=await preflightCheck(db,dirs,step,{signal:controller.signal,workBrowser,sharedChrome});
+          const result=await preflightCheck(db,dirs,step,{signal:controller.signal,workBrowser,sharedChrome,zaloScans});
           if(response.writableEnded || controller.signal.aborted) return;
           return send(200,JSON.stringify(result));
         } catch(error) {
@@ -419,6 +422,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
     db.close();
     throw error;
   }
+  if (sharedChrome) zaloScans = hostZaloScans(dirs, sharedChrome, zaloScanOptions);
   return {
     url: origin + '/#session=' + token,
     close: () => new Promise((resolve, reject) => server.close(async error => {
@@ -432,9 +436,12 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       visionAbort.abort();
       await visionTask?.catch(() => {});
       await analysisTask?.catch(() => {});
+      zaloScans?.stop();
       db.close();
       await workBrowser.close().catch(()=>{});
+      // Closing Chrome also ends a Zalo read in progress, so the scan loop below finishes promptly.
       await sharedChrome?.close().catch(()=>{});
+      await zaloScans?.done.catch(()=>{});
       if (error) reject(error);
       else resolve();
     })),

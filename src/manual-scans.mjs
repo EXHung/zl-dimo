@@ -39,6 +39,10 @@ export function scanStatus(db) {
   return job;
 }
 
+export function scanInProgress(db) {
+  return busy.has(scanStatus(db)?.status);
+}
+
 export function scanFailures(db) {
   const job=scanStatus(db);
   const previous=setting(db,failureKey) ?? (!busy.has(job?.status) && job?.errors?.length ?
@@ -53,11 +57,13 @@ export function scanFailures(db) {
   return {kind:previous.kind,rows:[...rows.values()]};
 }
 
-export function requestManualScan(db,kind) {
+// hosted: the dashboard runs the collector itself (macOS). The scan buttons then work whether or not the periodic
+// background round is switched on.
+export function requestManualScan(db,kind,{hosted=false}={}) {
   return transaction(db,()=>{
     const prior=scanStatus(db);
     const heartbeat=setting(db,'heartbeat');
-    if(!setting(db,'enabled',false) || !heartbeat || Date.now()-Date.parse(heartbeat)>240000) throw new Error('SCAN_COLLECTOR_REQUIRED');
+    if(!(hosted || setting(db,'enabled',false)) || !heartbeat || Date.now()-Date.parse(heartbeat)>240000) throw new Error('SCAN_COLLECTOR_REQUIRED');
     if(busy.has(prior?.status) && Date.now()-Date.parse(prior.updatedAt)<240000) throw new Error('SCAN_IN_PROGRESS');
     const job={id:randomUUID(),kind:manualScanKind.parse(kind),status:'queued',updatedAt:now(),groups:0,done:0,saved:0,partial:0,errors:[]};
     const failures=scanFailures(db);

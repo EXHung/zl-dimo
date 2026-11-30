@@ -8,7 +8,7 @@ import { lockCollector, systemStatus } from './collector.mjs';
 import { queryCodexModels, queryGeminiModels, saveProviderModels, selectedAnalysisModel } from './codex-models.mjs';
 import { setSetting, setting } from './database.mjs';
 import { checkEnvironment, geminiLocked, geminiLockedMessage, installCommand, resolveTool } from './tools.mjs';
-import { interactiveLogin, loadWebSelectors, verifyZaloPage, WebCollector } from './web.mjs';
+import { interactiveLogin, loadWebSelectors, WebCollector } from './web.mjs';
 import { desktopChromeExecutable } from './work-browser.mjs';
 
 export const preflightStep = z.enum(['system', 'chrome', 'zalo', 'gmail', 'codex', 'gemini']);
@@ -65,7 +65,7 @@ async function checkChrome(db, dirs, signal) {
   };
 }
 
-async function checkZalo(db, dirs, { sharedChrome, signal }) {
+async function checkZalo(db, dirs, { sharedChrome, zaloScans, signal }) {
   const status = systemStatus(db);
   const accountId = setting(db, 'account_id', null);
   if (!accountId) {
@@ -74,18 +74,33 @@ async function checkZalo(db, dirs, { sharedChrome, signal }) {
       message: 'Chưa thiết lập tài khoản Zalo trên máy này. Hãy đăng nhập Zalo rồi kiểm tra lại.',
     };
   }
-  if (sharedChrome) {
+  // macOS: the dashboard's Chrome holds the Zalo profile and the dashboard runs the scan. The session is read in
+  // DIMO's one Zalo tab, between two reads of the scan, unless the scan has just confirmed it.
+  if (sharedChrome && zaloScans) {
+    const ready = { ok: true, step: 'zalo', detail: 'Đã xác minh phiên Zalo trong Chrome DIMO. Các nút quét chạy khi dashboard đang mở.' };
+    if (status.browser_session === 'connected' && !status.heartbeat_stale && zaloScans.running()) return ready;
+    if (signal?.aborted) throw new Error('PREFLIGHT_ABORTED');
+    let code = null;
     try {
-      await sharedChrome.withTabs(async context => verifyZaloPage(dirs, accountId, await context.newPage()), signal);
-      return { ok: true, step: 'zalo', detail: 'Đã xác minh phiên Zalo trong Chrome DIMO.' };
+      await zaloScans.verify(accountId);
     } catch (error) {
-      if (signal?.aborted || error.message === 'PREFLIGHT_ABORTED') throw new Error('PREFLIGHT_ABORTED');
-      const code = Object.hasOwn(zaloSessionFaults, error.message) ? error.message : 'WEB_APP_NOT_READY';
+      code = Object.hasOwn(zaloSessionFaults, error.message) ? error.message : 'WEB_APP_NOT_READY';
+    }
+    if (signal?.aborted) throw new Error('PREFLIGHT_ABORTED');
+    setSetting(db, 'browser_session', code ?? 'connected');
+    if (code) {
       const canLogin = code === 'LOGIN_REQUIRED' || code === 'ACCOUNT_MISMATCH';
       return { ok: false, step: 'zalo', code, canLogin, message: canLogin
         ? 'Mở tab Zalo trong Chrome DIMO và đăng nhập tài khoản đã cấu hình, rồi bấm Thử lại.'
         : zaloSessionFaults[code] };
     }
+    // A background scan that stopped itself for a sign-in resumes now, as after Mở đăng nhập Zalo on Windows.
+    const paused = !setting(db, 'enabled', false) && setting(db, 'collector_status') === 'action_required';
+    if (paused && db.prepare("SELECT 1 FROM groups WHERE state='active' AND open_approved=1").get()) {
+      setSetting(db, 'enabled', true);
+      setSetting(db, 'collector_status', 'connecting');
+    }
+    return ready;
   }
   if (Object.hasOwn(zaloSessionFaults, status.browser_session)) {
     return {
