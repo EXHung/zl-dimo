@@ -29,11 +29,14 @@ const withoutGpu = ['--disable-gpu'];
 // own start-up log, which then appears in the reason. Real stores never have it.
 const startupLog = ['--enable-logging=stderr', '--v=1'];
 
-// macOS: the scheduling state of this process (priority 4 means macOS runs it as background work).
+// macOS: the scheduling state of this process (priority 4 means macOS runs it as background work) and whether it runs
+// as arm64 or as x86_64 under Rosetta; a program it starts, Chrome included, tends to follow the same choice.
 function processState() {
   if (process.platform !== 'darwin') return null;
-  const out = spawnSync('ps', ['-o', 'pri=,ni=,stat=', '-p', String(process.pid)], { encoding: 'utf8' }).stdout ?? '';
-  return out.trim().replace(/\s+/gu, ' ') || null;
+  const run = (command, args) => spawnSync(command, args, { encoding: 'utf8' }).stdout?.trim() ?? '';
+  const ps = run('ps', ['-o', 'pri=,ni=,stat=', '-p', String(process.pid)]).replace(/\s+/gu, ' ');
+  return [ps, 'arch=' + process.arch, 'translated=' + (run('/usr/sbin/sysctl', ['-in', 'sysctl.proc_translated']) || '?')]
+    .filter(Boolean).join(' ');
 }
 
 // The live macOS dashboard owns one persistent Chrome context. The existing

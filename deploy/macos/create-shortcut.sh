@@ -31,13 +31,22 @@ const plist = `<?xml version="1.0" encoding="UTF-8"?>
   <true/>
   <key>NSAppSleepDisabled</key>
   <true/>
+  <key>LSArchitecturePriority</key>
+  <array>
+    <string>arm64</string>
+    <string>x86_64</string>
+  </array>
+  <key>LSRequiresNativeExecution</key>
+  <true/>
 </dict>
 </plist>
 `;
 const launcher = `#!/bin/bash
 set -euo pipefail
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
-${[nodeBin, cliPath, 'open', ...options].map(quote).join(' ')} >/dev/null 2>&1 || \\
+dimo_native=""
+if [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" == 1 ]]; then dimo_native="/usr/bin/arch -arm64 -x86_64"; fi
+$dimo_native ${[nodeBin, cliPath, 'open', ...options].map(quote).join(' ')} >/dev/null 2>&1 || \\
   (osascript -e 'display alert "Dimo Travel" message "Không khởi chạy được Dimo Travel. Nếu một cửa sổ Chrome DIMO cũ còn mở, hãy thoát hẳn nó (Cmd+Q) rồi bấm lại. Nếu vẫn lỗi, kiểm tra cài đặt Node.js và kho dữ liệu."' >/dev/null 2>&1 &)
 `;
 // The alert runs on its own and the launcher ends at once. While an alert waited for a click, macOS kept the app

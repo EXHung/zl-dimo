@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -89,4 +90,18 @@ export function localDate(timestamp = new Date()) {
 
 export function fold(value) {
   return value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('đ', 'd');
+}
+
+// Apple silicon, also when this process runs under Rosetta.
+export function appleSilicon() {
+  if (process.platform !== 'darwin') return false;
+  return spawnSync('/usr/sbin/sysctl', ['-n', 'hw.optional.arm64'], { encoding: 'utf8' }).stdout?.trim() === '1';
+}
+
+// The command that runs a program natively. macOS can start an app whose executable is a script (the Dimo Travel
+// shortcut) under Rosetta, and the Intel choice then carries on to what it starts: the dashboard, and the dashboard's
+// Chrome, which took minutes to load translated. On Apple silicon the program runs as arm64, or as x86_64 only when it
+// has no arm64 build.
+export function nativeCommand(command, args, { platform = process.platform, arm = appleSilicon } = {}) {
+  return platform === 'darwin' && arm() ? ['/usr/bin/arch', ['-arm64', '-x86_64', command, ...args]] : [command, args];
 }

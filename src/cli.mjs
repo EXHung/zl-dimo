@@ -24,7 +24,7 @@ import { excludedGroupKey } from './group-exclusions.mjs';
 import { createWorkBrowser, dashboardChromeProfile, desktopChromeExecutable, launchVisibleChrome, workChromeProfile } from './work-browser.mjs';
 import { createSharedChrome } from './shared-chrome.mjs';
 import { buildReport, renderReport, writeReport } from './reporting.mjs';
-import { codeStamp, json, localDate, parse, paths, project } from './runtime.mjs';
+import { codeStamp, json, localDate, nativeCommand, parse, paths, project } from './runtime.mjs';
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
 
 const textOption = {type: 'string'};
@@ -180,7 +180,9 @@ async function run() {
     if (!session) {
       const cliArgs = [join(project, 'src', 'cli.mjs'), 'dashboard', ...(options.live ? ['--live'] : []),
         ...(options['data-dir'] ? ['--data-dir', options['data-dir']] : [])];
-      const child = spawn(process.execPath, cliArgs, { detached: true,
+      // Native on Apple silicon even when the shortcut itself was started under Rosetta (see nativeCommand).
+      const [command, commandArgs] = nativeCommand(process.execPath, cliArgs);
+      const child = spawn(command, commandArgs, { detached: true,
         stdio: sharedChrome ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore', windowsHide: true });
       let startupError = null;
       child.once('error', () => { startupError = 'DASHBOARD_START_FAILED'; });

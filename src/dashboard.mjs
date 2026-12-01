@@ -220,7 +220,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
           sharedChrome: Boolean(sharedChrome), pid: process.pid, build, busy: busy(),
           // macOS: whether DIMO's Chrome is open, and why it last failed to open (a code and a line without paths).
           ...(sharedChrome ? { chromeOpen: sharedChrome.isOpen(), chromeOpening: sharedChrome.isOpening(),
-            chromeMode: sharedChrome.mode(), chromeFailure: sharedChrome.lastFailure() } : {}) }));
+            chromeMode: sharedChrome.mode(), chromeFailure: sharedChrome.lastFailure(), arch: process.arch } : {}) }));
       }
       if (request.method === 'POST' && url.pathname === '/api/dashboard-browser' && sharedChrome) {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');

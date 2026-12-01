@@ -184,3 +184,19 @@ test('after the dashboard holding DIMO Chrome is killed, the next dashboard open
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
   }
 });
+
+
+// Apple silicon: the shortcut is a script, which macOS may start under Rosetta; the dashboard and its Chrome must not.
+test('on Apple silicon the shortcut and the dashboard run natively, with x86_64 only as a fallback', async () => {
+  const { nativeCommand } = await import('../src/runtime.mjs');
+  assert.deepEqual(nativeCommand('/opt/node/bin/node', ['src/cli.mjs', 'dashboard'], { platform: 'darwin', arm: () => true }),
+    ['/usr/bin/arch', ['-arm64', '-x86_64', '/opt/node/bin/node', 'src/cli.mjs', 'dashboard']]);
+  assert.deepEqual(nativeCommand('/usr/local/bin/node', ['x'], { platform: 'darwin', arm: () => false }), ['/usr/local/bin/node', ['x']]);
+  assert.deepEqual(nativeCommand('node.exe', ['x'], { platform: 'win32', arm: () => true }), ['node.exe', ['x']]);
+  const { readFileSync } = await import('node:fs');
+  const script = readFileSync(new URL('../deploy/macos/create-shortcut.sh', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(script, /<key>LSArchitecturePriority<\/key>\s*<array>\s*<string>arm64<\/string>\s*<string>x86_64<\/string>/u);
+  assert.match(script, /<key>LSRequiresNativeExecution<\/key>\s*<true\/>/u);
+  assert.match(script, /dimo_native="\/usr\/bin\/arch -arm64 -x86_64"/u);
+  assert.match(script, /\$dimo_native \$\{\[nodeBin, cliPath, 'open'/u, 'the launcher starts Node natively');
+});

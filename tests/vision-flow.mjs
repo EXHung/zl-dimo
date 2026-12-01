@@ -147,6 +147,15 @@ async function detachedChildProbe(base) {
   }
 }
 
+function sampleChrome(dataDir, pid) {
+  const file = join(dataDir, 'chrome-start-sample.txt');
+  try {
+    spawnSync('sudo', ['-n', 'sample', String(pid), '1', '-file', file], { encoding: 'utf8', timeout: 30000 });
+    return readFileSync(file, 'utf8');
+  } catch { return ''; }
+  finally { rmSync(file, { force: true }); }
+}
+
 // While DIMO's Chrome is slow to start: how macOS runs it (priority, role, the app responsible for it), where its main
 // thread waits, and the same for the dashboard and for this process. The runner has sudo; elsewhere those parts are empty.
 function chromeStartSnapshot(dataDir, dashboardPid) {
@@ -156,26 +165,41 @@ function chromeStartSnapshot(dataDir, dashboardPid) {
   const pids = run('pgrep', ['-f', '--', '--user-data-dir=' + profile]).split(/\s+/u).filter(Boolean).map(Number);
   const main = pids.find(pid => !run('ps', ['-o', 'command=', '-p', String(pid)]).includes('--type='));
   const ps = pid => run('ps', ['-o', 'pid=,ppid=,pri=,ni=,stat=,%cpu=,time=', '-p', String(pid)]).trim().replace(/\s+/gu, ' ');
+  // A process translated by Rosetta has the Rosetta runtime among its open files.
+  const rosetta = pid => /rosetta|\/oah\//iu.test(run('lsof', ['-p', String(pid), '-Fn']));
   const procinfo = pid => run('sudo', ['-n', 'launchctl', 'procinfo', String(pid)]).split('\n')
     .filter(line => /^\s*(?:responsible(?: (?:pid|process))?|spawn(?: type)?|role|jetsam priority|coalition(?: id)?|darwin(?: role)?|qos|background|nap)\s*[:=]/iu.test(line))
     .slice(0, 25).map(line => clean(line.trim()));
   const sample = pid => {
-    const file = join(dataDir, 'chrome-start-sample.txt');
-    let out = '';
-    try {
-      run('sudo', ['-n', 'sample', String(pid), '1', '-file', file]);
-      out = readFileSync(file, 'utf8');
-    } catch {} finally { rmSync(file, { force: true }); }
+    const out = sampleChrome(dataDir, pid);
     const at = out.indexOf('Call graph:');
     return at < 0 ? [] : out.slice(at).split('\n').slice(1, 45).filter(Boolean)
       .map(line => clean(line.replace(/\s+\(in [^)]*\)/gu, '').replace(/\s*\[0x[0-9a-f,]+\]/giu, '').replace(/\s+\+\s*\d+/gu, '')));
   };
   return {
     chromeProcesses: pids.length,
-    chrome: main ? { ps: ps(main), procinfo: procinfo(main), mainThread: sample(main) } : null,
-    dashboard: { ps: ps(dashboardPid), procinfo: procinfo(dashboardPid) },
-    test: { ps: ps(process.pid), procinfo: procinfo(process.pid) },
+    chrome: main ? { ps: ps(main), rosetta: rosetta(main), procinfo: procinfo(main), mainThread: sample(main) } : null,
+    dashboard: { ps: ps(dashboardPid), rosetta: rosetta(dashboardPid), procinfo: procinfo(dashboardPid) },
+    test: { ps: ps(process.pid), rosetta: rosetta(process.pid), procinfo: procinfo(process.pid) },
   };
+}
+
+// macOS: identify the Chrome process for this profile and require positive architecture evidence.
+function chromeArch(dataDir) {
+  const run = (command, args) => spawnSync(command, args, { encoding: 'utf8', timeout: 30000 }).stdout ?? '';
+  const pids = run('pgrep', ['-f', '--', '--user-data-dir=' + join(dataDir, 'browser-profile')]).split(/\s+/u).filter(Boolean);
+  const main = pids.find(pid => {
+    const command = run('ps', ['-o', 'command=', '-p', pid]);
+    return command.includes('Google Chrome') && !command.includes('--type=');
+  });
+  if (!main) return null;
+  const sample = sampleChrome(dataDir, main);
+  const codeType = /^\s*Code Type:\s*([^\r\n]+)/imu.exec(sample)?.[1] ?? '';
+  if (/^ARM-?64\b/iu.test(codeType)) return 'native';
+  if (/translated|com\.apple\.rosetta\.exceptionserver/iu.test(sample) || /rosetta|\/oah\//iu.test(run('lsof', ['-p', main, '-Fn']))) {
+    return 'x86_64 (Rosetta)';
+  }
+  return null;
 }
 
 // macOS: the shortcut opens DIMO's own Chrome for the dashboard, Zalo and Gmail. Wait until it is open or has failed.
@@ -193,7 +217,10 @@ async function sharedChromeOpen(current, base, dataDir) {
     if (!snapshot && health?.chromeOpening && Date.now() - started > 25000) snapshot = chromeStartSnapshot(dataDir, current.pid);
     return health?.chromeOpen === true || (health && !health.chromeOpening && health.chromeFailure) ? true : null;
   }, { timeoutMs: 150000, everyMs: 1000, what: 'DIMO Chrome to open' }).catch(() => null);
-  if (health?.chromeOpen) return { open: true, mode: health.chromeMode, seconds: Math.round((Date.now() - started) / 1000) };
+  if (health?.chromeOpen) {
+    return { open: true, mode: health.chromeMode, dashboardArch: health.arch, chrome: chromeArch(dataDir),
+      seconds: Math.round((Date.now() - started) / 1000) };
+  }
   report.chrome ??= {};
   report.chrome.failures = [...(report.chrome.failures ?? []), { shortcut: shortcutError(base),
     ...(health?.chromeFailure ?? { opening: !!health?.chromeOpening }), ...(snapshot ? { snapshot } : {}) }];
