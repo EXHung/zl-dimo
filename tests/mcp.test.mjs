@@ -39,7 +39,10 @@ test('MCP stdio lifecycle, schema, strict tools, paged messages, images, ACL and
   try {
     client = await launch(root);
     assert.equal(client.getServerVersion().name, 'dimo-zalo');
-    assert.equal((await client.listTools()).tools.length, 24);
+    const tools = (await client.listTools()).tools.map(tool => tool.name);
+    assert.equal(tools.length, 32);
+    for (const name of ['get_unprocessed_mail_files', 'read_mail_file', 'get_mail_file_image', 'complete_mail_file', 'save_rate_sheet',
+      'get_rate_sheets', 'find_hotels_without_maps', 'save_property_location']) assert.ok(tools.includes(name), name);
     const call = (name, args = {}) => client.callTool({ name, arguments: args }, undefined, { timeout: 5000 });
     assert.equal(parse(await call('get_system_status')).source, 'mock');
     const first = parse(await call('get_messages', { limit: 1 }));

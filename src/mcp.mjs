@@ -14,6 +14,10 @@ import { experienceCategory, experienceInput, listExperiences, saveExperience } 
 import { listSupplierUpdates, saveSupplierUpdate, supplierUpdate } from './supplier-updates.mjs';
 import { indexRateSource, matchRateSources, publishRateCatalog, rateComparison, rateSourceIndex, rateSources, saveRateComparison, sheetUrl } from './rate-sources.mjs';
 import { propertyFactsInput, savePropertyFacts } from './properties.mjs';
+import { claimMailFiles, completeMailFile, completeMailFileInput, ensureMailAiAllowed, listRateSheets, mailAiAllowed, mailFileImage,
+  mailPendingCount, rateSheetInput, readMailFile, saveRateSheet } from './rate-sheets.mjs';
+import { propertiesWithoutMaps, propertyLocationInput, savePropertyLocation } from './property-maps.mjs';
+import { aiAllowed } from './extraction.mjs';
 import { fold, json } from './runtime.mjs';
 
 const maxFrame = 256 * 1024;
@@ -39,6 +43,9 @@ const messageFilters = { ...range, kind: messageKind.optional(), ...pagination }
 const toolError = /^[A-Z][A-Z0-9_]{2,70}$/;
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+// Email files are partner data approved apart from Zalo groups; rate sheets and hotel places follow their source.
+const mailTools = new Set(['get_unprocessed_mail_files','read_mail_file','get_mail_file_image','complete_mail_file']);
+const sharedTools = new Set(['get_rate_sheets','find_hotels_without_maps','save_property_location']);
 const groupReferenceTools = new Set(['get_processing_reference','save_supplier_update','save_experience','save_property_facts','find_rate_sources','index_rate_source','save_rate_comparison']);
 
 function page(rows, limit, cursor = 'id') {
@@ -73,7 +80,30 @@ function definitions(db, dirs) {
   return new Map(Object.entries({
     get_system_status: call('Read local collector and database health without message contents, and which engine and queue this session runs.',
       z.strictObject({}), () => ({ ...systemStatus(db),
-        runner: { engine: engine(), queue: runnerQueue(), can_read_images: canSeeImages(engine()) } })),
+        runner: { engine: engine(), queue: runnerQueue(), can_read_images: canSeeImages(engine()) },
+        mail_files: { ai_allowed: mailAiAllowed(db), pending: mailPendingCount(db) } })),
+    get_unprocessed_mail_files: call('Lease up to 3 partner email files (rate sheets in PDF, Word, Excel or pictures) waiting for analysis, with the email sender, subject and body. Read each with read_mail_file, save its rates with save_rate_sheet, then close it with complete_mail_file.',
+      z.strictObject({ limit: z.number().int().min(1).max(3).default(3) }),
+      args => claimMailFiles(db, { limit: args.limit, engine: engine() }), write),
+    read_mail_file: call('Read the text of one leased email file, 12000 characters per call (pass next_offset to continue). Pictures are transcribed by local OCR; the text becomes quotable evidence for save_rate_sheet.',
+      z.strictObject({ mailFileId: idSchema, offset: z.number().int().min(0).max(10_000_000).default(0) }),
+      args => readMailFile(db, dirs, args.mailFileId, { offset: args.offset }), write),
+    get_mail_file_image: call('Read one PNG or JPEG email file as MCP image content up to 2 MiB. Engines that cannot see images get IMAGE_REQUIRES_VISION_ENGINE.',
+      z.strictObject({ mailFileId: idSchema }), args => {
+        if (!canSeeImages(engine())) throw new Error('IMAGE_REQUIRES_VISION_ENGINE');
+        return mailFileImage(db, dirs, args.mailFileId);
+      }),
+    complete_mail_file: call('Close one leased email file: rate_sheet after save_rate_sheet succeeded, or promotion, policy_only, irrelevant or needs_review with a short Vietnamese reason.',
+      completeMailFileInput, args => completeMailFile(db, args, { engine: engine() }), write),
+    save_rate_sheet: call('Save one TA, contract or net room-rate table read from a partner file, one row per price with its verbatim excerpt. The backend checks every row against the file and keeps unclear, unproven or contradicting rows in review, out of DIMO sync. Never save a promotion here.',
+      rateSheetInput, args => saveRateSheet(db, args, { vision: canSeeImages(engine()), engine: engine() }), write),
+    get_rate_sheets: call('Read saved rate sheets of one hotel profile (rows, sources, review issues) to avoid duplicates and compare with a new file.',
+      z.strictObject({ propertyId: idSchema, limit: z.number().int().min(1).max(10).default(5) }),
+      args => listRateSheets(db, { propertyId: args.propertyId, limit: args.limit })),
+    find_hotels_without_maps: call('List hotel profiles that have no checked Google Maps place yet.',
+      z.strictObject({ limit: z.number().int().min(1).max(10).default(5) }), args => ({ rows: propertiesWithoutMaps(db, args) })),
+    save_property_location: call('Save the Google Maps place of one hotel profile after a web search: the direct place link plus the official website, names and addresses compared. Use status ambiguous or not_found with google_maps_url null when branches share the name or proof is missing.',
+      propertyLocationInput, args => savePropertyLocation(db, args, { engine: engine() }), write),
     list_monitored_groups: call('List active groups and collection status, filtered by stable group ID cursor.',
       z.strictObject({ after: identifier.optional(), limit: pagination.limit }), args => {
       const rows = groups(db, true).filter(item => !args.after || item.id > args.after)
@@ -211,9 +241,11 @@ export async function serve(db, dirs) {
       if (!entry) throw new Error('UNKNOWN_TOOL');
       const input = entry.schema.safeParse(args ?? {});
       if (!input.success) throw new Error('INVALID_ARGUMENTS');
-      if (name !== 'get_system_status') ensureAiAllowed(db, groupReferenceTools.has(name) ? input.data.groupId : undefined);
+      if (mailTools.has(name) || (name === 'save_rate_sheet' && !input.data.groupId)) ensureMailAiAllowed(db);
+      else if (sharedTools.has(name)) { if (!aiAllowed(db) && !mailAiAllowed(db)) throw new Error('PARTNER_AI_APPROVAL_REQUIRED'); }
+      else if (name !== 'get_system_status') ensureAiAllowed(db, groupReferenceTools.has(name) || name === 'save_rate_sheet' ? input.data.groupId : undefined);
       const output = await entry.handler(input.data);
-      if (name === 'get_attachment_image') return output;
+      if (name === 'get_attachment_image' || name === 'get_mail_file_image') return output;
       const text = json(output);
       if (Buffer.byteLength(text) > maxOutput) throw new Error('OUTPUT_LIMIT_USE_NARROWER_FILTER');
       return { content: [{ type: 'text', text }] };

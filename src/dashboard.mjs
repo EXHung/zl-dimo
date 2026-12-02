@@ -27,6 +27,8 @@ import { analysisState, requestAnalysisRun, runAnalysisJob } from './analysis-jo
 import { cachedQuota, refreshCodexQuota } from './codex-quota.mjs';
 import { createWeather, saveWeatherPrefs, weatherPrefsSchema } from './weather.mjs';
 import { hasTable, listProperties, mergeProperties, propertyMergeSchema, updateProperty } from './properties.mjs';
+import { listRateSheets, verifyRateSheet } from './rate-sheets.mjs';
+import { confirmPropertyLocation } from './property-maps.mjs';
 import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, rejectPropertyContract } from './property-contracts.mjs';
 import { createDimoClient, DimoApiError } from './dimo-client.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
@@ -146,7 +148,8 @@ function data(db, dirs, params) {
   }
   if (view === 'hotels') {
     const page = listProperties(db, { term, offset: after, limit });
-    page.rows = page.rows.map(row => ({ ...row, contracts: listPropertyContracts(db, dirs, row.id) }));
+    page.rows = page.rows.map(row => ({ ...row, contracts: listPropertyContracts(db, dirs, row.id),
+      rateSheets: listRateSheets(db, { propertyId: row.id, limit: 10 }) }));
     const all = listProperties(db, { limit: 1000 }).rows.map(({ id, name, province_city, promotion_count }) => ({
       id, name, province_city, promotion_count,
     }));
@@ -325,6 +328,14 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (request.method === 'POST' && url.pathname === '/api/properties/update') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         return send(200, JSON.stringify(updateProperty(db, await body(request, 16384))));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/properties/maps') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        return send(200, JSON.stringify(confirmPropertyLocation(db, await body(request, 16384))));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/rate-sheets/verify') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        return send(200, JSON.stringify(verifyRateSheet(db, await body(request, 4096))));
       }
       if (request.method === 'POST' && url.pathname === '/api/properties/merge') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');

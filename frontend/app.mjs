@@ -1,6 +1,7 @@
 import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
-import { dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, hotelContractsMarkup } from './dimo-ui.mjs';
+import { dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, hotelContractsMarkup, hotelMapsMarkup,
+  hotelRatesMarkup } from './dimo-ui.mjs';
 
 const byId = id => document.getElementById(id);
 const views = {
@@ -1612,6 +1613,7 @@ function hotelsPage(result) {
       chips([chip(item.promotion_count, 'ưu đãi'), item.contract_count ? chip(item.contract_count, 'hợp đồng') : '']) + '</div>' +
       meta +
       (evList ? '<details class="fold"><summary>Bằng chứng nguồn (' + item.evidence.length + ')</summary><ul>' + evList + '</ul></details>' : '') +
+      hotelMapsMarkup(item) + hotelRatesMarkup(item) +
       hotelContractsMarkup(item, result.contractCandidates ?? []) +
       '<details class="fold"><summary>Sửa thông tin hồ sơ</summary>' + editForm + '</details>' +
       '</article>';
@@ -1832,6 +1834,19 @@ content.addEventListener('submit', async event => {
       await request('/api/properties/update', { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload) });
       if (form.isConnected) { await refresh(); announce('Đã cập nhật hồ sơ khách sạn.', 'success'); }
+    } catch (error) { if (form.isConnected) announce(displayError(error), 'error'); }
+    finally { if (event.submitter?.isConnected) event.submitter.disabled = false; }
+    return;
+  }
+  if (event.target.dataset.form === 'property-maps') {
+    event.preventDefault();
+    const form = event.target;
+    const raw = Object.fromEntries(new FormData(form));
+    if (event.submitter) event.submitter.disabled = true;
+    try {
+      await request('/api/properties/maps', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: Number(raw.id), google_maps_url: raw.google_maps_url || null, confirmed: true }) });
+      if (form.isConnected) { await refresh(); announce('Đã lưu link Google Maps.', 'success'); }
     } catch (error) { if (form.isConnected) announce(displayError(error), 'error'); }
     finally { if (event.submitter?.isConnected) event.submitter.disabled = false; }
     return;
@@ -2123,6 +2138,18 @@ content.addEventListener('click', async event => {
     try { await decideOnePending(pendingId, act, decideBtn.dataset.rowversion, dimoHotelId); }
     catch (error) { announce(displayError(error), 'error'); }
     finally { if (decideBtn.isConnected) decideBtn.disabled = false; }
+    return;
+  }
+  const rateBtn = event.target.closest('[data-rate-action="verify"]');
+  if (rateBtn) {
+    rateBtn.disabled = true;
+    try {
+      await request('/api/rate-sheets/verify', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: Number(rateBtn.dataset.sheetId), version: Number(rateBtn.dataset.version), confirmed: true }) });
+      await refresh();
+      announce('Đã xác nhận bảng giá. Bảng sẽ được gửi ở lần đồng bộ DIMO tiếp theo.', 'success');
+    } catch (error) { announce(displayError(error), 'error'); }
+    finally { if (rateBtn.isConnected) rateBtn.disabled = false; }
     return;
   }
   const contractBtn = event.target.closest('[data-contract-action]');

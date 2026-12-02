@@ -154,7 +154,7 @@ export function claimBatch(db, { limit = 8, extractor = 'codex', queue = 'pendin
 }
 
 // Does the text name this calendar day (1/12, 01-12, 1.12, 1 tháng 12, 2026-12-01 ...)?
-function mentionsDate(text, day) {
+export function mentionsDate(text, day) {
   if (!text) return false;
   const [, month, date] = day.split('-').map(Number);
   const folded = String(text).normalize('NFC').toLowerCase();

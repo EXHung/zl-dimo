@@ -4,6 +4,7 @@ import { aiAllowed } from './extraction.mjs';
 import { cachedQuota, quotaBlock, quotaForecast } from './codex-quota.mjs';
 import { analysisEngine, analyze, pendingCount, scanStatus } from './manual-scans.mjs';
 import { now } from './runtime.mjs';
+import { mailAiAllowed } from './rate-sheets.mjs';
 
 // "Tiếp tục phân tích": analyses the pending backlog without scanning Zalo again, for example after Codex ran out of
 // its 5-hour or weekly quota in the middle of a run. The job record lives in the store like the image pass, so a second
@@ -38,7 +39,7 @@ export function requestAnalysisRun(db) {
     const current = analysisJob(db);
     if (busy.has(current?.status)) return { job: current, started: false };
     if (scanStatus(db)?.status === 'analyzing') throw new Error('ANALYSIS_IN_PROGRESS');
-    if (!aiAllowed(db)) throw new Error('PARTNER_AI_APPROVAL_REQUIRED');
+    if (!aiAllowed(db) && !mailAiAllowed(db)) throw new Error('PARTNER_AI_APPROVAL_REQUIRED');
     const pending = pendingCount(db);
     if (!pending) throw new Error('ANALYSIS_NOTHING_PENDING');
     if (analysisEngine(db).provider === 'codex' && quotaBlock(cachedQuota(db))) throw new Error('CODEX_QUOTA_EXHAUSTED');

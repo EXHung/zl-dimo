@@ -19,6 +19,7 @@ import { startDashboard } from './dashboard.mjs';
 import { readCodexRateLimits } from './codex-quota.mjs';
 import { fetchOpenMeteo } from './weather.mjs';
 import { importSupplierMail,listSupplierMail } from './supplier-mail.mjs';
+import { getRateSheet, listRateSheets, queueMailFiles, setMailAi, verifyRateSheet } from './rate-sheets.mjs';
 import { runGmailScan } from './gmail-scan.mjs';
 import { excludedGroupKey } from './group-exclusions.mjs';
 import { createWorkBrowser, dashboardChromeProfile, desktopChromeExecutable, launchVisibleChrome, workChromeProfile } from './work-browser.mjs';
@@ -60,9 +61,12 @@ const help = `DIMO Zalo Intelligence
   groups exclude|unexclude --name NAME --confirmed
   privacy approve-ai|revoke-ai --live --group ID --confirmed
   privacy approve-tracked-ai|revoke-tracked-ai --live --confirmed
+  privacy approve-mail-ai|revoke-mail-ai --live --confirmed   (AI đọc tệp email đối tác)
   enable | stop | collect [--once --fixture PATH --interval SECONDS]
   messages list [--group ID --from YYYY-MM-DD --through YYYY-MM-DD --term TEXT --type TYPE]
   mail import --file ABSOLUTE_MANIFEST --confirmed | mail list [--type rate_sheet|policy|promotion --term TEXT]
+  mail queue --id MAIL_FILE_ID --confirmed   (đưa tệp email đã lưu vào hàng đợi phân tích)
+  rates list [--status needs_review|unverified|verified] | rates show --id ID | rates verify --id ID --version N --confirmed
   mail open --live
   mail check --live
   mail scan --live [--mode today|next|custom] [--hours 1-720 | --days 1-30]
@@ -407,6 +411,11 @@ async function run() {
       case 'privacy': {
         live();
         confirmed();
+        if (['approve-mail-ai','revoke-mail-ai'].includes(action)) {
+          // Email files from partners are read by AI only after the user approves it for this store.
+          out({ ai_mail_approved: setMailAi(db, action === 'approve-mail-ai').allowed });
+          break;
+        }
         if (['approve-tracked-ai','revoke-tracked-ai'].includes(action)) {
           if (options.group) throw new Error('INVALID_ARGUMENTS');
           const approved=action==='approve-tracked-ai';
@@ -428,6 +437,17 @@ async function run() {
         out({ group, action });
         break;
       }
+      case 'rates': {
+        if (action === 'list') {
+          const verification = z.enum(['needs_review','unverified','verified']).optional().parse(options.status);
+          out(listRateSheets(db, { verification: verification ?? null, limit: limited() }));
+        } else if (action === 'show') out(getRateSheet(db, idSchema.parse(Number(options.id))));
+        else if (action === 'verify') {
+          confirmed();
+          out(verifyRateSheet(db, { id: Number(options.id), version: Number(options.version), confirmed: true }));
+        } else throw new Error('UNKNOWN_RATES_COMMAND');
+        break;
+      }
       case 'mail': {
         if(action==='account') {
           live();
@@ -438,6 +458,9 @@ async function run() {
           confirmed();
           if(!options.file || !isAbsolute(options.file)) throw new Error('ABSOLUTE_MAIL_MANIFEST_REQUIRED');
           out(importSupplierMail(db,dirs,parse(readFileSync(options.file,'utf8').replace(/^\uFEFF/u,''))));
+        } else if(action==='queue') {
+          confirmed();
+          out(queueMailFiles(db,[idSchema.parse(Number(options.id))]));
         } else if(action==='list') {
           const kind=z.enum(['rate_sheet','policy','promotion']).optional().parse(options.type);
           out(listSupplierMail(db,{kind,term:options.term,limit:limited()}));

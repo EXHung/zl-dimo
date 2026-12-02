@@ -244,6 +244,126 @@ const migrations = [
   CREATE UNIQUE INDEX property_contracts_attachment ON property_contracts(property_id, attachment_id) WHERE attachment_id IS NOT NULL;
   CREATE UNIQUE INDEX property_contracts_mail_file ON property_contracts(property_id, mail_file_id) WHERE mail_file_id IS NOT NULL;
   `,
+  // Rate sheets read by the analysis from partner files (Zalo attachments and email files), one evidenced row per price,
+  // kept apart from promotions; the email files waiting for that analysis; verified Google Maps places of hotels.
+  `
+  CREATE TABLE rate_sheets (
+    id INTEGER PRIMARY KEY,
+    sheet_key TEXT NOT NULL UNIQUE,
+    property_id INTEGER REFERENCES properties(id),
+    property TEXT NOT NULL,
+    location TEXT,
+    rate_type TEXT NOT NULL CHECK(rate_type IN ('TA','CONTRACT','NET','PUBLIC','OTHER')),
+    title TEXT,
+    supplier TEXT,
+    file_sha256 TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    file_mime TEXT,
+    file_bytes INTEGER NOT NULL,
+    currency TEXT,
+    booking_start TEXT,
+    booking_end TEXT,
+    stay_start TEXT,
+    stay_end TEXT,
+    conditions TEXT NOT NULL DEFAULT '{}',
+    evidence TEXT NOT NULL DEFAULT '[]',
+    verification TEXT NOT NULL CHECK(verification IN ('needs_review','unverified','verified')),
+    issues TEXT NOT NULL DEFAULT '[]',
+    engine TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    reviewed_by TEXT,
+    reviewed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX rate_sheets_property ON rate_sheets(property_id, rate_type);
+  CREATE TABLE rate_sheet_lines (
+    id INTEGER PRIMARY KEY,
+    sheet_id INTEGER NOT NULL REFERENCES rate_sheets(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    room TEXT NOT NULL,
+    guests INTEGER,
+    occupancy TEXT,
+    meal_plan TEXT,
+    price INTEGER,
+    currency TEXT,
+    unit TEXT,
+    booking_start TEXT,
+    booking_end TEXT,
+    stay_start TEXT,
+    stay_end TEXT,
+    season TEXT,
+    day_type TEXT,
+    days TEXT,
+    conditions TEXT NOT NULL DEFAULT '{}',
+    excerpt TEXT NOT NULL,
+    page INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('ok','needs_review')),
+    issues TEXT NOT NULL DEFAULT '[]',
+    UNIQUE(sheet_id, position)
+  );
+  CREATE TABLE rate_sheet_sources (
+    sheet_id INTEGER NOT NULL REFERENCES rate_sheets(id) ON DELETE CASCADE,
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('attachment','mail_file')),
+    group_id TEXT,
+    message_id INTEGER REFERENCES messages(id),
+    attachment_id INTEGER REFERENCES attachments(id),
+    mail_file_id INTEGER REFERENCES supplier_mail_files(id),
+    saved_at TEXT NOT NULL,
+    CHECK((source_kind='attachment' AND attachment_id IS NOT NULL AND mail_file_id IS NULL) OR
+          (source_kind='mail_file' AND mail_file_id IS NOT NULL AND attachment_id IS NULL))
+  );
+  CREATE UNIQUE INDEX rate_sheet_sources_attachment ON rate_sheet_sources(sheet_id, attachment_id) WHERE attachment_id IS NOT NULL;
+  CREATE UNIQUE INDEX rate_sheet_sources_mail_file ON rate_sheet_sources(sheet_id, mail_file_id) WHERE mail_file_id IS NOT NULL;
+  ALTER TABLE supplier_mail ADD COLUMN body TEXT;
+  CREATE TABLE mail_file_analysis (
+    mail_file_id INTEGER PRIMARY KEY REFERENCES supplier_mail_files(id),
+    status TEXT NOT NULL CHECK(status IN ('pending','done','needs_review','irrelevant')),
+    lease_engine TEXT,
+    lease_until TEXT,
+    text TEXT,
+    text_status TEXT,
+    outcome TEXT,
+    reason TEXT,
+    engine TEXT,
+    queued_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX mail_file_analysis_status ON mail_file_analysis(status, mail_file_id);
+  ALTER TABLE properties ADD COLUMN google_maps_url TEXT;
+  ALTER TABLE properties ADD COLUMN maps_status TEXT;
+  ALTER TABLE properties ADD COLUMN maps_evidence TEXT;
+  CREATE TABLE dimo_item_results_v2 (
+    ref TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('hotel','promotion','contract','rate_sheet')),
+    external_id TEXT,
+    result TEXT NOT NULL,
+    dimo_id TEXT,
+    pending_id TEXT,
+    upload_id TEXT,
+    promo_type TEXT,
+    type_note TEXT,
+    scan_status TEXT,
+    error_code TEXT,
+    message TEXT,
+    review_status TEXT,
+    review_label TEXT,
+    dimo_state TEXT,
+    state_label TEXT,
+    superseded_by TEXT,
+    updated_at TEXT NOT NULL,
+    maps_result TEXT,
+    maps_pending_id TEXT,
+    warnings TEXT
+  );
+  INSERT INTO dimo_item_results_v2(ref,kind,external_id,result,dimo_id,pending_id,upload_id,promo_type,type_note,scan_status,
+    error_code,message,review_status,review_label,dimo_state,state_label,superseded_by,updated_at)
+    SELECT ref,kind,external_id,result,dimo_id,pending_id,upload_id,promo_type,type_note,
+    scan_status,error_code,message,review_status,review_label,dimo_state,state_label,superseded_by,updated_at FROM dimo_item_results;
+  DROP TABLE dimo_item_results;
+  ALTER TABLE dimo_item_results_v2 RENAME TO dimo_item_results;
+  CREATE INDEX dimo_item_results_external ON dimo_item_results(external_id);
+  `,
 ];
 
 export function openStore(dirs) {

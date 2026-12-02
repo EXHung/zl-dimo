@@ -951,3 +951,10 @@ dialog form { justify-content: end; }
 .contract-row.confirmed { border-inline-start:4px solid var(--text-accent); }
 .contract-head { display:flex; flex-wrap:wrap; align-items:center; gap:var(--space-sm); }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+
+/* Rate sheets and the Google Maps place on a hotel card. */
+.rate-sheet, .hotel-maps { padding:var(--space-sm) var(--space-md); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); background:var(--bg-primary); display:grid; gap:var(--space-xs); margin-block:var(--space-xs); }
+.rate-lines { min-width:640px; }
+.rate-lines td.num { white-space:nowrap; text-align:end; }
+.rate-lines tr.needs-review td { background:color-mix(in srgb, var(--bg-primary) 88%, #f0b429); }
+.rate-issues { margin:0; padding-inline-start:var(--space-lg); }

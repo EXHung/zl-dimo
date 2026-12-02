@@ -1,0 +1,423 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { crc32 } from 'node:zlib';
+import { openStore, setSetting } from '../src/database.mjs';
+import { buildPushChunks, collectPushData, decideDimoPending, pushPayloadSchema, pushToDimo, readCachedPending } from '../src/dimo-sync.mjs';
+import { dimoPendingPageMarkup, dimoPushResultMarkup } from '../frontend/dimo-ui.mjs';
+import { pendingCount } from '../src/manual-scans.mjs';
+import { mapsForSync, placeUrlIssue, savePropertyLocation, confirmPropertyLocation } from '../src/property-maps.mjs';
+import { amountsIn, claimMailFiles, completeMailFile, listRateSheets, mailAiAllowed, mailPendingCount, readMailFile, saveRateSheet,
+  setMailAi, verifyRateSheet } from '../src/rate-sheets.mjs';
+import { importSupplierMail } from '../src/supplier-mail.mjs';
+import { paths, sha256 } from '../src/runtime.mjs';
+
+// A Word file is a zip of XML; stored (uncompressed) entries are enough for the reader and the import checks.
+function zip(entries) {
+  const locals = [];
+  const central = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(entries)) {
+    const data = Buffer.from(text, 'utf8');
+    const file = Buffer.from(name, 'utf8');
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(file.length, 26);
+    locals.push(local, file, data);
+    const entry = Buffer.alloc(46);
+    entry.writeUInt32LE(0x02014b50, 0); entry.writeUInt16LE(20, 4); entry.writeUInt16LE(20, 6); entry.writeUInt32LE(crc, 16);
+    entry.writeUInt32LE(data.length, 20); entry.writeUInt32LE(data.length, 24); entry.writeUInt16LE(file.length, 28);
+    entry.writeUInt32LE(offset, 42);
+    central.push(entry, file);
+    offset += 30 + file.length + data.length;
+  }
+  const directory = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(central.length / 2, 8); end.writeUInt16LE(central.length / 2, 10);
+  end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
+
+const cell = text => `<w:tc><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`;
+const para = text => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
+function wordFile(paragraphs, rows) {
+  const body = paragraphs.map(para).join('') + '<w:tbl>' + rows.map(row => '<w:tr>' + row.map(cell).join('') + '</w:tr>').join('') + '</w:tbl>';
+  return zip({ '[Content_Types].xml': '<Types/>', 'word/document.xml': `<w:document><w:body>${body}</w:body></w:document>` });
+}
+
+function store(t, mode = 'mock') {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-rates-'));
+  const dirs = paths(mode, root);
+  const db = openStore(dirs);
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  return { root, dirs, db };
+}
+
+function mail(db, dirs, root, { key, name, bytes, mime, body, subject = 'Bảng giá 2027' }) {
+  const path = join(root, key + '-' + name);
+  writeFileSync(path, bytes);
+  return importSupplierMail(db, dirs, { mailbox: 'ops@example.test', messageId: key, sender: 'sales@hotel.example.test', subject,
+    receivedAt: '2026-11-30T03:00:00.000Z', body, files: [{ key: 'file', name, mime, path, bytes: bytes.length }], records: [] });
+}
+
+const clearSheet = wordFile([
+  'BẢNG GIÁ TA 2027 - KHÁCH SẠN SÔNG XANH ĐÀ NẴNG',
+  'Áp dụng từ 01/01/2027 đến 30/04/2027. Đơn vị tính: VNĐ, giá phòng/đêm, đã gồm ăn sáng và VAT.',
+], [
+  ['Hạng phòng', 'Số khách', 'Giá'],
+  ['Deluxe Double', '2', '1.850.000'],
+  ['Family Suite', '4', '3.200.000'],
+]);
+const sheetInput = mailFileId => ({
+  source: { mailFileId }, property: { name: 'Khách sạn Sông Xanh', province_city: 'Đà Nẵng' }, rate_type: 'TA', currency: 'VND',
+  stay_start: '2027-01-01', stay_end: '2027-04-30',
+  sheet_excerpts: ['Áp dụng từ 01/01/2027 đến 30/04/2027. Đơn vị tính: VNĐ, giá phòng/đêm, đã gồm ăn sáng và VAT.'],
+  conditions: { inclusions: 'Đã gồm ăn sáng', taxes_fees: 'Đã gồm VAT' },
+  lines: [
+    { room: 'Deluxe Double', guests: 2, price: 1850000, unit: 'phòng/đêm', excerpt: 'Deluxe Double | 2 | 1.850.000' },
+    { room: 'Family Suite', guests: 4, price: 3200000, unit: 'phòng/đêm', excerpt: 'Family Suite | 4 | 3.200.000' },
+  ],
+});
+
+test('amounts are read the way Vietnamese rate sheets write them', () => {
+  for (const [text, value] of [['1.850.000', 1850000], ['1,850,000 VND', 1850000], ['950k', 950000], ['1tr25', 1250000],
+    ['1,2 triệu', 1200000], ['2.100.000đ', 2100000], ['USD 85', 85]]) {
+    assert.ok(amountsIn(text).has(value), text);
+  }
+  assert.equal(amountsIn('Deluxe 1.850.000').has(1580000), false);
+});
+
+test('an email Word rate sheet is queued, read, saved row by row with its excerpt, deduplicated and closed', async t => {
+  const { root, dirs, db } = store(t);
+  assert.equal(mailAiAllowed(db), true);
+  mail(db, dirs, root, { key: 'mail-1', name: 'BangGia-SongXanh-2027.docx', bytes: clearSheet,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    body: 'Kính gửi DIMO, Khách sạn Sông Xanh gửi bảng giá TA 2027. Liên hệ: Phòng kinh doanh.' });
+  assert.equal(mailPendingCount(db), 1);
+  assert.equal(pendingCount(db), 1, 'email files count as analysis backlog');
+  const { files } = claimMailFiles(db, { engine: 'codex' });
+  assert.equal(files.length, 1);
+  assert.match(files[0].mail.body, /Sông Xanh/u);
+  const id = files[0].mail_file_id;
+  assert.throws(() => saveRateSheet(db, sheetInput(id)), /SOURCE_TEXT_NOT_READ/u, 'the file must be read before quoting it');
+  const read = await readMailFile(db, dirs, id);
+  assert.match(read.text, /Deluxe Double \| 2 \| 1\.850\.000/u);
+  assert.throws(() => completeMailFile(db, { mailFileId: id, outcome: 'rate_sheet' }), /RATE_SHEET_NOT_SAVED/u);
+
+  const saved = saveRateSheet(db, sheetInput(id), { engine: 'codex' });
+  assert.deepEqual([saved.change, saved.verification, saved.lines, saved.review_lines], ['created', 'unverified', 2, 0]);
+  const again = saveRateSheet(db, sheetInput(id), { engine: 'codex' });
+  assert.deepEqual([again.id, again.change, again.version], [saved.id, 'unchanged', 1]);
+  const [sheet] = listRateSheets(db);
+  assert.equal(sheet.property, 'Khách sạn Sông Xanh');
+  assert.equal(sheet.file_sha256, sha256(clearSheet));
+  assert.deepEqual(sheet.lines.map(line => [line.room, line.guests, line.price, line.currency, line.unit, line.stay_start, line.stay_end, line.status]), [
+    ['Deluxe Double', 2, 1850000, 'VND', 'phòng/đêm', '2027-01-01', '2027-04-30', 'ok'],
+    ['Family Suite', 4, 3200000, 'VND', 'phòng/đêm', '2027-01-01', '2027-04-30', 'ok'],
+  ]);
+  assert.equal(sheet.sources[0].subject, 'Bảng giá 2027');
+  assert.equal(completeMailFile(db, { mailFileId: id, outcome: 'rate_sheet' }).status, 'done');
+  assert.equal(mailPendingCount(db), 0);
+});
+
+test('a sheet that does not state its unit, misquotes a price or is contradicted by another file stays in review and out of sync', async t => {
+  const { root, dirs, db } = store(t);
+  const noUnit = wordFile(['BẢNG GIÁ TA 2027 - KHÁCH SẠN SÔNG XANH', 'Áp dụng từ 01/01/2027 đến 30/04/2027. Giá VNĐ đã gồm VAT.'],
+    [['Hạng phòng', 'Giá'], ['Deluxe Double', '1.850.000']]);
+  mail(db, dirs, root, { key: 'mail-2', name: 'GiaTA.docx', bytes: noUnit,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh gửi giá.' });
+  const [file] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, file.mail_file_id);
+  const base = { source: { mailFileId: file.mail_file_id }, property: { name: 'Khách sạn Sông Xanh' }, rate_type: 'TA', currency: 'VND',
+    stay_start: '2027-01-01', stay_end: '2027-04-30', sheet_excerpts: ['Áp dụng từ 01/01/2027 đến 30/04/2027. Giá VNĐ đã gồm VAT.'] };
+  // A quote that is not in the file is refused outright.
+  assert.throws(() => saveRateSheet(db, { ...base, lines: [{ room: 'Deluxe Double', price: 1850000, unit: 'phòng/đêm',
+    excerpt: 'Deluxe Double | 1.850.000 VNĐ/phòng/đêm' }] }), /EVIDENCE_EXCERPT_MISMATCH/u);
+  // The model reads "per room per night" although the file never says so: blocked as a guess.
+  const guessed = saveRateSheet(db, { ...base, lines: [{ room: 'Deluxe Double', price: 1850000, unit: 'phòng/đêm', excerpt: 'Deluxe Double | 1.850.000' }] });
+  assert.equal(guessed.verification, 'needs_review');
+  assert.deepEqual(guessed.issues, ['unit_not_stated']);
+  // A price that is not the number in its own excerpt, and an unclear cell flagged by the model.
+  const wrong = saveRateSheet(db, { ...base, lines: [{ room: 'Deluxe Double', price: 1580000, unit: null, excerpt: 'Deluxe Double | 1.850.000',
+    unclear: 'Không rõ cột giá' }] });
+  assert.deepEqual(wrong.issues.sort(), ['ai: Không rõ cột giá', 'price_not_in_excerpt', 'unit_missing'].sort());
+  assert.equal(wrong.version, 2);
+
+  const data = collectPushData(db, dirs);
+  assert.equal(data.rateSheets.length, 0);
+  assert.equal(data.localWarnings.find(item => item.kind === 'rate_sheet').code, 'RATE_SHEET_NEEDS_REVIEW');
+  assert.throws(() => completeMailFile(db, { mailFileId: file.mail_file_id, outcome: 'needs_review' }), /REVIEW_REASON_REQUIRED/u);
+  assert.equal(completeMailFile(db, { mailFileId: file.mail_file_id, outcome: 'needs_review', reason: 'Tệp không ghi đơn vị tính' }).status,
+    'needs_review');
+
+  // Two files, both clear, with another price for the same room and period: both sheets wait for a person.
+  mail(db, dirs, root, { key: 'mail-3', name: 'GiaTA-A.docx', bytes: clearSheet,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh' });
+  const other = wordFile(['KHÁCH SẠN SÔNG XANH ĐÀ NẴNG - GIÁ TA', 'Áp dụng từ 01/01/2027 đến 30/04/2027. Đơn vị tính: VNĐ, giá phòng/đêm.'],
+    [['Hạng phòng', 'Số khách', 'Giá'], ['Deluxe Double', '2', '1.950.000']]);
+  mail(db, dirs, root, { key: 'mail-4', name: 'GiaTA-B.docx', bytes: other,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh' });
+  const files = claimMailFiles(db).files;
+  for (const item of files) await readMailFile(db, dirs, item.mail_file_id);
+  const first = saveRateSheet(db, sheetInput(files[0].mail_file_id));
+  assert.equal(first.verification, 'unverified');
+  const second = saveRateSheet(db, { ...sheetInput(files[1].mail_file_id),
+    sheet_excerpts: ['Áp dụng từ 01/01/2027 đến 30/04/2027. Đơn vị tính: VNĐ, giá phòng/đêm.'], conditions: {},
+    lines: [{ room: 'Deluxe Double', guests: 2, price: 1950000, unit: 'phòng/đêm', excerpt: 'Deluxe Double | 2 | 1.950.000' }] });
+  assert.deepEqual([second.verification, second.issues, second.conflicts_with], ['needs_review', ['conflicting_source'], [first.id]]);
+  assert.equal(listRateSheets(db).find(item => item.id === first.id).verification, 'needs_review');
+  assert.equal(collectPushData(db, dirs).rateSheets.length, 0);
+
+  // A person who compared the sheet with the file confirms that version; it is then sent.
+  assert.throws(() => verifyRateSheet(db, { id: first.id, version: 9, confirmed: true }), /RATE_SHEET_VERSION_CONFLICT/u);
+  verifyRateSheet(db, { id: first.id, version: 1, confirmed: true });
+  const sent = collectPushData(db, dirs).rateSheets;
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].verification, 'verified');
+});
+
+test('a picture of a rate table is read by OCR; a quote the OCR does not hold keeps the sheet in review', async t => {
+  const { root, dirs, db } = store(t);
+  const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('synthetic picture of a rate table')]);
+  mail(db, dirs, root, { key: 'mail-5', name: 'bang-gia.png', bytes: png, mime: 'image/png', body: 'Khách sạn Sông Xanh gửi ảnh bảng giá.' });
+  const [file] = claimMailFiles(db).files;
+  assert.equal(file.kind, 'image');
+  const ocr = async () => ({ text: 'KHACH SAN SONG XANH\nTừ 01/01/2027 đến 30/04/2027 - VNĐ/phòng/đêm\nDeluxe Double 1.850.000', confidence: 91 });
+  const read = await readMailFile(db, dirs, file.mail_file_id, { ocr });
+  assert.equal(read.status, 'complete');
+  const input = { source: { mailFileId: file.mail_file_id }, property: { name: 'Khách sạn Sông Xanh' }, rate_type: 'TA', currency: 'VND',
+    stay_start: '2027-01-01', stay_end: '2027-04-30', sheet_excerpts: ['Từ 01/01/2027 đến 30/04/2027 - VNĐ/phòng/đêm'],
+    lines: [{ room: 'Deluxe Double', price: 1850000, unit: 'phòng/đêm', excerpt: 'Deluxe Double 1.850.000' }] };
+  assert.equal(saveRateSheet(db, input, { vision: true }).verification, 'unverified');
+  const seen = saveRateSheet(db, { ...input, lines: [...input.lines,
+    { room: 'Suite', price: 2900000, unit: 'phòng/đêm', excerpt: 'Suite 2.900.000' }] }, { vision: true });
+  assert.equal(seen.verification, 'needs_review');
+  assert.deepEqual(seen.issues, ['image_quote_not_in_ocr']);
+  assert.throws(() => saveRateSheet(db, { ...input, lines: [{ room: 'Suite', price: 2900000, unit: 'phòng/đêm', excerpt: 'Suite 2.900.000' }] },
+    { vision: false }), /EVIDENCE_EXCERPT_MISMATCH/u);
+});
+
+test('email files wait for their own approval in the live store', t => {
+  const { db } = store(t, 'live');
+  setSetting(db, 'mode', 'live');
+  assert.equal(mailAiAllowed(db), false);
+  assert.throws(() => claimMailFiles(db), /PARTNER_AI_APPROVAL_REQUIRED/u);
+  setMailAi(db, true);
+  assert.equal(mailAiAllowed(db), true);
+});
+
+const place = 'https://www.google.com/maps/place/Song+Xanh+Hotel/@16.0600,108.2400,17z/data=!3m1!4b1!4m6!3m5!1s0x314219:0x1a2b';
+test('only a direct Google Maps place checked against the official site is kept and synced', async t => {
+  const { root, dirs, db } = store(t);
+  assert.equal(placeUrlIssue(place), null);
+  assert.equal(placeUrlIssue('https://maps.google.com/?cid=1234567890123'), null);
+  assert.equal(placeUrlIssue('https://www.google.com/maps/search/?api=1&query=Song%20Xanh&query_place_id=ChIJabc'), null);
+  assert.equal(placeUrlIssue('https://maps.app.goo.gl/AbCdEf'), 'maps_short_link');
+  assert.equal(placeUrlIssue('https://www.google.com/maps/search/Song+Xanh+Hotel'), 'maps_url_not_place');
+  assert.equal(placeUrlIssue('https://example.test/maps/place/x/@1,2'), 'maps_url_not_google');
+
+  mail(db, dirs, root, { key: 'mail-6', name: 'BangGia.docx', bytes: clearSheet,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh' });
+  const [file] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, file.mail_file_id);
+  const { property_id: propertyId } = saveRateSheet(db, sheetInput(file.mail_file_id));
+  const evidence = { official_url: 'https://songxanh.example.test/lien-he', official_name: 'Khách sạn Sông Xanh Đà Nẵng',
+    official_address: '12 Võ Nguyên Giáp, Phước Mỹ, Sơn Trà, Đà Nẵng', maps_name: 'Sông Xanh Hotel Đà Nẵng',
+    maps_address: '12 Võ Nguyên Giáp, Phước Mỹ, Sơn Trà, Đà Nẵng, Việt Nam', checked_at: '2026-12-02T09:00:00.000Z',
+    queries: ['Khách sạn Sông Xanh Đà Nẵng'] };
+  // Two branches share the name: no link, the hotel waits for a person.
+  const ambiguous = savePropertyLocation(db, { propertyId, status: 'ambiguous', google_maps_url: null, evidence: null,
+    candidates: [{ name: 'Sông Xanh Hotel Đà Nẵng', address: '12 Võ Nguyên Giáp' }, { name: 'Sông Xanh Hotel Đà Nẵng 2', address: '88 Bạch Đằng' }] });
+  assert.deepEqual([ambiguous.status, ambiguous.google_maps_url], ['needs_review', null]);
+  assert.equal(collectPushData(db, dirs).hotels[0].google_maps_url, undefined);
+  // A place whose address differs from the official site is not kept.
+  const moved = savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: place,
+    evidence: { ...evidence, maps_address: '88 Bạch Đằng, Hải Châu, Đà Nẵng' } });
+  assert.deepEqual([moved.status, moved.issues], ['needs_review', ['maps_address_mismatch']]);
+  const short = savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: 'https://maps.app.goo.gl/AbCdEf', evidence });
+  assert.deepEqual(short.issues, ['maps_short_link']);
+  // Matching name, address and province on both: the link is kept with its proof and synced as google_maps_url.
+  const matched = savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: place, evidence });
+  assert.deepEqual([matched.status, matched.google_maps_url, matched.issues], ['matched', place, []]);
+  const hotel = collectPushData(db, dirs).hotels[0];
+  assert.equal(hotel.google_maps_url, place);
+  assert.deepEqual(hotel.google_maps_source, { method: 'web_verified', official_url: evidence.official_url, checked_at: evidence.checked_at });
+  // A person's link is never replaced by the model.
+  confirmPropertyLocation(db, { id: propertyId, google_maps_url: 'https://maps.google.com/?cid=1234567890123', confirmed: true });
+  assert.equal(savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: place, evidence }).unchanged, true);
+  assert.equal(mapsForSync(db.prepare('SELECT * FROM properties WHERE id=?').get(propertyId)).google_maps_source.method, 'operator');
+});
+
+test('rate sheets are pushed apart from promotions, their file is uploaded once and a resend creates nothing new', async t => {
+  const { root, dirs, db } = store(t);
+  mail(db, dirs, root, { key: 'mail-7', name: 'BangGia-SongXanh-2027.docx', bytes: clearSheet,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh' });
+  const [file] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, file.mail_file_id);
+  const { property_id: propertyId } = saveRateSheet(db, sheetInput(file.mail_file_id));
+  savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: place, evidence: {
+    official_url: 'https://songxanh.example.test', official_name: 'Khách sạn Sông Xanh', official_address: '12 Võ Nguyên Giáp, Sơn Trà, Đà Nẵng',
+    maps_name: 'Khách sạn Sông Xanh', maps_address: '12 Võ Nguyên Giáp, Sơn Trà, Đà Nẵng', checked_at: '2026-12-02T09:00:00.000Z', queries: ['Sông Xanh Đà Nẵng'] } });
+
+  const data = collectPushData(db, dirs);
+  assert.equal(data.promotions.length, 0);
+  assert.equal(data.rateSheets.length, 1);
+  const [sheet] = data.rateSheets;
+  assert.match(sheet.ref, /^zr:[0-9a-f]{24}:v1$/u);
+  assert.equal(sheet.lines[0].source.excerpt, 'Deluxe Double | 2 | 1.850.000');
+  assert.deepEqual(sheet.file, { ref: 'file:' + sha256(clearSheet).slice(0, 8), filename: 'BangGia-SongXanh-2027.docx',
+    sha256: sha256(clearSheet), size_bytes: clearSheet.length,
+    media_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' });
+  assert.equal(sheet.sources[0].channel, 'email');
+  const [chunk] = buildPushChunks({ client_run_id: 'r1', namespace: 'ns', dry_run: true, hotels: data.hotels, promotions: [],
+    contracts: [], rate_sheets: data.rateSheets });
+  assert.equal(pushPayloadSchema.parse(chunk).rate_sheets.length, 1);
+  assert.equal(chunk.hotels[0].google_maps_url, place);
+  // Without rate sheets the payload keeps the shape older DIMO servers accept.
+  assert.equal('rate_sheets' in buildPushChunks({ client_run_id: 'r2', namespace: 'ns', dry_run: true, hotels: data.hotels,
+    promotions: [], contracts: [] })[0], false);
+
+  const known = new Map();
+  const pushes = [];
+  const uploads = [];
+  const fake = {
+    pushSync: async payload => {
+      pushes.push(payload);
+      const items = (payload.rate_sheets ?? []).map(item => {
+        const seen = known.get(item.external_id);
+        const result = payload.dry_run ? 'WOULD_CREATE' : !seen ? 'UPLOAD_NEEDED' : seen === item.version ? 'UNCHANGED' : 'UPDATED';
+        if (!payload.dry_run && !seen) known.set(item.external_id, item.version);
+        return { ref: item.ref, kind: 'rate_sheet', result, ...(result === 'UPLOAD_NEEDED' ? { upload_id: 'up-1' } : {}) };
+      });
+      return { run_id: payload.dry_run ? null : 'run-' + pushes.length, counts: {}, items, pending: [] };
+    },
+    uploadContract: async (id, bytes) => { uploads.push([id, sha256(bytes)]); return { result: { ref: sheet.ref, kind: 'rate_sheet', result: 'CREATED' } }; },
+    getPending: async () => ({ items: [] }),
+    listPromotions: async () => ({ items: [] }),
+  };
+  const secretStore = { read: async () => 'zlk_test.secret' };
+  const dry = await pushToDimo(db, dirs, secretStore, { dryRun: true, clientFactory: () => fake });
+  assert.equal(dry.items[0].result, 'WOULD_CREATE');
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dimo_item_results").get().count, 0, 'a dry run writes nothing');
+  const first = await pushToDimo(db, dirs, secretStore, { clientFactory: () => fake });
+  assert.deepEqual(uploads, [['up-1', sha256(clearSheet)]]);
+  assert.equal(first.uploads[0].ok, true);
+  const saved = db.prepare("SELECT kind,external_id,result FROM dimo_item_results WHERE kind='rate_sheet'").get();
+  assert.deepEqual({ ...saved }, { kind: 'rate_sheet', external_id: sheet.external_id, result: 'CREATED' });
+  const resend = await pushToDimo(db, dirs, secretStore, { clientFactory: () => fake });
+  assert.equal(resend.items[0].result, 'UNCHANGED');
+  assert.equal(uploads.length, 1, 'the file is not uploaded again');
+  assert.equal(pushes.at(-1).rate_sheets[0].ref, sheet.ref, 'same ref and version on resend');
+});
+
+test('contract v2 replies: a rate sheet waits for its hotel, Maps outcomes are kept, other stores stay out', async t => {
+  const { root, dirs, db } = store(t);
+  mail(db, dirs, root, { key: 'mail-8', name: 'BangGia-SongXanh-2027.docx', bytes: clearSheet,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh' });
+  const [file] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, file.mail_file_id);
+  const { property_id: propertyId } = saveRateSheet(db, sheetInput(file.mail_file_id));
+  savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: place, evidence: {
+    official_url: 'https://songxanh.example.test', official_name: 'Khách sạn Sông Xanh', official_address: '12 Võ Nguyên Giáp, Sơn Trà, Đà Nẵng',
+    maps_name: 'Khách sạn Sông Xanh', maps_address: '12 Võ Nguyên Giáp, Sơn Trà, Đà Nẵng', checked_at: '2026-12-02T09:00:00.000Z', queries: ['Sông Xanh Đà Nẵng'] } });
+  const data = collectPushData(db, dirs);
+  const hotelRef = data.hotels[0].ref;
+  const sheetRef = data.rateSheets[0].ref;
+
+  let pending = [];
+  const uploads = [];
+  const fake = {
+    pushSync: async payload => {
+      const ns = payload.namespace;
+      pending = [
+        { pending_id: 'pd-h', namespace: ns, kind: 'hotel', ref: hotelRef, reason: 'DUPLICATE', actions: ['LINK', 'SKIP'], seen_rowversion: 3,
+          incoming: payload.hotels[0], dimo: { hotel_id: '214', name: 'Sông Xanh' }, waiting_items: 1, message: 'Trùng khách sạn?' },
+        { pending_id: 'pd-r', namespace: ns, kind: 'rate_sheet', ref: sheetRef, hotel_ref: hotelRef, reason: 'WAIT_FOR_HOTEL', actions: [],
+          incoming: payload.rate_sheets[0], message: 'Chờ khách sạn.' },
+        { pending_id: 'pd-x', namespace: 'other-store', kind: 'hotel', ref: 'prop:x', reason: 'DUPLICATE', actions: ['SKIP'], message: 'Kho khác' },
+      ];
+      return { run_id: 'run-1', counts: { hotels_pending: 1, rate_sheets_pending: 1 }, pending, items: [
+        { ref: hotelRef, kind: 'hotel', result: 'PENDING', pending_id: 'pd-h', message: 'Chờ' },
+        { ref: sheetRef, kind: 'rate_sheet', result: 'PENDING', pending_id: 'pd-r', message: 'Chờ khách sạn' }] };
+    },
+    decidePending: async (id, body) => {
+      if (id === 'pd-h') {
+        assert.deepEqual(body, { action: 'LINK', seen_rowversion: 3 });
+        pending = [{ pending_id: 'pd-m', namespace: pending[0].namespace, kind: 'hotel_maps', ref: hotelRef, reason: 'MAPS_CHANGED',
+          actions: ['OVERWRITE', 'SKIP'], seen_rowversion: 5, incoming: { google_maps_url: place, google_maps_source: { method: 'web_verified' } },
+          dimo: { hotel_id: '214', name: 'Sông Xanh', google_maps_url: 'https://www.google.com/maps/place/Old/@16,108,17z', google_maps_source: null },
+          message: 'Link Maps trên DIMO do người nhập khác link mới.' }];
+        return { results: [
+          { ref: hotelRef, kind: 'hotel', result: 'LINKED', dimo_id: '214', maps_result: 'PENDING', maps_pending_id: 'pd-m', message: 'Đã liên kết' },
+          { ref: sheetRef, kind: 'rate_sheet', result: 'UPLOAD_NEEDED', upload_id: 'up-9', message: 'Cần tệp' }] };
+      }
+      pending = [];
+      return { results: [{ ref: hotelRef, kind: 'hotel_maps', result: 'OVERWRITTEN', dimo_id: '214', message: 'Đã ghi đè link' }] };
+    },
+    uploadContract: async (id, bytes) => {
+      uploads.push([id, sha256(bytes)]);
+      return { result: { ref: sheetRef, kind: 'rate_sheet', result: 'CREATED', message: 'Đã tạo' } };
+    },
+    getPending: async () => ({ items: pending }),
+    listPromotions: async () => ({ items: [] }),
+  };
+  const secretStore = { read: async () => 'zlk_test.secret' };
+  const options = { clientFactory: () => fake };
+  const run = await pushToDimo(db, dirs, secretStore, options);
+  assert.deepEqual(run.pending.map(item => item.pending_id), ['pd-h', 'pd-r'], 'pending of another store is not shown');
+  assert.deepEqual(readCachedPending(db).map(item => item.pending_id), ['pd-h', 'pd-r']);
+  const page = dimoPendingPageMarkup({ items: run.pending }, { tab: 'rate_sheet' });
+  assert.ok(page.includes('Bảng giá (1)'));
+  assert.match(page, /Giá TA/u);
+
+  // Linking the hotel releases the waiting rate sheet: its file goes up with the upload_id DIMO gave.
+  const linked = await decideDimoPending(db, dirs, secretStore, 'pd-h', { action: 'LINK', seen_rowversion: 3 }, options);
+  assert.deepEqual(uploads, [['up-9', sha256(clearSheet)]]);
+  assert.equal(linked.results[1].result, 'CREATED');
+  const hotelRow = () => ({ ...db.prepare('SELECT kind,result,maps_result,maps_pending_id FROM dimo_item_results WHERE ref=?').get(hotelRef) });
+  assert.deepEqual(hotelRow(), { kind: 'hotel', result: 'LINKED', maps_result: 'PENDING', maps_pending_id: 'pd-m' });
+  const mapsCard = dimoPendingPageMarkup({ items: linked.pending }, { tab: 'hotel' });
+  assert.match(mapsCard, /Link Google Maps/u);
+  assert.match(mapsCard, /target="_blank" rel="noopener noreferrer"/u);
+  assert.match(mapsCard, /data-rowversion="5"/u);
+
+  // The Maps decision updates the hotel row; it does not become a row of its own.
+  await decideDimoPending(db, dirs, secretStore, 'pd-m', { action: 'OVERWRITE', seen_rowversion: 5 }, options);
+  assert.deepEqual(hotelRow(), { kind: 'hotel', result: 'LINKED', maps_result: 'OVERWRITTEN', maps_pending_id: null });
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM dimo_item_results').get().n, 2);
+
+  const summary = dimoPushResultMarkup({ counts: { rate_sheets_created: 1, rate_sheets_would_update: 1 }, items: [
+    { ref: hotelRef, kind: 'hotel', result: 'LINKED', maps_result: 'NOT_PLACE', warnings: ['MAPS_URL_NOT_PLACE'], message: 'Đã liên kết' }] });
+  assert.match(summary, /1 bảng giá mới/u);
+  assert.match(summary, /DIMO không nhận 1 link Google Maps/u);
+
+  // A row DIMO would reject stays local with a warning instead of failing the whole batch.
+  db.prepare('UPDATE rate_sheet_lines SET occupancy=?').run('x'.repeat(60));
+  const invalid = collectPushData(db, dirs);
+  assert.equal(invalid.rateSheets.length, 0);
+  assert.equal(invalid.localWarnings.find(item => item.kind === 'rate_sheet').code, 'RATE_SHEET_INVALID');
+});
+
+test('a rate sheet attached in an approved Zalo group is saved with its group, message and file as the source', async t => {
+  const { addGroup, ingest } = await import('../src/database.mjs');
+  const { readAttachmentDocument } = await import('../src/documents.mjs');
+  const { dirs, db } = store(t);
+  addGroup(db, { id: 'hotel', name: 'Sông Xanh - DIMO', openApproved: true });
+  const group = db.prepare("SELECT * FROM groups WHERE id='hotel'").get();
+  ingest(db, dirs, group, { checkpoint: { tail: 'f1' }, events: [{ source: 'mock', accountId: 'synthetic', groupId: 'hotel', sourceId: 'f1',
+    kind: 'document', text: 'Khách sạn Sông Xanh gửi bảng giá TA 2027', sentAt: '2026-11-30T03:00:00.000Z',
+    attachments: [{ kind: 'document', name: 'GiaTA.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', bytes: clearSheet }] }] });
+  const message = db.prepare('SELECT id FROM messages').get();
+  const attachment = db.prepare('SELECT id FROM attachments').get();
+  await readAttachmentDocument(db, dirs, attachment.id);
+  const input = { ...sheetInput(0), groupId: 'hotel', source: { messageId: message.id, attachmentId: attachment.id } };
+  assert.throws(() => saveRateSheet(db, { ...input, groupId: 'other' }), /EVIDENCE_SCOPE_MISMATCH/u);
+  const saved = saveRateSheet(db, input);
+  assert.equal(saved.verification, 'unverified');
+  const [sheet] = listRateSheets(db);
+  assert.deepEqual([sheet.sources[0].source_kind, sheet.sources[0].group_id, sheet.sources[0].message_id], ['attachment', 'hotel', message.id]);
+  assert.equal(collectPushData(db, dirs).rateSheets[0].sources[0].channel, 'zalo');
+});

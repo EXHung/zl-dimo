@@ -90,6 +90,12 @@ function summarizeCounts(counts = {}) {
     ['contracts_linked', 'hợp đồng đã gắn'],
     ['contracts_replaced_expired', 'hợp đồng thay bản hết hạn'],
     ['contracts_unchanged', 'hợp đồng đã có trên DIMO'],
+    ['rate_sheets_created', 'bảng giá mới (chờ DIMO duyệt)'],
+    ['rate_sheets_updated', 'bảng giá phiên bản mới (chờ DIMO duyệt lại)'],
+    ['rate_sheets_unchanged', 'bảng giá đã có'],
+    ['rate_sheets_would_create', 'bảng giá sẽ tạo'],
+    ['rate_sheets_would_update', 'bảng giá sẽ cập nhật'],
+    ['rate_sheets_skipped_older', 'bảng giá cũ hơn bản trên DIMO'],
   ];
   return specs.filter(([key]) => Number(counts[key]) > 0).map(([key, label]) => counts[key] + ' ' + label);
 }
@@ -98,11 +104,14 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
   if (!run) return '';
   const counts = run.counts ?? {};
   const okParts = summarizeCounts(counts);
-  const pendingCount = (Number(counts.hotels_pending) || 0) + (Number(counts.promotions_pending) || 0) + (Number(counts.contracts_pending) || 0);
+  const mapsItems = (Array.isArray(run.items) ? run.items : []).filter(item => item.kind === 'hotel' && item.maps_result);
+  const pendingCount = (Number(counts.hotels_pending) || 0) + (Number(counts.promotions_pending) || 0) +
+    (Number(counts.contracts_pending) || 0) + (Number(counts.rate_sheets_pending) || 0) +
+    mapsItems.filter(item => item.maps_result === 'PENDING').length;
   const expiredIncoming = Number(counts.promotions_skipped_expired_incoming) || 0;
   const items = Array.isArray(run.items) ? run.items : [];
   const invalidItems = items.filter(item => item.result === 'INVALID');
-  const retryUploads = items.filter(item => item.kind === 'contract' && item.result === 'UPLOAD_NEEDED' && item.upload_id);
+  const retryUploads = items.filter(item => (item.kind === 'contract' || item.kind === 'rate_sheet') && item.result === 'UPLOAD_NEEDED' && item.upload_id);
   const warnings = Array.isArray(run.localWarnings) ? run.localWarnings : [];
   const changedTypes = items.filter(item => item.type_note);
   const quarantine = items.filter(item => item.kind === 'contract' && item.scan_status && item.scan_status !== 'CLEAN');
@@ -113,6 +122,13 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
     lines.push('<p class="dimo-line pending">⏸ ' + escape(pendingCount) + ' mục chờ bạn xác nhận ghi đè ' +
       '<button type="button" class="button secondary" data-dimo-action="open-pending">Xem ngay</button></p>');
   }
+  const mapsSet = mapsItems.filter(item => ['SET', 'UPDATED'].includes(item.maps_result)).length;
+  if (mapsSet) lines.push('<p class="dimo-line ok">✔ ' + escape(mapsSet) + ' link Google Maps đã ghi</p>');
+  const mapsRejected = mapsItems.filter(item => item.maps_result === 'NOT_PLACE' || item.maps_result === 'SOURCE_INVALID');
+  if (mapsRejected.length) {
+    lines.push('<p class="dimo-line err">✖ DIMO không nhận ' + escape(mapsRejected.length) +
+      ' link Google Maps (không trỏ thẳng tới địa điểm hoặc thiếu nguồn hợp lệ); khách sạn vẫn được ghi</p>');
+  }
   if (expiredIncoming > 0) {
     lines.push('<p class="dimo-line muted">– ' + escape(expiredIncoming) + ' ưu đãi đã hết hạn, DIMO không ghi</p>');
   }
@@ -121,7 +137,7 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
       escape(invalidItems[0].message || 'Dữ liệu chưa hợp lệ') + '"</p>');
   }
   for (const item of retryUploads) {
-    lines.push('<p class="dimo-line err">✖ Tệp hợp đồng ' + escape(item.ref) + ': ' + escape(item.message || 'Chưa tải lên được.') +
+    lines.push('<p class="dimo-line err">✖ ' + (item.kind === 'rate_sheet' ? 'Tệp bảng giá ' : 'Tệp hợp đồng ') + escape(item.ref) + ': ' + escape(item.message || 'Chưa tải lên được.') +
       ' <button type="button" class="button outline" data-dimo-action="upload-retry" data-ref="' + escape(item.ref) + '">Gửi lại tệp</button></p>');
   }
   for (const item of quarantine) {
@@ -226,7 +242,9 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
   const actions = Array.isArray(item.actions) ? item.actions : [];
   const batchAction = actions.includes('OVERWRITE') ? 'OVERWRITE' : actions.includes('REPLACE') ? 'REPLACE' : null;
   const title = item.kind === 'hotel' ? (item.incoming?.name ?? item.ref)
+    : item.kind === 'hotel_maps' ? 'Link Google Maps · ' + (item.dimo?.name ?? item.incoming?.name ?? item.ref)
     : item.kind === 'contract' ? (item.incoming?.filename ?? item.ref)
+    : item.kind === 'rate_sheet' ? (item.incoming?.title || (rateTypeName[item.incoming?.rate_type] ?? 'Bảng giá') + ' · ' + (item.incoming?.file?.filename ?? item.ref))
       : (item.incoming?.title || item.incoming?.supplier || item.ref);
   const dimoTarget = item.kind === 'hotel' && item.dimo?.hotel_id
     ? ' · trùng với DIMO #' + item.dimo.hotel_id + (item.dimo.name ? ' "' + item.dimo.name + '"' : '')
@@ -238,7 +256,7 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
       (selectedIds.has(item.pending_id) ? ' checked' : '') + ' aria-label="Chọn ' + escape(title) + '"> </label>'
     : '';
   const waitingLine = item.waiting_items > 0
-    ? '<p class="subtle">Kèm theo <strong>' + escape(item.waiting_items) + '</strong> ưu đãi / hợp đồng đang chờ khách sạn này.</p>'
+    ? '<p class="subtle">Kèm theo <strong>' + escape(item.waiting_items) + '</strong> ưu đãi / hợp đồng / bảng giá đang chờ khách sạn này.</p>'
     : '';
 
   let body = '';
@@ -262,6 +280,20 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
         '<button type="button" class="button outline" data-dimo-action="search-hotels" data-pending-id="' + escape(item.pending_id) + '">Tìm trên DIMO</button></div>';
       body += list + searchForm;
     }
+  } else if (item.kind === 'hotel_maps') {
+    const link = value => value ? '<a href="' + escape(value) + '" target="_blank" rel="noopener noreferrer">Mở link</a>' : '(trống)';
+    const source = value => value?.method === 'operator' ? 'Người vận hành xác nhận'
+      : value?.method === 'web_verified' ? 'AI đối chiếu trang chính thức' : '—';
+    const inc = item.incoming ?? {};
+    body += '<div class="table-scroll"><table class="compare-table"><thead><tr><th>Tiêu chí</th><th>Trên DIMO</th><th>Trong tool</th></tr></thead><tbody>' +
+      '<tr class="different"><th>Google Maps</th><td>' + link(item.dimo?.google_maps_url) + '</td><td>' + link(inc.google_maps_url) + '</td></tr>' +
+      '<tr><th>Nguồn</th><td>' + escape(source(item.dimo?.google_maps_source)) + '</td><td>' + escape(source(inc.google_maps_source)) + '</td></tr>' +
+      '</tbody></table></div>';
+  } else if (item.kind === 'rate_sheet') {
+    const inc = item.incoming ?? {};
+    body += '<dl class="facts"><div><dt>Loại giá</dt><dd>' + escape(rateTypeName[inc.rate_type] ?? inc.rate_type ?? '—') + '</dd></div>' +
+      '<div><dt>Kỳ ở</dt><dd>' + escape(range(inc.stay_from, inc.stay_to)) + '</dd></div>' +
+      '<div><dt>Số dòng giá</dt><dd>' + escape((inc.lines ?? []).length) + '</dd></div></dl>';
   } else if (item.kind === 'promotion') {
     body += promotionCompareTable(item, promoTypeLabels);
   } else if (item.kind === 'contract') {
@@ -301,13 +333,14 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
 export function dimoPendingPageMarkup(data, { tab = 'hotel', selectedIds = new Set(), hotelSearch = new Map(), promoTypeLabels = {} } = {}) {
   const all = Array.isArray(data?.items) ? data.items : [];
   const byKind = {
-    hotel: all.filter(item => item.kind === 'hotel'),
+    hotel: all.filter(item => item.kind === 'hotel' || item.kind === 'hotel_maps'),
     promotion: all.filter(item => item.kind === 'promotion'),
     contract: all.filter(item => item.kind === 'contract'),
+    rate_sheet: all.filter(item => item.kind === 'rate_sheet'),
   };
   const currentItems = byKind[tab] ?? [];
   const tabs = '<div class="segmented" role="tablist" aria-label="Loại mục chờ xác nhận">' +
-    [['hotel', 'Khách sạn'], ['promotion', 'Ưu đãi'], ['contract', 'Hợp đồng']].map(([kind, label]) =>
+    [['hotel', 'Khách sạn'], ['promotion', 'Ưu đãi'], ['contract', 'Hợp đồng'], ['rate_sheet', 'Bảng giá']].map(([kind, label]) =>
       '<button type="button" role="tab" class="button ' + (tab === kind ? '' : 'outline') +
       '" data-dimo-tab="' + kind + '" aria-selected="' + (tab === kind) + '">' +
       escape(label) + ' (' + byKind[kind].length + ')</button>').join('') +
@@ -339,6 +372,94 @@ export function dimoPendingPageMarkup(data, { tab = 'hotel', selectedIds = new S
   return offlineBox + tabs + '<section class="panel major"><div class="panel-head"><h2>Danh sách chờ xác nhận (' +
     currentItems.length + ')</h2></div>' + batchBar + list + '</section>';
 }
+
+// Why a rate sheet or one of its rows waits for a person, in the operator's words.
+const rateTypeName = { TA: 'Giá TA', CONTRACT: 'Giá hợp đồng', NET: 'Giá net', PUBLIC: 'Giá công bố', OTHER: 'Bảng giá khác' };
+export const rateIssueLabels = {
+  unit_missing: 'Thiếu đơn vị tính',
+  unit_not_stated: 'Tệp không ghi rõ đơn vị tính',
+  currency_missing: 'Thiếu tiền tệ',
+  currency_not_stated: 'Tệp không ghi rõ tiền tệ',
+  price_missing: 'Thiếu giá',
+  price_not_in_excerpt: 'Giá không khớp với trích dẫn',
+  stay_period_missing: 'Thiếu kỳ ở',
+  date_not_in_source: 'Ngày áp dụng không có trong tệp',
+  rate_variant_unlabeled: 'Hai giá cùng hạng phòng chưa phân biệt',
+  conflicting_source: 'Mâu thuẫn với tệp khác',
+  image_quote_not_in_ocr: 'Trích dẫn từ ảnh chưa đối chiếu được bằng chữ',
+  image_text_not_confirmed: 'Chữ trong ảnh chưa đọc chắc chắn',
+  property_not_in_source: 'Tên khách sạn không có trong nguồn',
+  changed_after_verification: 'Đã đổi sau khi xác nhận',
+};
+const issueText = issue => issue.startsWith('ai: ') ? 'AI ghi chú: ' + issue.slice(4) : rateIssueLabels[issue] ?? issue;
+const rateMoney = value => value === null || value === undefined ? '—' : Number(value).toLocaleString('vi-VN');
+const sheetStatus = sheet => sheet.verification === 'verified' ? badge('success', 'Đã xác nhận')
+  : sheet.verification === 'unverified' ? badge('info', 'Đã đối chiếu tệp') : badge('warning', 'Cần duyệt');
+
+// Rate sheets of one hotel: every row with its quote from the file, and why a sheet is held back from DIMO.
+export function hotelRatesMarkup(property) {
+  const sheets = property.rateSheets ?? [];
+  if (!sheets.length) return '';
+  const body = sheets.map(sheet => {
+    const issues = sheet.issues?.length
+      ? '<ul class="notice warning rate-issues">' + sheet.issues.map(issue => '<li>' + escape(issueText(issue)) + '</li>').join('') + '</ul>' : '';
+    const rows = sheet.lines.map(line => '<tr' + (line.status === 'ok' ? '' : ' class="needs-review"') + '>' +
+      '<td>' + escape(line.room) + (line.occupancy ? ' · ' + escape(line.occupancy) : '') + (line.meal_plan ? ' · ' + escape(line.meal_plan) : '') + '</td>' +
+      '<td>' + escape(line.guests ?? '—') + '</td>' +
+      '<td class="num">' + escape(rateMoney(line.price)) + ' ' + escape(line.currency ?? '') + '</td>' +
+      '<td>' + escape(line.unit ?? '—') + '</td>' +
+      '<td>' + escape(range(line.stay_start, line.stay_end)) + (line.days ? ' · ' + escape(line.days) : '') + '</td>' +
+      '<td>' + escape(line.booking_start || line.booking_end ? range(line.booking_start, line.booking_end) : '—') + '</td>' +
+      '<td><span class="quote">' + escape(line.excerpt) + '</span>' +
+        (line.issues?.length ? '<br>' + line.issues.map(issue => badge('warning', issueText(issue))).join(' ') : '') + '</td></tr>').join('');
+    const source = sheet.sources?.[0];
+    const origin = source ? (source.source_kind === 'mail_file' ? 'Email: ' + (source.subject ?? '') : 'Zalo: ' + (source.group_name ?? '')) : '';
+    const fileLink = source?.mail_file_id ? ' · <a href="/api/mail-file?id=' + source.mail_file_id + '">Tải tệp gốc</a>' : '';
+    const verify = sheet.verification !== 'verified'
+      ? '<button type="button" class="button secondary" data-rate-action="verify" data-sheet-id="' + sheet.id + '" data-version="' + sheet.version +
+        '">Xác nhận đúng với tệp</button>' : '';
+    return '<div class="rate-sheet" data-rate-sheet="' + sheet.id + '">' +
+      '<div class="contract-head"><strong>' + escape(sheet.rate_type_label ?? sheet.rate_type) + (sheet.title ? ' · ' + escape(sheet.title) : '') +
+        '</strong> ' + sheetStatus(sheet) + '</div>' +
+      '<p class="subtle">' + escape(sheet.file_name) + ' · ' + escape(origin) + fileLink + ' · phiên bản ' + sheet.version + '</p>' + issues +
+      '<div class="table-scroll" tabindex="0" aria-label="Bảng giá có thể cuộn"><table class="rate-lines"><thead><tr><th>Hạng phòng</th><th>Khách</th><th>Giá</th><th>Đơn vị</th>' +
+        '<th>Kỳ ở</th><th>Kỳ đặt</th><th>Trích dẫn từ tệp</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+      (sheet.verification === 'needs_review' ? '<p class="subtle">Bảng này chưa được gửi lên DIMO. Hãy so từng dòng với tệp gốc trước khi xác nhận.</p>' : '') +
+      '<div class="actions">' + verify + '</div></div>';
+  }).join('');
+  return '<details class="fold" open><summary>Bảng giá TA / hợp đồng (' + sheets.length + ')</summary>' + body + '</details>';
+}
+
+// The hotel's Google Maps place: the checked link and its proof, or why it is still empty.
+export function hotelMapsMarkup(property) {
+  const evidence = property.maps_evidence ?? {};
+  const status = property.maps_status === 'confirmed' ? badge('success', 'Đã xác nhận')
+    : property.maps_status === 'matched' ? badge('info', 'Đã đối chiếu trang chính thức')
+    : property.maps_status === 'needs_review' ? badge('warning', 'Cần duyệt') : badge('info', 'Chưa tìm');
+  const link = property.google_maps_url
+    ? '<a href="' + escape(property.google_maps_url) + '" target="_blank" rel="noopener noreferrer">Mở trên Google Maps</a>' : 'Chưa có link';
+  const proof = evidence.official_url
+    ? '<p class="subtle">Nguồn kiểm chứng: <a href="' + escape(evidence.official_url) + '" target="_blank" rel="noopener noreferrer">' +
+      escape(evidence.official_name ?? evidence.official_url) + '</a> · ' + escape(evidence.official_address ?? '') + '</p>' : '';
+  const issues = evidence.issues?.length ? '<p class="notice warning">' + evidence.issues.map(item => escape(mapsIssueLabels[item] ?? item)).join(' · ') +
+    (evidence.proposed_url ? ' · Link AI đề xuất: ' + escape(evidence.proposed_url) : '') + '</p>' : '';
+  const candidates = evidence.candidates?.length ? '<p class="subtle">Cơ sở trùng tên: ' +
+    evidence.candidates.map(item => escape(item.name + (item.address ? ' (' + item.address + ')' : ''))).join('; ') + '</p>' : '';
+  const form = '<form class="hotel-form" data-form="property-maps"><input type="hidden" name="id" value="' + property.id + '">' +
+    '<label class="wide">Link địa điểm Google Maps<input name="google_maps_url" type="url" maxlength="1000" value="' +
+    escape(property.google_maps_url ?? '') + '" placeholder="https://www.google.com/maps/place/..."></label>' +
+    '<div class="actions"><button type="submit" class="button outline">Xác nhận link</button></div></form>';
+  return '<div class="hotel-maps"><div class="contract-head"><strong>Google Maps</strong> ' + status + ' · ' + link + '</div>' +
+    proof + issues + candidates + '<details class="fold"><summary>Sửa link địa điểm</summary>' + form + '</details></div>';
+}
+const mapsIssueLabels = {
+  maps_ambiguous: 'Nhiều cơ sở trùng tên', maps_not_found: 'Chưa tìm thấy địa điểm', maps_evidence_missing: 'Thiếu nguồn kiểm chứng',
+  maps_short_link: 'Link rút gọn, không trỏ thẳng địa điểm', maps_url_not_place: 'Link không phải một địa điểm',
+  maps_url_not_google: 'Không phải link Google Maps', maps_url_invalid: 'Link không hợp lệ', official_site_missing: 'Thiếu trang chính thức',
+  official_name_mismatch: 'Tên trên trang chính thức không khớp', maps_name_mismatch: 'Tên trên Maps không khớp',
+  maps_address_mismatch: 'Địa chỉ Maps khác trang chính thức', province_mismatch: 'Khác tỉnh/thành của hồ sơ',
+  profile_address_mismatch: 'Khác địa chỉ trong hồ sơ', maps_other_branches: 'Có chi nhánh khác cùng tên',
+};
 
 export function hotelContractsMarkup(property, candidates = []) {
   const confirmed = property.contracts?.confirmed ?? [];
