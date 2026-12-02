@@ -13,6 +13,7 @@ import { readAttachmentDocument } from './documents.mjs';
 import { experienceCategory, experienceInput, listExperiences, saveExperience } from './experiences.mjs';
 import { listSupplierUpdates, saveSupplierUpdate, supplierUpdate } from './supplier-updates.mjs';
 import { indexRateSource, matchRateSources, publishRateCatalog, rateComparison, rateSourceIndex, rateSources, saveRateComparison, sheetUrl } from './rate-sources.mjs';
+import { propertyFactsInput, savePropertyFacts } from './properties.mjs';
 import { fold, json } from './runtime.mjs';
 
 const maxFrame = 256 * 1024;
@@ -38,7 +39,7 @@ const messageFilters = { ...range, kind: messageKind.optional(), ...pagination }
 const toolError = /^[A-Z][A-Z0-9_]{2,70}$/;
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 const write = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
-const groupReferenceTools = new Set(['get_processing_reference','save_supplier_update','save_experience','find_rate_sources','index_rate_source','save_rate_comparison']);
+const groupReferenceTools = new Set(['get_processing_reference','save_supplier_update','save_experience','save_property_facts','find_rate_sources','index_rate_source','save_rate_comparison']);
 
 function page(rows, limit, cursor = 'id') {
   const result = [];
@@ -125,6 +126,8 @@ function definitions(db, dirs) {
       }, write),
     save_experience: call('Save one contextual advisory lesson for an approved group. Keep actual prices and policies in supplier updates.',
       experienceInput, args=>saveExperience(dirs,args), write),
+    save_property_facts: call('Save evidenced hotel profile facts (star rating, province/city, address, phone, email, website) backed by quoted source excerpts from an active group.',
+      propertyFactsInput, args => savePropertyFacts(db, args, { vision: canSeeImages(engine()) }), write),
     get_message_context: call('Read a message, its explicit reply target and nearby messages from its active group.',
       z.strictObject({ messageId: idSchema, radius: z.number().int().min(0).max(3).default(2) }),
       args => messageContext(db, args.messageId, args.radius)),

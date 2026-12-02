@@ -26,11 +26,19 @@ import { requestVisionRun, runVisionJob, visionState } from './vision-queue.mjs'
 import { analysisState, requestAnalysisRun, runAnalysisJob } from './analysis-job.mjs';
 import { cachedQuota, refreshCodexQuota } from './codex-quota.mjs';
 import { createWeather, saveWeatherPrefs, weatherPrefsSchema } from './weather.mjs';
+import { hasTable, listProperties, mergeProperties, propertyMergeSchema, updateProperty } from './properties.mjs';
+import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, rejectPropertyContract } from './property-contracts.mjs';
+import { createDimoClient, DimoApiError } from './dimo-client.mjs';
+import { createDimoSecretStore } from './dimo-secret.mjs';
+import { connectDimo, decideDimoPending, decideDimoPendingBatch, disconnectDimo, fetchDimoPending,
+  getDimoConnection, promotionDimoStatuses, pushToDimo, refreshDimoPromotions, resumeDimoRun,
+  retryContractUpload, searchDimoHotels } from './dimo-sync.mjs';
 
 const publicFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/dashboard.css', ['dashboard.css', 'text/css; charset=utf-8']],
   ['/app.mjs', ['app.mjs', 'application/javascript; charset=utf-8']],
+  ['/dimo-ui.mjs', ['dimo-ui.mjs', 'application/javascript; charset=utf-8']],
   ['/tour.mjs', ['tour.mjs', 'application/javascript; charset=utf-8']],
   ['/tours.mjs', ['tours.mjs', 'application/javascript; charset=utf-8']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
@@ -121,15 +129,28 @@ function data(db, dirs, params) {
       weekly: weeklyLocalOffers(db, { through: weeklyScan?.through, limit: 101 }).length,
       weeklyScan, mail: mailStats(db), tours: savedTours(db),
       sheets: { sources: sources.length, tabs: sources.reduce((sum, item) => sum + item.tabCount, 0) },
+      dimoConnected: Boolean(setting(db, 'dimo_connection', null)),
+      dimoPending: hasTable(db, 'dimo_pending_cache') ? db.prepare('SELECT COUNT(*) AS n FROM dimo_pending_cache').get().n : 0,
     };
   }
   if (view === 'groups') return { ...mailScanSnapshot(db), stored: mailStats(db), sources: sourceSummary(dirs) };
   if (view === 'offers') {
     const mail = after || groupId ? null : mailOffersByValidity(db,term);
-    return { ...pageOf(queryPromotions(db, { ...scope, property: term || undefined, status: 'active' }), limit),
+    const dimoMap = promotionDimoStatuses(db);
+    const paged = pageOf(queryPromotions(db, { ...scope, property: term || undefined, status: 'active' }), limit);
+    paged.rows = paged.rows.map(row => ({ ...row, dimo: dimoMap.get(row.id) ?? null }));
+    return { ...paged,
       mailOffers:mail?.active ?? [], mailReferencePrices:mail?.references ?? [],
       mailPending:mail ? [...mail.upcoming,...mail.undated] : [],
       weekly: after || groupId ? [] : weeklyLocalOffers(db, { through: through ?? latestWeeklyScan(db, dirs)?.through, limit: 100 }) };
+  }
+  if (view === 'hotels') {
+    const page = listProperties(db, { term, offset: after, limit });
+    page.rows = page.rows.map(row => ({ ...row, contracts: listPropertyContracts(db, dirs, row.id) }));
+    const all = listProperties(db, { limit: 1000 }).rows.map(({ id, name, province_city, promotion_count }) => ({
+      id, name, province_city, promotion_count,
+    }));
+    return { ...page, all, contractCandidates: listStoredContractCandidates(db, { limit: 60 }) };
   }
   if (view === 'expired') {
     const archived = params.get('archived') === '1';
@@ -160,13 +181,18 @@ function data(db, dirs, params) {
 export async function startDashboard(dirs, { port = 0, listCodexModels = scanCodexModels, preflightCheck = checkPreflightStep,
   gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
   visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null,
-  sharedChrome = null, zaloScanOptions = {} } = {}) {
+  sharedChrome = null, zaloScanOptions = {}, dimoSecretStore = null, dimoClientFactory = createDimoClient } = {}) {
   const build = codeStamp();
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
   if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
   // Use the existing SQLite schema as-is. Opening the dashboard does not run migrations.
   const db = new DatabaseSync(dirs.db, { timeout: 5000 });
+  const secretStore = dimoSecretStore ?? createDimoSecretStore(dirs);
+  let activeDimoPush = null;
+  let activeDimoDryRun = false;
+  let dimoPushProgress = null;
+  let dimoStartupSynced = false;
   const workBrowser = injectedWorkBrowser ?? createWorkBrowser(dirs, { sharedChrome });
   const gmailScanner = createGmailScanManager(db, dirs, workBrowser, gmailScanRunner ? { runner: gmailScanRunner } : {});
   const browserStatus = () => workBrowser.status?.() ?? { interactiveOpen: false, activeBackground: 0, queuedBackground: 0 };
@@ -188,7 +214,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   let analysisTask = null;
   // With the shared Chrome (macOS), this process also runs the Zalo scan; it starts once the server listens.
   let zaloScans = null;
-  const busy = () => !!visionTask || !!analysisTask || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
+  const busy = () => !!visionTask || !!analysisTask || !!activeDimoPush || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
   const startAnalysis = () => {
     analysisTask ??= runAnalysisJob(db, dirs, { ...(analysisRunner ? { runAnalyze: analysisRunner } : {}), signal: visionAbort.signal })
       .catch(() => {}).finally(() => { analysisTask = null; });
@@ -295,6 +321,133 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (request.method==='POST' && url.pathname==='/api/rate-source') {
         if (request.headers.origin!==origin) return fail(403,'FORBIDDEN');
         return send(201,JSON.stringify(saveRateSourceLink(dirs,await body(request))));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/properties/update') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        return send(200, JSON.stringify(updateProperty(db, await body(request, 16384))));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/properties/merge') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const { sourceId, targetId } = propertyMergeSchema.parse(await body(request));
+        return send(200, JSON.stringify(mergeProperties(db, sourceId, targetId)));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/contracts/candidates') {
+        const term = z.string().max(120).parse(url.searchParams.get('term') ?? '');
+        return send(200, JSON.stringify({ items: listStoredContractCandidates(db, { term }) }));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/contracts/confirm') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        return send(200, JSON.stringify(confirmPropertyContract(db, dirs, await body(request, 16384))));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/contracts/reject') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        return send(200, JSON.stringify(rejectPropertyContract(db, await body(request))));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/dimo/status') {
+        let resumed = null;
+        if (!dimoStartupSynced && setting(db, 'dimo_connection', null) && await secretStore.has().catch(() => false)) {
+          dimoStartupSynced = true;
+          try { resumed = await resumeDimoRun(db, secretStore, null, { clientFactory: dimoClientFactory }); } catch {}
+          try { await refreshDimoPromotions(db, secretStore, { clientFactory: dimoClientFactory }); } catch {}
+          try { await fetchDimoPending(db, secretStore, { clientFactory: dimoClientFactory }); } catch {}
+        }
+        const status = await getDimoConnection(db, secretStore);
+        return send(200, JSON.stringify({ ...status, pushing: Boolean(activeDimoPush), progress: dimoPushProgress, resumed }));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/connect') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({
+          baseUrl: z.string().trim().max(500).optional(),
+          apiKey: z.string().trim().max(400).nullable().optional(),
+          confirmed: z.literal(true),
+        }).parse(await body(request, 8192));
+        const result = await connectDimo(db, secretStore, {
+          baseUrl: input.baseUrl,
+          apiKey: input.apiKey || null,
+          clientFactory: dimoClientFactory,
+        });
+        return send(200, JSON.stringify(result));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/disconnect') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
+        return send(200, JSON.stringify(await disconnectDimo(db, secretStore)));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/push') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({
+          dryRun: z.boolean().optional(),
+          confirmed: z.literal(true),
+        }).parse(await body(request));
+        const dryRun = Boolean(input.dryRun);
+        if (activeDimoPush && activeDimoDryRun === dryRun) {
+          const result = await activeDimoPush;
+          return send(200, JSON.stringify({ ...result, joined: true }));
+        }
+        if (activeDimoPush) return fail(409, 'DIMO_PUSH_IN_PROGRESS');
+        activeDimoDryRun = dryRun;
+        dimoPushProgress = { stage: 'push', done: 0, total: 1, filename: null };
+        const runPromise = pushToDimo(db, dirs, secretStore, {
+          dryRun,
+          clientFactory: dimoClientFactory,
+          signal: visionAbort.signal,
+          onProgress: info => { dimoPushProgress = info; },
+        }).finally(() => {
+          activeDimoPush = null;
+          dimoPushProgress = null;
+        });
+        activeDimoPush = runPromise;
+        const result = await runPromise;
+        return send(200, JSON.stringify(result));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/dimo/pending') {
+        return send(200, JSON.stringify(await fetchDimoPending(db, secretStore, { clientFactory: dimoClientFactory })));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/decide') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({
+          pendingId: z.string().min(1).max(120),
+          action: z.enum(['OVERWRITE', 'LINK', 'SKIP', 'SELECT_HOTEL', 'CREATE', 'REPLACE', 'KEEP_BOTH', 'LINK_ALSO', 'CONFIRM']),
+          seenRowversion: z.number().int().nonnegative().nullable().optional(),
+          dimoHotelId: z.string().min(1).max(50).nullable().optional(),
+          confirmed: z.literal(true),
+        }).parse(await body(request, 8192));
+        const payload = { action: input.action };
+        if (input.seenRowversion !== undefined && input.seenRowversion !== null) payload.seen_rowversion = input.seenRowversion;
+        if (input.dimoHotelId) payload.dimo_hotel_id = input.dimoHotelId;
+        const result = await decideDimoPending(db, dirs, secretStore, input.pendingId, payload, { clientFactory: dimoClientFactory });
+        return send(result.stale ? 409 : 200, JSON.stringify(result));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/decide-batch') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({
+          decisions: z.array(z.strictObject({
+            pending_id: z.string().min(1).max(120),
+            action: z.enum(['OVERWRITE', 'LINK', 'SKIP', 'SELECT_HOTEL', 'CREATE', 'REPLACE', 'KEEP_BOTH', 'LINK_ALSO', 'CONFIRM']),
+            seen_rowversion: z.number().int().nonnegative().optional(),
+            dimo_hotel_id: z.string().min(1).max(50).optional(),
+          })).min(1).max(100),
+          confirmed: z.literal(true),
+        }).parse(await body(request, 65536));
+        return send(200, JSON.stringify(await decideDimoPendingBatch(db, dirs, secretStore, input.decisions, { clientFactory: dimoClientFactory })));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/dimo/hotels') {
+        const search = z.string().max(120).parse(url.searchParams.get('search') ?? '');
+        const province = z.string().max(120).parse(url.searchParams.get('province') ?? '');
+        const page = z.coerce.number().int().min(1).max(1000).parse(url.searchParams.get('page') ?? 1);
+        return send(200, JSON.stringify(await searchDimoHotels(db, secretStore, { search, province, page, per_page: 20 }, { clientFactory: dimoClientFactory })));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/refresh') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
+        const promo = await refreshDimoPromotions(db, secretStore, { clientFactory: dimoClientFactory });
+        const pending = await fetchDimoPending(db, secretStore, { clientFactory: dimoClientFactory });
+        return send(200, JSON.stringify({ ...promo, pendingCount: pending.items.length, offline: pending.offline }));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/upload-retry') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const { ref } = z.strictObject({ ref: z.string().min(1).max(200), confirmed: z.literal(true) }).parse(await body(request));
+        return send(200, JSON.stringify(await retryContractUpload(db, dirs, secretStore, ref, { clientFactory: dimoClientFactory })));
       }
       if (request.method==='POST' && url.pathname==='/api/scan') {
         if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');
@@ -404,6 +557,10 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       }
       return fail(404, 'NOT_FOUND');
     } catch (error) {
+      if (error instanceof DimoApiError) {
+        const status = error.status >= 400 && error.status < 600 ? error.status : 502;
+        return send(status, JSON.stringify({ error: error.code, message: error.dimoMessage, detail: error.detail }));
+      }
       const code = error instanceof z.ZodError ? 'INVALID_ARGUMENTS' : error.message;
       return /^[A-Z][A-Z0-9_]{2,70}$/.test(code) ? fail(400, code) : fail(500, 'DASHBOARD_ERROR');
     }

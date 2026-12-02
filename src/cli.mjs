@@ -26,6 +26,8 @@ import { createSharedChrome } from './shared-chrome.mjs';
 import { buildReport, renderReport, writeReport } from './reporting.mjs';
 import { codeStamp, json, localDate, nativeCommand, parse, paths, project } from './runtime.mjs';
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
+import { createDimoSecretStore } from './dimo-secret.mjs';
+import { connectDimo, disconnectDimo, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
 
 const textOption = {type: 'string'};
 const flagOption = {type: 'boolean'};
@@ -39,7 +41,8 @@ const { positionals: [command = 'help', action], values: options } = parseArgs({
     from: textOption, through: textOption, type: textOption, term: textOption, limit: textOption,
     after: textOption, format: textOption, property: textOption, location: textOption, price: textOption,
     currency: textOption, version: textOption, status: textOption, archived: flagOption, 'include-expired': flagOption,
-    languages: textOption, save: flagOption, hours: textOption, days: textOption, mode: textOption, help: flagOption,
+    languages: textOption, save: flagOption, hours: textOption, days: textOption, mode: textOption,
+    url: textOption, key: textOption, 'dry-run': flagOption, help: flagOption,
   },
 });
 
@@ -74,6 +77,7 @@ const help = `DIMO Zalo Intelligence
   analyze --live [--data-dir PATH]   (phân tích hàng đợi bằng model đã chọn, như sau một lượt quét)
   report [--from YYYY-MM-DD --through YYYY-MM-DD --group ID --property NAME --location NAME --format md|json|csv --save]
   ocr --id ID [--languages vie+eng]
+  dimo status|connect|disconnect|push|pending [--live] [--url URL] [--dry-run] [--confirmed]
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
   mcp
 Tùy chọn chung: --live, --data-dir ABSOLUTE_PATH. Mặc định dùng kho synthetic riêng.
@@ -517,6 +521,30 @@ async function run() {
         break;
       }
       case 'ocr': out(await runOcr(db, dirs, requireId('id'), options.languages)); break;
+      case 'dimo': {
+        const secretStore = createDimoSecretStore(dirs);
+        if (action === 'status') {
+          out(await getDimoConnection(db, secretStore));
+        } else if (action === 'connect') {
+          confirmed();
+          let apiKey = options.key ?? process.env.DIMO_API_KEY ?? null;
+          if (!apiKey && !process.stdin.isTTY) {
+            const chunks = [];
+            for await (const chunk of process.stdin) chunks.push(chunk);
+            apiKey = Buffer.concat(chunks).toString('utf8').trim() || null;
+          }
+          out(await connectDimo(db, secretStore, { baseUrl: options.url, apiKey }));
+        } else if (action === 'disconnect') {
+          confirmed();
+          out(await disconnectDimo(db, secretStore));
+        } else if (action === 'push') {
+          confirmed();
+          out(await pushToDimo(db, dirs, secretStore, { dryRun: Boolean(options['dry-run']) }));
+        } else if (action === 'pending') {
+          out(await fetchDimoPending(db, secretStore));
+        } else throw new Error('UNKNOWN_DIMO_COMMAND');
+        break;
+      }
       case 'backup': out({ backup: await createBackup(db, dirs) }); break;
       case 'mcp': await serve(db, dirs); break;
       default: throw new Error('UNKNOWN_COMMAND');

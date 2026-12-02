@@ -1,10 +1,13 @@
 import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
+import { dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, hotelContractsMarkup } from './dimo-ui.mjs';
 
 const byId = id => document.getElementById(id);
 const views = {
-  operations: ['Thao tác', 'Quét Zalo, Gmail và sao chép thông báo ưu đãi trong ngày.'],
+  operations: ['Thao tác', 'Quét Zalo, Gmail, sao chép thông báo và đẩy dữ liệu lên DIMO.'],
   offers: ['Ưu đãi phòng', 'Ưu đãi còn hiệu lực từ Zalo và email.'],
+  hotels: ['Khách sạn', 'Hồ sơ khách sạn cục bộ, hợp đồng, bằng chứng thông tin và gộp hồ sơ trùng.'],
+  'dimo-pending': ['Chờ xác nhận ghi đè', 'Các mục trùng khách sạn, ưu đãi và hợp đồng do DIMO yêu cầu xác nhận.'],
   rates: ['Giá TA', 'Bảng giá đối tác, chính sách và đối chiếu giá.'],
   messages: ['Tin đã quét', 'Tin Zalo và email nhà cung cấp đã lưu.'],
   expired: ['Hết hạn', 'Ưu đãi Zalo và email đã hết hạn.'],
@@ -117,6 +120,16 @@ function scannedGroups(scan) {
 }
 
 const dayTypeLabels = { weekday: 'Đầu tuần', weekend: 'Cuối tuần', holiday: 'Ngày lễ', all: 'Tất cả các ngày' };
+const promoTypeLabels = {
+  PERCENT_OFF: 'Giảm theo %',
+  SPECIAL_RATE: 'Giá phòng ưu đãi',
+  EARLY_BIRD: 'Đặt sớm',
+  LAST_MINUTE: 'Phút chót',
+  LONG_STAY: 'Ở dài ngày',
+  FREE_NIGHT: 'Tặng đêm',
+  PACKAGE: 'Combo / gói',
+  OTHER: 'Khác',
+};
 const rateDayLabel = conditions => {
   const type = dayTypeLabels[conditions?.day_type] ?? null;
   const days = conditions?.days ? String(conditions.days).trim() : null;
@@ -130,7 +143,7 @@ function sourceDetail({ versions, sources }) {
   const dates = [
     ['Thời gian áp dụng', rules.offer_valid_from, rules.offer_valid_through],
     ['Thời gian đặt', snapshot?.booking_start, snapshot?.booking_end],
-    ['Thời gian lưu trú', rate?.stay_start, rate?.stay_end],
+    ['Thời gian lưu trú', rate?.stay_start ?? snapshot?.stay_start, rate?.stay_end ?? snapshot?.stay_end],
   ].filter(([, from, through]) => from || through);
   const fact = (label, value, style = '') => '<div class="offer-fact ' + style + '"><dt>' + label + '</dt><dd>' + value + '</dd></div>';
   const conditions = [['Điều kiện', rules.other], ['Thuế phí', rules.taxes_fees ?? rate?.conditions?.taxes_fees],
@@ -146,7 +159,9 @@ function sourceDetail({ versions, sources }) {
   }).join('') : '';
   const overview = snapshot ? '<h3 class="offer-property">' + escape(snapshot.property) + '</h3><p>' + escape(snapshot.title) + '</p>' +
     '<dl class="offer-facts">' + fact('Mức ưu đãi', escape(amount(snapshot)), 'offer-fact-price') +
+    (snapshot.promo_type ? fact('Loại ưu đãi', escape(promoTypeLabels[snapshot.promo_type] ?? snapshot.promo_type)) : '') +
     (dates.map(([label, from, through]) => fact(label, escape(dateRange(from, through)))).join('') || fact('Thời hạn', 'Chưa nêu')) +
+    (rules.min_nights ? fact('Ở tối thiểu', escape(rules.min_nights) + ' đêm') : '') +
     (rules.minimum_guests ? fact('Quy mô đoàn', 'Từ ' + escape(rules.minimum_guests) + ' khách') : '') +
     (rate?.room ? fact('Hạng phòng', escape(rate.room)) : '') +
     (rateDayLabel(rate?.conditions) ? fact('Ngày áp dụng', escape(rateDayLabel(rate.conditions))) : '') + '</dl>' +
@@ -175,8 +190,12 @@ function announce(text, tone = '') {
 async function request(path, options = {}) {
   const response = await fetch(path, { ...options, headers: { 'x-dimo-session': session ?? '', ...options.headers } });
   if (!response.ok) {
-    const { error } = await response.json().catch(() => ({ error: 'DASHBOARD_ERROR' }));
-    throw new Error(error);
+    const payload = await response.json().catch(() => ({ error: 'DASHBOARD_ERROR' }));
+    const err = new Error(payload.error ?? 'DASHBOARD_ERROR');
+    err.status = response.status;
+    if (payload.message) err.dimoMessage = payload.message;
+    if (payload.detail) err.detail = payload.detail;
+    throw err;
   }
   return response;
 }
@@ -276,11 +295,181 @@ const notices = {
   MAIL_SCAN_INTERRUPTED: 'Lượt quét Gmail gần nhất bị dừng giữa chừng.',
   LISTING_TRUNCATED: 'Danh sách thư dài hơn giới hạn số trang nên chưa liệt kê hết. Hãy quét khoảng ngắn hơn.',
   MAIL_DATE_UNREADABLE: 'Không đọc được ngày gửi của thư nên chưa lưu được.',
+  PROPERTY_NOT_FOUND: 'Không tìm thấy hồ sơ khách sạn này. Hãy làm mới rồi thử lại.',
+  PROPERTY_KEY_CONFLICT: 'Đã có một hồ sơ khách sạn trùng tên và tỉnh thành này. Hãy dùng tính năng Gộp hồ sơ trùng.',
+  PROPERTY_NAME_REQUIRED: 'Tên khách sạn không được để trống.',
+  PROPERTIES_NOT_AVAILABLE: 'Kho dữ liệu chưa nâng cấp bảng khách sạn. Hãy mở lại qua lệnh mới nhất.',
+  DIMO_KEY_FORMAT_INVALID: 'Khóa API chưa đúng dạng zlk_<16 ký tự hex>.<bí mật>.',
+  DIMO_KEY_REQUIRED: 'Hãy dán khóa API DIMO trước khi kiểm tra.',
+  DIMO_URL_INVALID: 'Địa chỉ máy chủ DIMO chưa hợp lệ.',
+  DIMO_URL_HTTPS_REQUIRED: 'Địa chỉ DIMO phải dùng HTTPS.',
+  DIMO_NOT_CONNECTED: 'Chưa kết nối khóa API DIMO trên máy này.',
+  DIMO_PUSH_IN_PROGRESS: 'Đang có một lượt đẩy lên DIMO. Hãy chờ lượt đó hoàn tất.',
+  DIMO_NETWORK_ERROR: 'Không kết nối được tới máy chủ DIMO. Kiểm tra mạng rồi thử lại.',
+  DIMO_TIMEOUT: 'Kết nối tới DIMO quá thời gian chờ (20 giây).',
+  SECRET_STORAGE_FAILED: 'Không lưu được khóa API vào kho bảo mật của hệ điều hành.',
+  SECRET_STORAGE_READ_FAILED: 'Không đọc được khóa API từ kho bảo mật của hệ điều hành.',
+  SECRET_STORAGE_UNSUPPORTED: 'Hệ điều hành này chưa hỗ trợ lưu khóa bảo mật tự động.',
+  CONTRACT_FILE_NOT_AVAILABLE: 'Không tìm thấy tệp gốc trong kho để gắn hợp đồng.',
+  CONTRACTS_NOT_AVAILABLE: 'Kho dữ liệu chưa nâng cấp bảng hợp đồng.',
 };
 const humanNotice = (code, fallback = 'Có sự cố tạm thời khi đồng bộ dữ liệu.') =>
   notices[String(code ?? '').toUpperCase()] ?? fallback;
-const displayError = error => humanNotice(error?.message,
+const displayError = error => error?.dimoMessage || humanNotice(error?.message,
   'Không tải được dữ liệu hoặc không thể áp dụng thao tác. Hãy làm mới rồi thử lại.');
+
+const dimoState = {
+  status: null,
+  lastPush: null,
+  pushing: false,
+  progress: null,
+  error: null,
+  connectError: null,
+  pending: null,
+  pendingTab: 'hotel',
+  selectedPending: new Set(),
+  hotelSearch: new Map(),
+};
+
+function updatePendingBadge(count) {
+  const el = byId('dimo-pending-badge');
+  if (!el) return;
+  const n = Number(count) || 0;
+  el.textContent = String(n);
+  el.hidden = n <= 0;
+}
+
+function renderDimoSyncBox() {
+  const box = byId('dimo-sync-body');
+  if (!box) return;
+  box.innerHTML = dimoSyncPanelBody(dimoState.status, dimoState.lastPush, {
+    pushing: dimoState.pushing,
+    progress: dimoState.progress,
+    error: dimoState.error,
+    promoTypeLabels,
+  });
+}
+
+function renderPreflightDimo() {
+  const box = byId('preflight-dimo');
+  if (!box) return;
+  box.innerHTML = dimoConnectMarkup(dimoState.status, { error: dimoState.connectError });
+}
+
+async function loadDimoStatus() {
+  try {
+    const status = await (await request('/api/dimo/status')).json();
+    dimoState.status = status;
+    dimoState.pushing = Boolean(status.pushing);
+    dimoState.progress = status.progress ?? null;
+    updatePendingBadge(status.pendingCount ?? 0);
+    renderDimoSyncBox();
+    renderPreflightDimo();
+  } catch {}
+}
+
+async function submitDimoConnect(form, { inPreflight = false } = {}) {
+  const raw = Object.fromEntries(new FormData(form));
+  const submitter = form.querySelector('button[type="submit"]');
+  if (submitter) submitter.disabled = true;
+  dimoState.connectError = null;
+  dimoState.error = null;
+  try {
+    const status = await (await request('/api/dimo/connect', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ baseUrl: raw.baseUrl, apiKey: raw.apiKey || null, confirmed: true }),
+    })).json();
+    dimoState.status = status;
+    updatePendingBadge(status.pendingCount ?? 0);
+    renderDimoSyncBox();
+    renderPreflightDimo();
+    if (!inPreflight) announce('Đã kết nối khóa DIMO "' + (status.name || status.keyId) + '".', 'success');
+  } catch (error) {
+    const msg = displayError(error);
+    if (inPreflight) {
+      dimoState.connectError = msg;
+      renderPreflightDimo();
+    } else {
+      dimoState.error = msg;
+      renderDimoSyncBox();
+      announce(msg, 'error');
+    }
+  } finally {
+    if (submitter?.isConnected) submitter.disabled = false;
+  }
+}
+
+async function runDimoPush(dryRun) {
+  if (dimoState.pushing) return;
+  dimoState.pushing = true;
+  dimoState.error = null;
+  dimoState.progress = { stage: 'push', done: 0, total: 1 };
+  renderDimoSyncBox();
+  try {
+    const result = await (await request('/api/dimo/push', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dryRun: Boolean(dryRun), confirmed: true }),
+    })).json();
+    dimoState.lastPush = result;
+    updatePendingBadge(result.pending?.length ?? 0);
+    await loadDimoStatus();
+    announce(dryRun ? 'Đã xem trước kết quả đẩy lên DIMO (chưa ghi dữ liệu).' : 'Đã hoàn tất lượt đẩy dữ liệu lên DIMO.', 'success');
+  } catch (error) {
+    dimoState.error = displayError(error);
+    announce(dimoState.error, 'error');
+  } finally {
+    dimoState.pushing = false;
+    dimoState.progress = null;
+    renderDimoSyncBox();
+  }
+}
+
+async function decideOnePending(pendingId, action, rowversion, dimoHotelId = null) {
+  const response = await fetch('/api/dimo/decide', {
+    method: 'POST',
+    headers: { 'x-dimo-session': session ?? '', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      pendingId,
+      action,
+      seenRowversion: rowversion !== undefined && rowversion !== '' ? Number(rowversion) : null,
+      dimoHotelId: dimoHotelId || null,
+      confirmed: true,
+    }),
+  });
+  const reply = await response.json().catch(() => ({ error: 'DASHBOARD_ERROR' }));
+  if (response.status === 409 && reply.stale) {
+    if (reply.pending && dimoState.pending?.items) {
+      const idx = dimoState.pending.items.findIndex(item => item.pending_id === pendingId);
+      if (idx >= 0) dimoState.pending.items[idx] = { ...reply.pending, _stale: true };
+    }
+    announce(reply.message || 'Dữ liệu DIMO vừa thay đổi. Xem lại bản so sánh mới rồi bấm lại.', 'warning');
+    if (state.view === 'dimo-pending') renderPendingView();
+    return;
+  }
+  if (!response.ok) {
+    const err = new Error(reply.error ?? 'DASHBOARD_ERROR');
+    if (reply.message) err.dimoMessage = reply.message;
+    throw err;
+  }
+  dimoState.selectedPending.delete(pendingId);
+  const nextItems = Array.isArray(reply.pending) ? reply.pending : (dimoState.pending?.items ?? []).filter(i => i.pending_id !== pendingId);
+  dimoState.pending = { ...(dimoState.pending ?? {}), items: nextItems, offline: false };
+  updatePendingBadge(nextItems.length);
+  const messages = (reply.results ?? []).map(item => item.message).filter(Boolean);
+  announce(messages.join(' · ') || 'Đã áp dụng quyết định trên DIMO.', 'success');
+  if (state.view === 'dimo-pending') renderPendingView();
+}
+
+function renderPendingView() {
+  content.innerHTML = dimoPendingPageMarkup(dimoState.pending, {
+    tab: dimoState.pendingTab,
+    selectedIds: dimoState.selectedPending,
+    hotelSearch: dimoState.hotelSearch,
+    promoTypeLabels,
+  });
+}
 
 const scanKinds={catalog:'Quét nhóm',contacts:'Quét người',next:'Quét tin tiếp',history:'Quét tin tất cả',saved:'Quét tin nhóm đã lưu',retry:'Quét lại nhóm lỗi'};
 const listScan=kind=>kind==='catalog' || kind==='contacts';
@@ -870,7 +1059,7 @@ function groupOptions() {
 
 function filters(fields, submit = 'Áp dụng') {
   const controls = {
-    term: '<label class="wide">' + ({ offers:'Tìm khách sạn',rates:'Tìm khách sạn hoặc nguồn' }[state.view] ?? 'Tìm trong nội dung') +
+    term: '<label class="wide">' + ({ offers:'Tìm khách sạn',hotels:'Tìm khách sạn hoặc tỉnh thành',rates:'Tìm khách sạn hoặc nguồn' }[state.view] ?? 'Tìm trong nội dung') +
       '<input type="search" name="term" maxlength="120" value="' + escape(state.filters.term ?? '') +
       '" placeholder="Nhập từ khóa"></label>',
     group: '<label>Nhóm<select name="group">' + groupOptions() + '</select></label>',
@@ -994,6 +1183,7 @@ function offers(result) {
     escape(item.supplier || sourceName(item.group_id)),
     '<strong class="amount">' + escape(amount(item)) + '</strong>',
     escape(day(item.expires_on)),
+    dimoOfferCell(item, promoTypeLabels),
     button('Xem chi tiết','history','outline','data-id="' + item.id + '"'),
     '<label class="subtle"><input type="checkbox" data-compare="' + item.id + '"' +
       (state.selected.has(item.id) ? ' checked' : '') + ' aria-label="' + escape('Chọn so sánh ' + item.property + ', ' +
@@ -1013,7 +1203,7 @@ function offers(result) {
     ')</summary>' + mailOfferList(pending) + '</details>' : '';
   const references = mailOfferList(result.mailReferencePrices ?? []);
   return summary() + filters(['term','group','through'], 'Tìm') + '<div class="stack">' + panel('Ưu đãi đang dùng',
-    result.rows.length ? table(['Khách sạn','Nhà cung cấp','Mức ưu đãi','Hết hạn','Chi tiết','Chọn'], rows,'offer-table') + pager(result.next)
+    result.rows.length ? table(['Khách sạn','Nhà cung cấp','Mức ưu đãi','Hết hạn','DIMO','Chi tiết','Chọn'], rows,'offer-table') + pager(result.next)
       : empty('Chưa có ưu đãi phù hợp với bộ lọc.') + pager(result.next), 'major') +
     '<div id="comparison"></div>' +
     (mailList || pendingList ? panel('Ưu đãi từ email', (mailList || empty('Chưa có ưu đãi email đang áp dụng.')) + pendingList, 'cyan') : '') +
@@ -1377,6 +1567,61 @@ function dailyNoticePanel(notice) {
     '</div>' + body + '</div>', 'major', 'daily-notice');
 }
 
+function hotelsPage(result) {
+  const rows = result.rows ?? [];
+  const all = result.all ?? [];
+  const optionLabel = item => item.name + (item.province_city ? ' · ' + item.province_city : '') +
+    (item.promotion_count ? ' (' + item.promotion_count + ' ưu đãi)' : '');
+  const options = all.map(item => '<option value="' + item.id + '">' + escape(optionLabel(item)) + '</option>').join('');
+  const mergePanel = all.length >= 2
+    ? panel('Gộp hồ sơ khách sạn trùng', '<div class="panel-body"><p class="subtle">Khi hai hồ sơ cục bộ là cùng một khách sạn, hãy gộp hồ sơ trùng vào hồ sơ chính. Mọi ưu đãi, bằng chứng và hợp đồng sẽ được chuyển sang hồ sơ giữ lại.</p>' +
+      '<form class="filters hotel-merge-form" data-form="property-merge">' +
+      '<label class="wide">Hồ sơ trùng (sẽ gộp đi)<select name="sourceId" required>' + options + '</select></label>' +
+      '<label class="wide">Hồ sơ giữ lại<select name="targetId" required>' + options + '</select></label>' +
+      '<button class="button secondary" type="submit">Gộp khách sạn</button></form></div>', 'cyan')
+    : '';
+  const cards = rows.map(item => {
+    const facts = [
+      item.province_city ? ['Tỉnh / thành', item.province_city] : null,
+      item.star_rating ? ['Hạng sao', item.star_rating + '★'] : null,
+      item.phone ? ['Điện thoại', item.phone] : null,
+      item.email ? ['Email', item.email] : null,
+      item.address ? ['Địa chỉ', item.address] : null,
+      item.website_url ? ['Trang web', item.website_url] : null,
+    ].filter(Boolean);
+    const meta = facts.length
+      ? '<dl class="facts hotel-facts">' + facts.map(([label, value]) => '<div><dt>' + escape(label) + '</dt><dd>' + escape(value) + '</dd></div>').join('') + '</dl>'
+      : '<p class="subtle">Chưa có thông tin chi tiết (địa chỉ, hạng sao, điện thoại) từ tin nguồn.</p>';
+    const evList = (item.evidence ?? []).map(ev => '<li><strong>' + escape(ev.group_name ?? 'Tin nguồn') + '</strong>' +
+      (ev.sent_at ? ' · <time>' + escape(at(ev.sent_at)) + '</time>' : '') +
+      '<p class="quote">' + emphasize(ev.excerpt) + '</p></li>').join('');
+    const editForm = '<form class="hotel-form" data-form="property-update">' +
+      '<input type="hidden" name="id" value="' + item.id + '">' +
+      '<label>Tên khách sạn<input name="name" required maxlength="200" value="' + escape(item.name) + '"></label>' +
+      '<label>Tỉnh / thành phố<input name="province_city" maxlength="200" value="' + escape(item.province_city ?? '') + '"></label>' +
+      '<label>Hạng sao (1–5)<select name="star_rating"><option value="">Chưa rõ</option>' +
+      [1,2,3,4,5].map(n => '<option value="' + n + '"' + (item.star_rating === n ? ' selected' : '') + '>' + n + ' sao</option>').join('') + '</select></label>' +
+      '<label>Điện thoại<input name="phone" maxlength="100" value="' + escape(item.phone ?? '') + '"></label>' +
+      '<label>Email<input name="email" type="email" maxlength="200" value="' + escape(item.email ?? '') + '"></label>' +
+      '<label>Trang web<input name="website_url" type="url" maxlength="500" value="' + escape(item.website_url ?? '') + '"></label>' +
+      '<label class="wide">Địa chỉ<input name="address" maxlength="500" value="' + escape(item.address ?? '') + '"></label>' +
+      '<div class="actions"><button type="submit" class="button">Lưu thông tin</button></div></form>';
+    return '<article class="entry hotel-card" data-property-id="' + item.id + '">' +
+      '<div class="entry-top"><h3>' + escape(item.name) +
+      (item.star_rating ? ' ' + badge('info', item.star_rating + '★') : '') + '</h3>' +
+      chips([chip(item.promotion_count, 'ưu đãi'), item.contract_count ? chip(item.contract_count, 'hợp đồng') : '']) + '</div>' +
+      meta +
+      (evList ? '<details class="fold"><summary>Bằng chứng nguồn (' + item.evidence.length + ')</summary><ul>' + evList + '</ul></details>' : '') +
+      hotelContractsMarkup(item, result.contractCandidates ?? []) +
+      '<details class="fold"><summary>Sửa thông tin hồ sơ</summary>' + editForm + '</details>' +
+      '</article>';
+  }).join('');
+  return filters(['term'], 'Tìm') + '<div class="stack">' + mergePanel +
+    panel('Hồ sơ khách sạn cục bộ (' + (result.total ?? rows.length) + ')',
+      (cards || empty('Chưa có hồ sơ khách sạn nào. Hồ sơ tự được tạo khi phân tích ưu đãi hoặc thông tin khách sạn.')) +
+      pager(result.next), 'major') + '</div>';
+}
+
 function pageMarkup(result) {
   if (state.view === 'operations') {
     const controls='<div class="panel-body"><div class="actions">' + ['catalog','contacts','next','history','saved'].map(kind=>
@@ -1395,12 +1640,24 @@ function pageMarkup(result) {
       '<div id="mail-scene" class="scene-slot"></div>' +
       '<div id="mail-scan-status" class="scan-progress" role="status"></div></div>';
     const codex='<div id="codex-models-panel" class="panel-body">' + codexModelsMarkup(result.codex) + '</div>';
-    return '<div class="stack">' + dailyNoticePanel(result.notice) + panel('Quét Zalo theo yêu cầu',controls,'major','zalo-scan') +
+    const dimoBody = '<div id="dimo-sync-body" class="panel-body">' + dimoSyncPanelBody(dimoState.status, dimoState.lastPush, {
+      pushing: dimoState.pushing, progress: dimoState.progress, error: dimoState.error, promoTypeLabels,
+    }) + '</div>';
+    return '<div class="stack">' + dailyNoticePanel(result.notice) +
+      panel('Đồng bộ lên DIMO', dimoBody, 'major', 'dimo-sync') +
+      panel('Quét Zalo theo yêu cầu',controls,'major','zalo-scan') +
       analysisPanel(result) + visionPanel(result.vision) +
       panel('Quét Gmail nhà cung cấp',mailControls,'major','gmail-scan') +
       panel('Model phân tích',codex,'cyan','ai-model') + '</div>';
   }
   if (state.view === 'offers') return offers(result);
+  if (state.view === 'hotels') return hotelsPage(result);
+  if (state.view === 'dimo-pending') {
+    return dimoPendingPageMarkup(result, {
+      tab: dimoState.pendingTab, selectedIds: dimoState.selectedPending,
+      hotelSearch: dimoState.hotelSearch, promoTypeLabels,
+    });
+  }
   if (state.view === 'rates') return ratePage(result);
   if (state.view === 'groups') {
     return '<div class="stack">' + panel('Lượt quét Zalo theo tuần', scannedGroups(state.overview.weeklyScan), 'cyan') +
@@ -1462,12 +1719,19 @@ async function refresh() {
     collector.textContent = 'Quét nền Zalo · ' + label;
     collector.className = 'badge ' + tone;
     if (state.view === 'report') state.filters.from ??= overview.today;
-    const result = await read(state.view === 'operations' ? 'scan' : state.view, state.filters);
+    updatePendingBadge(overview.dimoPending ?? 0);
+    const result = state.view === 'dimo-pending'
+      ? await (await request('/api/dimo/pending')).json()
+      : await read(state.view === 'operations' ? 'scan' : state.view, state.filters);
     if (version !== state.version) return;
     state.data = result;
+    if (state.view === 'dimo-pending') {
+      dimoState.pending = result;
+      updatePendingBadge(result.items?.length ?? 0);
+    }
     content.innerHTML = pageMarkup(result);
     if (state.view === 'offers') compare();
-    if (state.view === 'operations') { applyScanStatus(result); pollScan(result); }
+    if (state.view === 'operations') { applyScanStatus(result); pollScan(result); void loadDimoStatus(); }
     maybeStartTour();
   } catch (error) {
     if (version !== state.version) return;
@@ -1548,6 +1812,80 @@ content.addEventListener('submit', async event => {
     finally { if (event.submitter) event.submitter.disabled = false; }
     return;
   }
+  if (event.target.dataset.form === 'property-update') {
+    event.preventDefault();
+    const form = event.target;
+    const raw = Object.fromEntries(new FormData(form));
+    const payload = {
+      id: Number(raw.id),
+      name: raw.name,
+      province_city: raw.province_city || null,
+      address: raw.address || null,
+      phone: raw.phone || null,
+      email: raw.email || null,
+      star_rating: raw.star_rating ? Number(raw.star_rating) : null,
+      website_url: raw.website_url || null,
+      confirmed: true,
+    };
+    if (event.submitter) event.submitter.disabled = true;
+    try {
+      await request('/api/properties/update', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload) });
+      if (form.isConnected) { await refresh(); announce('Đã cập nhật hồ sơ khách sạn.', 'success'); }
+    } catch (error) { if (form.isConnected) announce(displayError(error), 'error'); }
+    finally { if (event.submitter?.isConnected) event.submitter.disabled = false; }
+    return;
+  }
+  if (event.target.dataset.form === 'dimo-connect') {
+    event.preventDefault();
+    await submitDimoConnect(event.target, { inPreflight: false });
+    return;
+  }
+  if (event.target.dataset.form === 'contract-attach') {
+    event.preventDefault();
+    const form = event.target;
+    const raw = Object.fromEntries(new FormData(form));
+    const [sourceKind, fileId] = String(raw.fileRef ?? '').split(':');
+    if (!sourceKind || !fileId) return;
+    if (event.submitter) event.submitter.disabled = true;
+    try {
+      const saved = await (await request('/api/contracts/confirm', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          propertyId: Number(raw.propertyId), sourceKind, fileId: Number(fileId),
+          contractNumber: raw.contractNumber || null, validFrom: raw.validFrom || null, validTo: raw.validTo || null,
+          confirmed: true,
+        }),
+      })).json();
+      await refresh();
+      announce(saved.formatCheck?.ok
+        ? 'Đã xác nhận tệp hợp đồng cho khách sạn.'
+        : 'Đã lưu hợp đồng nhưng cần đổi định dạng: ' + saved.formatCheck.message,
+        saved.formatCheck?.ok ? 'success' : 'warning');
+    } catch (error) { announce(displayError(error), 'error'); }
+    finally { if (event.submitter?.isConnected) event.submitter.disabled = false; }
+    return;
+  }
+  if (event.target.dataset.form === 'property-merge') {
+    event.preventDefault();
+    const raw = Object.fromEntries(new FormData(event.target));
+    const sourceId = Number(raw.sourceId);
+    const targetId = Number(raw.targetId);
+    if (!sourceId || !targetId || sourceId === targetId) {
+      announce('Hãy chọn hai hồ sơ khách sạn khác nhau để gộp.', 'warning');
+      return;
+    }
+    const all = state.data?.all ?? [];
+    const source = all.find(item => item.id === sourceId);
+    const target = all.find(item => item.id === targetId);
+    pendingAction = { action: 'property-merge', sourceId, targetId };
+    byId('confirm-text').textContent = 'Gộp hồ sơ "' + (source?.name ?? sourceId) + '" vào "' + (target?.name ?? targetId) +
+      '"? Toàn bộ ưu đãi, bằng chứng và hợp đồng sẽ chuyển sang hồ sơ giữ lại và xóa hồ sơ trùng.';
+    byId('confirm-button').className = 'button';
+    dialog.returnValue = '';
+    dialog.showModal();
+    return;
+  }
   if (event.target.dataset.form !== 'filter') return;
   event.preventDefault();
   state.filters = { ...Object.fromEntries(new FormData(event.target)), ...(state.filters.source ? { source: state.filters.source } : {}) };
@@ -1556,6 +1894,23 @@ content.addEventListener('submit', async event => {
   void refresh();
 });
 content.addEventListener('change', ({ target }) => {
+  if (target.hasAttribute('data-pending-select')) {
+    const id = target.dataset.pendingSelect;
+    if (target.checked) dimoState.selectedPending.add(id);
+    else dimoState.selectedPending.delete(id);
+    if (state.view === 'dimo-pending') renderPendingView();
+    return;
+  }
+  if (target.hasAttribute('data-pending-select-all')) {
+    const items = (dimoState.pending?.items ?? []).filter(item => item.kind === dimoState.pendingTab &&
+      Array.isArray(item.actions) && (item.actions.includes('OVERWRITE') || item.actions.includes('REPLACE')));
+    for (const item of items) {
+      if (target.checked) dimoState.selectedPending.add(item.pending_id);
+      else dimoState.selectedPending.delete(item.pending_id);
+    }
+    if (state.view === 'dimo-pending') renderPendingView();
+    return;
+  }
   if (target.hasAttribute('data-differences')) {
     state.differencesOnly = target.checked;
     for (const row of byId('comparison').querySelectorAll('[data-same]')) row.hidden = target.checked;
@@ -1621,6 +1976,38 @@ dialog.addEventListener('close', async () => {
     if(action.action==='vision-continue') { await startVision(); return; }
     if(action.action==='analysis-continue') { await startAnalysis(); return; }
     if(action.action==='install-tool') { await openToolInstaller(action); return; }
+    if(action.action==='property-merge') {
+      const merged = await (await request('/api/properties/merge', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sourceId: action.sourceId, targetId: action.targetId, confirmed: true }) })).json();
+      await refresh();
+      announce('Đã gộp hồ sơ khách sạn và chuyển ' + (merged.movedPromotions ?? 0) + ' ưu đãi.', 'success');
+      return;
+    }
+    if(action.action==='dimo-disconnect') {
+      const status = await (await request('/api/dimo/disconnect', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ confirmed: true }) })).json();
+      dimoState.status = status;
+      dimoState.lastPush = null;
+      dimoState.connectError = null;
+      dimoState.error = null;
+      renderDimoSyncBox();
+      renderPreflightDimo();
+      announce('Đã xóa khóa API DIMO khỏi máy này.', 'info');
+      return;
+    }
+    if(action.action==='dimo-batch-decide') {
+      const reply = await (await request('/api/dimo/decide-batch', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decisions: action.decisions, confirmed: true }) })).json();
+      const staleCount = (reply.items ?? []).filter(item => item.error?.error === 'STALE').length;
+      const okCount = (reply.items ?? []).filter(item => Array.isArray(item.results)).length;
+      dimoState.selectedPending.clear();
+      dimoState.pending = { ...(dimoState.pending ?? {}), items: reply.pending ?? [], offline: false };
+      updatePendingBadge(dimoState.pending.items.length);
+      if (state.view === 'dimo-pending') renderPendingView();
+      announce('Đã xử lý ' + okCount + ' mục' + (staleCount ? ' · ' + staleCount + ' mục vừa thay đổi trên DIMO cần xem lại.' : '.'),
+        staleCount ? 'warning' : 'success');
+      return;
+    }
     await request('/api/action', { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify(action) });
     await refresh();
     announce('Đã cập nhật dữ liệu cục bộ.','success');
@@ -1715,6 +2102,119 @@ if (mailCustomForm) {
 }
 
 content.addEventListener('click', async event => {
+  const tabBtn = event.target.closest('[data-dimo-tab]');
+  if (tabBtn) {
+    dimoState.pendingTab = tabBtn.dataset.dimoTab;
+    dimoState.selectedPending.clear();
+    if (state.view === 'dimo-pending') renderPendingView();
+    return;
+  }
+  const decideBtn = event.target.closest('[data-dimo-decide]');
+  if (decideBtn) {
+    const act = decideBtn.dataset.dimoDecide;
+    const pendingId = decideBtn.dataset.pendingId;
+    let dimoHotelId = null;
+    if (act === 'SELECT_HOTEL') {
+      const checked = content.querySelector('input[name="cand-' + CSS.escape(pendingId) + '"]:checked');
+      if (!checked) { announce('Hãy chọn một khách sạn từ danh sách hoặc tìm trên DIMO trước.', 'warning'); return; }
+      dimoHotelId = checked.value;
+    }
+    decideBtn.disabled = true;
+    try { await decideOnePending(pendingId, act, decideBtn.dataset.rowversion, dimoHotelId); }
+    catch (error) { announce(displayError(error), 'error'); }
+    finally { if (decideBtn.isConnected) decideBtn.disabled = false; }
+    return;
+  }
+  const contractBtn = event.target.closest('[data-contract-action]');
+  if (contractBtn) {
+    const mode = contractBtn.dataset.contractAction;
+    contractBtn.disabled = true;
+    try {
+      const endpoint = mode === 'confirm' ? '/api/contracts/confirm' : '/api/contracts/reject';
+      const saved = await (await request(endpoint, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          propertyId: Number(contractBtn.dataset.propertyId),
+          sourceKind: contractBtn.dataset.sourceKind,
+          fileId: Number(contractBtn.dataset.fileId),
+          confirmed: true,
+        }),
+      })).json();
+      await refresh();
+      announce(mode === 'confirm'
+        ? (saved.formatCheck?.ok ? 'Đã xác nhận tệp hợp đồng.' : 'Đã lưu hợp đồng nhưng cần đổi định dạng: ' + saved.formatCheck.message)
+        : 'Đã cập nhật trạng thái tệp hợp đồng.', mode === 'confirm' && !saved.formatCheck?.ok ? 'warning' : 'success');
+    } catch (error) { announce(displayError(error), 'error'); }
+    finally { if (contractBtn.isConnected) contractBtn.disabled = false; }
+    return;
+  }
+  const dimoBtn = event.target.closest('[data-dimo-action]');
+  if (dimoBtn) {
+    const dimoAction = dimoBtn.dataset.dimoAction;
+    if (dimoAction === 'disconnect') {
+      pendingAction = { action: 'dimo-disconnect' };
+      byId('confirm-text').textContent = 'Xóa khóa API DIMO khỏi máy này? Dữ liệu đã lưu cục bộ không bị ảnh hưởng.';
+      byId('confirm-button').className = 'button destructive';
+      dialog.returnValue = '';
+      dialog.showModal();
+      return;
+    }
+    if (dimoAction === 'push') { await runDimoPush(false); return; }
+    if (dimoAction === 'push-dry') { await runDimoPush(true); return; }
+    if (dimoAction === 'open-pending') { show('dimo-pending', true); return; }
+    if (dimoAction === 'reload-pending') { await refresh(); return; }
+    if (dimoAction === 'refresh') {
+      dimoBtn.disabled = true;
+      try {
+        const res = await (await request('/api/dimo/refresh', { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ confirmed: true }) })).json();
+        updatePendingBadge(res.pendingCount ?? 0);
+        await loadDimoStatus();
+        announce('Đã cập nhật trạng thái từ DIMO (' + (res.updated ?? 0) + ' ưu đãi cập nhật, ' + (res.pendingCount ?? 0) + ' mục chờ xác nhận).', 'success');
+      } catch (error) { announce(displayError(error), 'error'); }
+      finally { if (dimoBtn.isConnected) dimoBtn.disabled = false; }
+      return;
+    }
+    if (dimoAction === 'upload-retry') {
+      dimoBtn.disabled = true;
+      try {
+        const res = await (await request('/api/dimo/upload-retry', { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ref: dimoBtn.dataset.ref, confirmed: true }) })).json();
+        await refresh();
+        announce(res.message || 'Đã gửi lại tệp hợp đồng lên DIMO.', 'success');
+      } catch (error) { announce(displayError(error), 'error'); }
+      finally { if (dimoBtn.isConnected) dimoBtn.disabled = false; }
+      return;
+    }
+    if (dimoAction === 'search-hotels') {
+      const pendingId = dimoBtn.dataset.pendingId;
+      const input = content.querySelector('[data-hotel-search-input="' + CSS.escape(pendingId) + '"]');
+      const q = input?.value?.trim() ?? '';
+      dimoBtn.disabled = true;
+      try {
+        const res = await (await request('/api/dimo/hotels?' + new URLSearchParams({ search: q }))).json();
+        dimoState.hotelSearch.set(pendingId, { query: q, results: res.items ?? [] });
+        renderPendingView();
+      } catch (error) { announce(displayError(error), 'error'); }
+      finally { if (dimoBtn.isConnected) dimoBtn.disabled = false; }
+      return;
+    }
+    if (dimoAction === 'batch-overwrite' || dimoAction === 'batch-skip') {
+      const items = (dimoState.pending?.items ?? []).filter(item => item.kind === dimoState.pendingTab && dimoState.selectedPending.has(item.pending_id));
+      if (!items.length) return;
+      const decisions = items.map(item => ({
+        pending_id: item.pending_id,
+        action: dimoAction === 'batch-skip' ? 'SKIP' : (item.actions.includes('REPLACE') ? 'REPLACE' : 'OVERWRITE'),
+        ...(item.seen_rowversion != null ? { seen_rowversion: item.seen_rowversion } : {}),
+      }));
+      pendingAction = { action: 'dimo-batch-decide', decisions };
+      byId('confirm-text').textContent = (dimoAction === 'batch-skip' ? 'Bỏ qua ' : 'Ghi đè / thay thế ') + decisions.length + ' mục đã chọn trên DIMO?';
+      byId('confirm-button').className = 'button';
+      dialog.returnValue = '';
+      dialog.showModal();
+      return;
+    }
+  }
   const control = event.target.closest('[data-action]');
   if (!control) return;
   const { action, id, version, next } = control.dataset;
@@ -2027,6 +2527,7 @@ async function runPreflight() {
   }]));
   preflightScreen.hidden = false;
   renderPreflight();
+  void loadDimoStatus();
 
   for (const def of preflightOrder) {
     if (runId !== preflightState.runId) return;
@@ -2168,6 +2669,24 @@ preflightZaloLoginBtn.addEventListener('click', async () => {
   }
 });
 byId('open-preflight').addEventListener('click', () => { void runPreflight(); });
+const preflightDimoEl = byId('preflight-dimo');
+preflightDimoEl?.addEventListener('focusin', () => { clearTimeout(preflightState.autoTimer); });
+preflightDimoEl?.addEventListener('input', () => { clearTimeout(preflightState.autoTimer); });
+preflightDimoEl?.addEventListener('submit', async event => {
+  if (event.target.dataset.form !== 'dimo-connect') return;
+  event.preventDefault();
+  clearTimeout(preflightState.autoTimer);
+  await submitDimoConnect(event.target, { inPreflight: true });
+});
+preflightDimoEl?.addEventListener('click', event => {
+  if (!event.target.closest('[data-dimo-action="disconnect"]')) return;
+  clearTimeout(preflightState.autoTimer);
+  pendingAction = { action: 'dimo-disconnect' };
+  byId('confirm-text').textContent = 'Xóa khóa API DIMO khỏi máy này? Dữ liệu đã lưu cục bộ không bị ảnh hưởng.';
+  byId('confirm-button').className = 'button destructive';
+  dialog.returnValue = '';
+  dialog.showModal();
+});
 
 // Product tour: engine in tour.mjs, steps in tours.mjs. Finished or skipped tours are stored in SQLite through
 // /api/tour, so the state survives restarts even though the dashboard gets a new port (and storage origin) each launch.

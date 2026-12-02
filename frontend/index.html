@@ -44,6 +44,8 @@
       <nav id="navigation" aria-label="Quản lý DIMO" data-tour="nav">
         <button type="button" data-view="operations" aria-current="page"><span aria-hidden="true">▸</span> Thao tác</button>
         <button type="button" data-view="offers"><span aria-hidden="true">▤</span> Ưu đãi phòng</button>
+        <button type="button" data-view="hotels"><span aria-hidden="true">⌂</span> Khách sạn</button>
+        <button type="button" data-view="dimo-pending" data-tour="dimo-pending-nav"><span aria-hidden="true">⇄</span> Chờ xác nhận <span id="dimo-pending-badge" class="nav-badge" hidden>0</span></button>
         <button type="button" data-view="rates"><span aria-hidden="true">▦</span> Giá TA</button>
         <button type="button" data-view="messages"><span aria-hidden="true">▱</span> Tin đã quét</button>
         <button type="button" data-view="expired"><span aria-hidden="true">◷</span> Hết hạn</button>
@@ -98,6 +100,7 @@
         </div>
       </div>
       <ol id="preflight-steps" class="preflight-steps"></ol>
+      <section id="preflight-dimo" class="preflight-dimo" aria-label="Kết nối DIMO"></section>
       <p id="preflight-rule" class="subtle preflight-rule"></p>
       <div class="preflight-actions">
         <button id="preflight-skip" type="button" class="button secondary" disabled>Bỏ qua</button>

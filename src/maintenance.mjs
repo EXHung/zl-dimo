@@ -107,6 +107,7 @@ export function restoreBackup(directory, dirs) {
         setSetting(db, 'ai_approve_tracked', false);
         setSetting(db, 'collector_status', 'restored');
         setSetting(db, 'browser_session', 'not_started');
+        setSetting(db, 'dimo_connection', null);
         db.prepare("UPDATE processing_runs SET status='invalidated',finished_at=? WHERE status IN ('open','staged')")
           .run(now());
       });

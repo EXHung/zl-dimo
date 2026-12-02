@@ -155,6 +155,95 @@ const migrations = [
   );
   CREATE INDEX image_requests_status ON image_requests(status, message_id);
   `,
+  // L1: local hotel profiles to gather evidenced facts for DIMO sync, promo_type hint and promotion-level stay dates.
+  `
+  CREATE TABLE properties (
+    id INTEGER PRIMARY KEY,
+    property_key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    province_city TEXT,
+    address TEXT,
+    phone TEXT,
+    email TEXT,
+    star_rating INTEGER CHECK(star_rating IS NULL OR (star_rating BETWEEN 1 AND 5)),
+    website_url TEXT,
+    evidence TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE promotions ADD COLUMN property_id INTEGER REFERENCES properties(id);
+  ALTER TABLE promotions ADD COLUMN promo_type TEXT;
+  ALTER TABLE promotions ADD COLUMN stay_start TEXT;
+  ALTER TABLE promotions ADD COLUMN stay_end TEXT;
+  CREATE INDEX promotions_property ON promotions(property_id);
+  `,
+  // L2-L4b: local copy of DIMO sync runs, item statuses, pending confirmations and confirmed hotel contracts.
+  `
+  CREATE TABLE dimo_runs (
+    run_id TEXT PRIMARY KEY,
+    client_run_id TEXT NOT NULL,
+    dry_run INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    counts TEXT NOT NULL DEFAULT '{}',
+    items TEXT NOT NULL DEFAULT '[]',
+    error TEXT
+  );
+  CREATE INDEX dimo_runs_started ON dimo_runs(started_at DESC);
+  CREATE TABLE dimo_item_results (
+    ref TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('hotel','promotion','contract')),
+    external_id TEXT,
+    result TEXT NOT NULL,
+    dimo_id TEXT,
+    pending_id TEXT,
+    upload_id TEXT,
+    promo_type TEXT,
+    type_note TEXT,
+    scan_status TEXT,
+    error_code TEXT,
+    message TEXT,
+    review_status TEXT,
+    review_label TEXT,
+    dimo_state TEXT,
+    state_label TEXT,
+    superseded_by TEXT,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX dimo_item_results_external ON dimo_item_results(external_id);
+  CREATE TABLE dimo_pending_cache (
+    pending_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    hotel_ref TEXT,
+    reason TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE property_contracts (
+    id INTEGER PRIMARY KEY,
+    property_id INTEGER NOT NULL REFERENCES properties(id),
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('attachment','mail_file')),
+    attachment_id INTEGER REFERENCES attachments(id),
+    mail_file_id INTEGER REFERENCES supplier_mail_files(id),
+    sha256 TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    media_type TEXT,
+    size_bytes INTEGER NOT NULL,
+    contract_number TEXT,
+    valid_from TEXT,
+    valid_to TEXT,
+    supplier TEXT,
+    status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed','rejected')),
+    confirmed_by TEXT,
+    confirmed_at TEXT NOT NULL,
+    CHECK((source_kind='attachment' AND attachment_id IS NOT NULL AND mail_file_id IS NULL) OR
+          (source_kind='mail_file' AND mail_file_id IS NOT NULL AND attachment_id IS NULL))
+  );
+  CREATE UNIQUE INDEX property_contracts_attachment ON property_contracts(property_id, attachment_id) WHERE attachment_id IS NOT NULL;
+  CREATE UNIQUE INDEX property_contracts_mail_file ON property_contracts(property_id, mail_file_id) WHERE mail_file_id IS NOT NULL;
+  `,
 ];
 
 export function openStore(dirs) {
@@ -169,6 +258,7 @@ export function openStore(dirs) {
         db.exec(migrations[index]);
         db.exec('PRAGMA user_version=' + (index + 1));
       }
+      backfillLegacyProperties(db);
       db.prepare('INSERT OR IGNORE INTO settings VALUES (?,?)').run('mode', json(dirs.mode));
       if (setting(db, 'mode') !== dirs.mode) throw new Error('DATA_DIRECTORY_MODE_MISMATCH');
     });
@@ -176,6 +266,32 @@ export function openStore(dirs) {
   } catch (error) {
     db.close();
     throw error;
+  }
+}
+
+function backfillLegacyProperties(db) {
+  const unlinked = db.prepare('SELECT id,property,location FROM promotions WHERE property IS NOT NULL AND property_id IS NULL ORDER BY id').all();
+  if (!unlinked.length) return;
+  const slug = value => fold(String(value ?? '').normalize('NFKC')).replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '');
+  const makeKey = (name, province) => {
+    const base = slug(name);
+    if (!base) return null;
+    const prov = province ? slug(province) : '';
+    const combined = prov ? base + '--' + prov : base;
+    return combined.length <= 180 ? combined : combined.slice(0, 171).replace(/-+$/gu, '') + '-' + sha256(combined).slice(0, 8);
+  };
+  const find = db.prepare('SELECT id FROM properties WHERE property_key=?');
+  const insert = db.prepare('INSERT INTO properties(property_key,name,province_city,created_at,updated_at) VALUES (?,?,?,?,?)');
+  const link = db.prepare('UPDATE promotions SET property_id=? WHERE id=?');
+  const time = now();
+  for (const row of unlinked) {
+    const name = String(row.property ?? '').trim();
+    const province = row.location?.trim() || null;
+    const key = makeKey(name, province);
+    if (!key) continue;
+    let target = find.get(key)?.id;
+    if (!target) target = Number(insert.run(key, name, province, time, time).lastInsertRowid);
+    link.run(target, row.id);
   }
 }
 
