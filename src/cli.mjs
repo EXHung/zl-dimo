@@ -29,6 +29,7 @@ import { codeStamp, json, localDate, nativeCommand, parse, paths, project } from
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
 import { connectDimo, disconnectDimo, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
+import { exportHotelsV3Csv } from './dimo-v3-export.mjs';
 
 const textOption = {type: 'string'};
 const flagOption = {type: 'boolean'};
@@ -44,6 +45,7 @@ const { positionals: [command = 'help', action], values: options } = parseArgs({
     currency: textOption, version: textOption, status: textOption, archived: flagOption, 'include-expired': flagOption,
     languages: textOption, save: flagOption, hours: textOption, days: textOption, mode: textOption,
     url: textOption, key: textOption, 'dry-run': flagOption, help: flagOption,
+    'target-hotel-id': textOption, 'expected-name': textOption, out: textOption,
   },
 });
 
@@ -82,6 +84,7 @@ const help = `DIMO Zalo Intelligence
   report [--from YYYY-MM-DD --through YYYY-MM-DD --group ID --property NAME --location NAME --format md|json|csv --save]
   ocr --id ID [--languages vie+eng]
   dimo status|connect|disconnect|push|pending [--live] [--url URL] [--dry-run] [--confirmed]
+  dimo export-v3 --id PROPERTY_ID [--target-hotel-id ID --expected-name NAME] [--out FILE]
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
   mcp
 Tùy chọn chung: --live, --data-dir ABSOLUTE_PATH. Mặc định dùng kho synthetic riêng.
@@ -565,6 +568,19 @@ async function run() {
           out(await pushToDimo(db, dirs, secretStore, { dryRun: Boolean(options['dry-run']) }));
         } else if (action === 'pending') {
           out(await fetchDimoPending(db, secretStore));
+        } else if (action === 'export-v3') {
+          const propId = requireId('id');
+          const overrides = options['target-hotel-id'] || options['expected-name']
+            ? { [propId]: { targetHotelId: options['target-hotel-id'], expectedName: options['expected-name'] } }
+            : {};
+          const res = exportHotelsV3Csv(db, { propertyIds: [propId], targetOverrides: overrides });
+          if (res.ok && options.out) {
+            writeFileSync(options.out, res.csv, 'utf8');
+            out({ ok: true, file: options.out, filename: res.filename, summary: res.summary, gaps: res.gaps });
+          } else {
+            out(res);
+            if (!res.ok) process.exitCode = 1;
+          }
         } else throw new Error('UNKNOWN_DIMO_COMMAND');
         break;
       }

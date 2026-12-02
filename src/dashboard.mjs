@@ -35,6 +35,7 @@ import { createDimoSecretStore } from './dimo-secret.mjs';
 import { connectDimo, decideDimoPending, decideDimoPendingBatch, disconnectDimo, fetchDimoPending,
   getDimoConnection, promotionDimoStatuses, pushToDimo, refreshDimoPromotions, resumeDimoRun,
   retryContractUpload, searchDimoHotels } from './dimo-sync.mjs';
+import { exportHotelsV3Csv, listV3ExportCandidates } from './dimo-v3-export.mjs';
 
 const publicFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -459,6 +460,22 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         const { ref } = z.strictObject({ ref: z.string().min(1).max(200), confirmed: z.literal(true) }).parse(await body(request));
         return send(200, JSON.stringify(await retryContractUpload(db, dirs, secretStore, ref, { clientFactory: dimoClientFactory })));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/dimo/v3-candidates') {
+        return send(200, JSON.stringify({ hotels: listV3ExportCandidates(db) }));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/v3-export') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({
+          propertyIds: z.array(idSchema).min(1).max(50),
+          targetOverrides: z.record(z.string(), z.strictObject({
+            targetHotelId: z.string().trim().min(1).max(120).optional(),
+            expectedName: z.string().trim().min(1).max(200).optional(),
+          })).optional(),
+          includePromotions: z.boolean().optional(),
+          includeSupplierUpdates: z.boolean().optional(),
+        }).parse(await body(request, 65536));
+        return send(200, JSON.stringify(exportHotelsV3Csv(db, input)));
       }
       if (request.method==='POST' && url.pathname==='/api/scan') {
         if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');

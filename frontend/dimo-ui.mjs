@@ -181,6 +181,7 @@ export function dimoSyncPanelBody(status, lastPush, { pushing = false, progress 
     '<button type="button" class="button" id="dimo-push" data-dimo-action="push"' + (!connected || pushing ? ' disabled' : '') + '>Đẩy lên DIMO</button>' +
     '<button type="button" class="button outline" id="dimo-push-dry" data-dimo-action="push-dry"' + (!connected || pushing ? ' disabled' : '') + '>Xem trước</button>' +
     '<button type="button" class="button outline" id="dimo-refresh" data-dimo-action="refresh"' + (!connected || pushing ? ' disabled' : '') + '>Cập nhật trạng thái</button>' +
+    '<button type="button" class="button outline" id="dimo-v3-export-open" data-dimo-action="open-v3-export">Xuất CSV v3 cho DIMO</button>' +
     (status?.pendingCount ? '<button type="button" class="button secondary" data-dimo-action="open-pending">Chờ xác nhận (' + escape(status.pendingCount) + ')</button>' : '') +
     '</div>';
   const progressBox = pushing ? '<p class="notice info" role="status">' + escape(progressText) + '</p>' : '';
@@ -525,4 +526,67 @@ export function hotelContractsMarkup(property, candidates = []) {
   return '<details class="fold"' + (hasAny ? ' open' : '') + '><summary>Hợp đồng (' + confirmed.length + ' đã xác nhận' +
     (suggested.length ? ' · ' + suggested.length + ' gợi ý' : '') + ')</summary>' +
     '<div class="hotel-contracts">' + suggestedHtml + confirmedHtml + attachForm + '</div></details>';
+}
+
+const v3TypeLabels = {
+  HOTEL_LINK: 'Liên kết khách sạn',
+  SOURCE_DOCUMENT: 'Tài liệu nguồn',
+  ROOM_CATEGORY: 'Hạng phòng',
+  RATE_PLAN: 'Gói giá',
+  PERIOD: 'Kỳ áp dụng',
+  ROOM_RATE: 'Giá phòng',
+  CHARGE: 'Phụ thu',
+  POLICY: 'Chính sách',
+  GEO: 'Địa lý',
+  REVIEW_ITEM: 'Mục cần xem lại',
+  HOTEL_CORRECTION: 'Chỉnh sửa khách sạn',
+};
+
+export function dimoV3HotelsMarkup(hotels = [], selectedIds = new Set()) {
+  if (!hotels.length) {
+    return '<p class="empty">Chưa có hồ sơ khách sạn cục bộ nào để xuất CSV v3.</p>';
+  }
+  return hotels.map(item => {
+    const checked = selectedIds.has(item.id) ? ' checked' : '';
+    const linkBadge = item.linked
+      ? badge('success', 'Đã liên kết DIMO: ' + item.dimo_hotel_id)
+      : badge('warning', 'Chưa liên kết DIMO');
+    const counts = [
+      item.rate_sheet_count ? item.rate_sheet_count + ' bảng giá (' + item.rate_line_count + ' dòng)' : '',
+      item.promotion_count ? item.promotion_count + ' ưu đãi' : '',
+    ].filter(Boolean).join(' · ') || 'Chưa có bảng giá';
+    const overrideInput = !item.linked
+      ? '<label class="dimo-v3-override">Mã khách sạn DIMO (nếu đã có trên DIMO)' +
+        '<input type="text" data-v3-target-id="' + item.id + '" maxlength="120" placeholder="Để trống nếu cần đẩy khách sạn qua API trước"></label>'
+      : '';
+    return '<div class="dimo-v3-hotel-row">' +
+      '<label class="dimo-v3-check"><input type="checkbox" name="propertyId" value="' + item.id + '"' + checked + '>' +
+      '<span><strong>' + escape(item.name) + '</strong>' + (item.province_city ? ' · ' + escape(item.province_city) : '') +
+      ' ' + linkBadge + '<br><small class="subtle">' + escape(counts) + '</small></span></label>' +
+      overrideInput + '</div>';
+  }).join('');
+}
+
+export function dimoV3ResultMarkup(result) {
+  if (!result) return '';
+  const issues = result.validation?.issues ?? [];
+  if (!result.ok || issues.length > 0) {
+    const items = issues.map(issue => {
+      const prefix = issue.row_number > 0 ? 'Dòng ' + issue.row_number + (issue.record_id ? ' (' + issue.record_id + ')' : '') + ': ' : '';
+      return '<li>' + escape(prefix + (issue.message_vi || issue.message)) + '</li>';
+    }).join('');
+    return '<div class="notice error" role="alert"><strong>Không thể xuất tệp — có ' + issues.length + ' lỗi cần xử lý:</strong><ul>' + items + '</ul></div>';
+  }
+  const s = result.summary ?? {};
+  const parts = Object.entries(s.byType ?? {})
+    .filter(([, count]) => count > 0)
+    .map(([type, count]) => count + ' ' + (v3TypeLabels[type] ?? type).toLowerCase());
+  const reviewNote = (s.reviewBlockers || s.reviewWarnings)
+    ? '<p class="notice warning">Tệp có ' + (s.reviewBlockers || 0) + ' mục chặn duyệt và ' + (s.reviewWarnings || 0) + ' cảnh báo cần người duyệt xem lại trên DIMO.</p>'
+    : '';
+  const rateNote = '<p class="subtle">Giá phòng sẵn sàng duyệt: <strong>' + (s.candidateRates ?? 0) + '</strong> · Giá phòng bị chặn: <strong>' + (s.blockedRates ?? 0) + '</strong></p>';
+  return '<div class="notice success"><strong>✔ Kiểm tra đạt (0 lỗi) — ' + escape(s.totalRows ?? 0) + ' bản ghi sẵn sàng lưu</strong>' +
+    (result.filename ? '<br>Tên tệp: <code>' + escape(result.filename) + '</code>' : '') +
+    (parts.length ? '<br>' + escape(parts.join(' · ')) : '') +
+    '</div>' + rateNote + reviewNote;
 }
