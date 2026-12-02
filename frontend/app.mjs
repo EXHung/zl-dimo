@@ -34,6 +34,7 @@ const v3HotelsBox = byId('dimo-v3-hotels');
 const v3ResultBox = byId('dimo-v3-result');
 const v3CheckBtn = byId('dimo-v3-check');
 const v3DownloadBtn = byId('dimo-v3-download');
+const v3DownloadReplacementsBtn = byId('dimo-v3-download-replacements');
 let v3LastExport = null;
 const nav = [...byId('navigation').querySelectorAll('button')];
 const launch = new URLSearchParams(location.hash.slice(1));
@@ -2130,6 +2131,7 @@ async function openV3ExportDialog(preselectId = null) {
   if (!v3Dialog) return;
   v3LastExport = null;
   v3DownloadBtn.disabled = true;
+  if (v3DownloadReplacementsBtn) v3DownloadReplacementsBtn.hidden = true;
   v3ResultBox.innerHTML = '';
   v3HotelsBox.innerHTML = '<p class="subtle">Đang tải danh sách khách sạn…</p>';
   if (!v3Dialog.open) v3Dialog.showModal();
@@ -2155,9 +2157,19 @@ async function openV3ExportDialog(preselectId = null) {
 
 if (v3Form) {
   byId('dimo-v3-cancel').addEventListener('click', () => v3Dialog.close());
+  const triggerTextDownload = (text, filename, mime) => {
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   const invalidateV3 = () => {
     v3LastExport = null;
     v3DownloadBtn.disabled = true;
+    if (v3DownloadReplacementsBtn) v3DownloadReplacementsBtn.hidden = true;
   };
   v3HotelsBox.addEventListener('change', invalidateV3);
   v3HotelsBox.addEventListener('input', invalidateV3);
@@ -2187,9 +2199,11 @@ if (v3Form) {
         }),
       })).json();
       v3ResultBox.innerHTML = dimoV3ResultMarkup(res);
-      if (res.ok && res.csv && !(res.validation?.issues?.length)) {
+      const hasBlocking = (res.validation?.issues?.length ?? 0) > 0 || (res.validation?.warnings?.length ?? 0) > 0;
+      if (res.ok && res.csv && !hasBlocking) {
         v3LastExport = res;
         v3DownloadBtn.disabled = false;
+        if (v3DownloadReplacementsBtn) v3DownloadReplacementsBtn.hidden = !res.replacementsMarkdown;
       }
     } catch (error) {
       v3ResultBox.innerHTML = '<p class="notice error" role="alert">' + escape(displayError(error)) + '</p>';
@@ -2197,16 +2211,31 @@ if (v3Form) {
       v3CheckBtn.disabled = false;
     }
   });
+  v3DownloadReplacementsBtn?.addEventListener('click', () => {
+    if (!v3LastExport?.ok || !v3LastExport.replacementsMarkdown) return;
+    const fname = v3LastExport.replacementsFilename || 'dimo-hotel-contract-v3-thay-the.md';
+    triggerTextDownload(v3LastExport.replacementsMarkdown, fname, 'text/markdown;charset=utf-8');
+    announce('Đã lưu danh sách thay thế ' + fname + '.', 'success');
+  });
   v3DownloadBtn.addEventListener('click', () => {
     if (!v3LastExport?.ok || !v3LastExport.csv) return;
-    const blob = new Blob([v3LastExport.csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = v3LastExport.filename || 'dimo-hotel-contract-v3.csv';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    announce('Đã lưu tệp ' + link.download + ' (' + (v3LastExport.summary?.totalRows ?? 0) + ' bản ghi).', 'success');
+    const csvName = v3LastExport.filename || 'dimo-hotel-contract-v3.csv';
+    triggerTextDownload(v3LastExport.csv, csvName, 'text/csv;charset=utf-8');
+    const repMd = v3LastExport.replacementsMarkdown;
+    const repName = v3LastExport.replacementsFilename;
+    if (repMd && repName) {
+      setTimeout(() => triggerTextDownload(repMd, repName, 'text/markdown;charset=utf-8'), 150);
+    }
+    void request('/api/dimo/v3-record-export', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ csv: v3LastExport.csv }),
+    }).catch(() => {});
+    announce(
+      'Đã lưu tệp ' + csvName + ' (' + (v3LastExport.summary?.totalRows ?? 0) + ' bản ghi)' +
+      (repName ? ' cùng danh sách thay thế ' + repName : '') + '.',
+      'success',
+    );
   });
 }
 

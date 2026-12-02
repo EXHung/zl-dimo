@@ -14,9 +14,13 @@ import { claimMailFiles, readMailFile, saveRateSheet } from '../src/rate-sheets.
 import { propertyRef } from '../src/properties.mjs';
 import { paths, project } from '../src/runtime.mjs';
 import {
-  HEADER, SCHEMA_VERSION, VENDOR_SPEC_SHA256, dumpsPayload, parseCsvText, parseRows, serializeCsvRows, validateCsvText,
+  HEADER, SCHEMA_VERSION, VENDOR_SPEC_SHA256, checkZlDimoWarnings, dumpsPayload, parseCsvText, parseRows,
+  serializeCsvRows, validateCsvText, validateForZlDimoExport,
 } from '../src/dimo-v3-validate.mjs';
-import { exportHotelsV3Csv, exportHotelV3Csv, listV3ExportCandidates } from '../src/dimo-v3-export.mjs';
+import {
+  buildReplacementList, exportHotelsV3Csv, exportHotelV3Csv, formatReplacementsMarkdown, listV3ExportCandidates,
+  replacementsFilenameFor,
+} from '../src/dimo-v3-export.mjs';
 
 const VENDOR_PY = join(project, 'vendor', 'dimo', 'hotel_contract_v3.py');
 const SAMPLE_CSV = join(project, 'tests', 'fixtures', 'sample_hotel_contract_v3.csv');
@@ -882,7 +886,7 @@ test('dashboard "Xuất CSV v3 cho DIMO" lets operator pick hotels, shows valida
   assert.match(resultText, /Kiểm tra đạt \(0 lỗi\)/u);
   assert.equal(await page.locator('#dimo-v3-download').isDisabled(), false);
 
-  // Click download and verify exported CSV file content
+  // Click download and verify exported CSV file content (also records export snapshot on backend)
   const [download] = await Promise.all([
     page.waitForEvent('download'),
     page.locator('#dimo-v3-download').click(),
@@ -890,7 +894,10 @@ test('dashboard "Xuất CSV v3 cho DIMO" lets operator pick hotels, shows valida
   const dlPath = join(root, download.suggestedFilename());
   await download.saveAs(dlPath);
   const downloadedCsv = readFileSync(dlPath, 'utf8');
-  assert.equal(validateCsvText(downloadedCsv).issues.length, 0);
+  assert.equal(validateForZlDimoExport(downloadedCsv).canExport, true);
+
+  // Wait briefly for POST /api/dimo/v3-record-export to persist round1 snapshot
+  await page.waitForTimeout(250);
 
   const python = detectPython();
   if (python) {
@@ -898,7 +905,42 @@ test('dashboard "Xuất CSV v3 cho DIMO" lets operator pick hotels, shows valida
     assert.equal(pyRes.issues.length, 0);
   }
 
-  // Check responsive layout at 390px mobile
+  // Update the linked hotel's price to v2 and re-check in UI: dialog must display
+  // "Dòng cũ cần từ chối trên DIMO" and enable downloading the companion -thay-the.md file
+  const prevDocText = db.prepare('SELECT text FROM mail_file_analysis WHERE mail_file_id=?').get(files[0].mail_file_id).text;
+  db.prepare('UPDATE mail_file_analysis SET text=? WHERE mail_file_id=?')
+    .run(prevDocText + '\nDeluxe Double | 2 | 1.950.000', files[0].mail_file_id);
+  saveRateSheet(db, {
+    source: { mailFileId: files[0].mail_file_id },
+    property: { name: 'Khách sạn Sông Xanh', province_city: 'Đà Nẵng' },
+    rate_type: 'TA', currency: 'VND', stay_start: '2027-01-01', stay_end: '2027-04-30',
+    sheet_excerpts: ['Áp dụng từ 01/01/2027 đến 30/04/2027. Đơn vị tính: VNĐ, giá phòng/đêm, đã gồm ăn sáng và VAT.'],
+    conditions: { inclusions: 'Ăn sáng', taxes_fees: 'Đã gồm VAT' },
+    lines: [{ room: 'Deluxe Double', guests: 2, meal_plan: 'BB', price: 1950000, unit: 'phòng/đêm', excerpt: 'Deluxe Double | 2 | 1.950.000' }],
+  });
+
+  await page.locator('#dimo-v3-check').click();
+  await page.locator('#dimo-v3-result .dimo-v3-replacements').waitFor();
+  const v2ResultText = await page.locator('#dimo-v3-result').innerText();
+  assert.match(v2ResultText, /Dòng cũ cần từ chối trên DIMO \(1\)/u);
+  assert.match(v2ResultText, /Deluxe Double/u);
+  assert.match(v2ResultText, /1\.850\.000 → 1\.950\.000/u);
+  assert.match(v2ResultText, /_v1_l1/u);
+  assert.match(v2ResultText, /_v2_l1/u);
+  assert.equal(await page.locator('#dimo-v3-download-replacements').isVisible(), true);
+
+  const [repDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.locator('#dimo-v3-download-replacements').click(),
+  ]);
+  assert.match(repDownload.suggestedFilename(), /-thay-the\.md$/u);
+  const repPath = join(root, repDownload.suggestedFilename());
+  await repDownload.saveAs(repPath);
+  const repContent = readFileSync(repPath, 'utf8');
+  assert.match(repContent, /# Dòng cũ cần từ chối trên DIMO/u);
+  assert.match(repContent, /1\.850\.000 → 1\.950\.000/u);
+
+  // Check responsive layout at 390px mobile (including replacement table)
   await page.setViewportSize({ width: 390, height: 844 });
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
   assert.equal(overflow, false, 'CSV v3 export dialog must not overflow at 390px');
@@ -971,6 +1013,7 @@ test('exported fixture passes JS and Python, unreadable rate stays BLOCKED besid
 
   const round2 = exportHotelV3Csv(db, s1.property_id, { previousCsv: round1.csv });
   assert.equal(round2.ok, true, JSON.stringify(round2.validation.issues));
+  assert.equal(round2.validation.warnings.length, 0);
   const rows1 = round1.csv.trim().split('\n').slice(1);
   const rows2 = round2.csv.trim().split('\n').slice(1);
   assert.equal(rows2.length, rows1.length);
@@ -981,6 +1024,39 @@ test('exported fixture passes JS and Python, unreadable rate stays BLOCKED besid
   assert.match(added[0], /,ROOM_RATE,rate_[0-9a-f]+_v2_l1,/u);
   assert.match(added[0], /""amount"":""1950000""/u);
 
+  // Replacement list for round2 must report exactly the 1 replaced Deluxe weekday rate
+  assert.equal(round2.replacements.length, 1);
+  const [rep] = round2.replacements;
+  assert.equal(rep.record_type, 'ROOM_RATE');
+  assert.equal(rep.room, 'Deluxe');
+  assert.match(rep.period, /Thấp điểm 2027/u);
+  assert.equal(rep.day_applicability, 'WEEKDAY');
+  assert.equal(rep.days_of_week, 'SUN,MON,TUE,WED,THU');
+  assert.equal(rep.old_value, '1.850.000');
+  assert.equal(rep.new_value, '1.950.000');
+  assert.match(rep.old_record_id, /^rate_[0-9a-f]+_v1_l1$/u);
+  assert.match(rep.new_record_id, /^rate_[0-9a-f]+_v2_l1$/u);
+  assert.equal(round2.replacementsFilename, replacementsFilenameFor(round2.filename));
+  assert.match(round2.replacementsFilename, /-thay-the\.md$/u);
+  assert.match(round2.replacementsMarkdown, /# Dòng cũ cần từ chối trên DIMO/u);
+  assert.match(round2.replacementsMarkdown, new RegExp(rep.old_record_id));
+  assert.match(round2.replacementsMarkdown, new RegExp(rep.new_record_id));
+  assert.match(round2.replacementsMarkdown, /1\.850\.000 → 1\.950\.000/u);
+
+  // CLI export-v3 --previous writes both CSV and companion -thay-the.md file
+  const cliPrevPath = join(root, 'cli-round1.csv');
+  const cliOutPath = join(root, 'cli-round2.csv');
+  writeFileSync(cliPrevPath, round1.csv, 'utf8');
+  const cliJson = JSON.parse(execFileSync(process.execPath, [
+    join(project, 'src', 'cli.mjs'),
+    'dimo', 'export-v3', '--data-dir', root, '--id', String(s1.property_id),
+    '--previous', cliPrevPath, '--out', cliOutPath,
+  ], { encoding: 'utf8' }));
+  assert.equal(cliJson.ok, true);
+  assert.equal(cliJson.replacementsFile, join(root, 'cli-round2-thay-the.md'));
+  assert.equal(cliJson.replacements.length, 1);
+  assert.match(readFileSync(cliJson.replacementsFile, 'utf8'), /1\.850\.000 → 1\.950\.000/u);
+
   const python = detectPython();
   if (python) {
     const pyRes = runPythonParity(python, [
@@ -990,4 +1066,220 @@ test('exported fixture passes JS and Python, unreadable rate stays BLOCKED besid
     ]);
     for (const r of pyRes) assert.equal(r.issues.length, 0, `${r.name}: ${JSON.stringify(r.issues)}`);
   }
+});
+
+test('zl-dimo guard blocks export when BLOCKER REVIEW_ITEM targets shared records and passes when targeting blocked ROOM_RATE only', async t => {
+  const sampleText = readFileSync(SAMPLE_CSV, 'utf8');
+  const baseRows = parseCsvText(sampleText);
+
+  // Case 1: BLOCKER targeting shared ROOM_CATEGORY (and SOURCE_DOCUMENT / RATE_PLAN / PERIOD) -> 0 v3 errors, >=1 zl-dimo warning -> export BLOCKED
+  for (const [label, targetId, expectedType] of [
+    ['ROOM_CATEGORY', 'room_dlx', 'ROOM_CATEGORY'],
+    ['SOURCE_DOCUMENT', 'src1', 'SOURCE_DOCUMENT'],
+    ['RATE_PLAN', 'plan_bb', 'RATE_PLAN'],
+    ['PERIOD', 'per_low', 'PERIOD'],
+  ]) {
+    const rows = baseRows.map(r => [...r]);
+    rows.push([SCHEMA_VERSION, 'REVIEW_ITEM', `rv_bad_${label.toLowerCase()}`, 'lanrung', 'CREATE', dumpsPayload({
+      kind: 'DATA_QUALITY',
+      severity: 'BLOCKER',
+      related_records: [targetId],
+      subject: `Lỗi dùng chung ${label}`,
+      description_vi: 'Mục chặn trỏ nhầm bản ghi dùng chung.',
+      source_values: 'raw',
+      source_ref: 'src1',
+      page_ref: 'p1',
+    })]);
+    const csv = serializeCsvRows(rows);
+    const res = validateForZlDimoExport(csv);
+    assert.equal(res.issues.length, 0, `${label}: must remain 0 v3 schema errors for Python parity`);
+    assert.equal(res.warnings.length, 1, `${label}: must emit zl-dimo warning`);
+    assert.equal(res.warnings[0].code, 'BLOCKER_TARGETS_SHARED_RECORD');
+    assert.equal(res.warnings[0].target_type, expectedType);
+    assert.equal(res.warnings[0].target_id, targetId);
+    assert.equal(res.canExport, false, `${label}: export must be blocked`);
+    assert.equal(res.ok, false);
+  }
+
+  // Case 2: Current D5-style file — WARNING on shared SOURCE_DOCUMENT + BLOCKER targeting ONLY blocked Ocean Suite ROOM_RATE -> PASSES
+  const passRows = baseRows.map(r => [...r]);
+  passRows.push([SCHEMA_VERSION, 'ROOM_CATEGORY', 'room_ocean_suite', 'lanrung', 'CREATE', dumpsPayload({
+    ...JSON.parse(baseRows[3][5]),
+    original_name: 'Ocean Suite',
+    normalized_name: 'Ocean Suite',
+  })]);
+  passRows.push([SCHEMA_VERSION, 'ROOM_RATE', 'rate_ocean_high_blocked', 'lanrung', 'CREATE', dumpsPayload({
+    ...JSON.parse(baseRows[6][5]),
+    room_ref: 'room_ocean_suite',
+    day_applicability: 'ALL_DAYS',
+    days_of_week: null,
+    amount: null,
+    raw_amount_text: '3.xxx.000',
+    effective_state: 'BLOCKED',
+    blocked_reason: 'Số tiền bị che bằng dấu x (3.xxx.000).',
+  })]);
+  passRows.push([SCHEMA_VERSION, 'REVIEW_ITEM', 'rv_ocean_blocked', 'lanrung', 'CREATE', dumpsPayload({
+    kind: 'DATA_QUALITY',
+    severity: 'BLOCKER',
+    related_records: ['rate_ocean_high_blocked'],
+    subject: 'Dòng giá bị chặn (Ocean Suite)',
+    description_vi: 'Số tiền bị che bằng dấu x (3.xxx.000).',
+    source_values: 'Ocean Suite | Cao điểm | 3.xxx.000',
+    source_ref: 'src1',
+    page_ref: 'p1',
+  })]);
+  passRows.push([SCHEMA_VERSION, 'REVIEW_ITEM', 'rv_holiday_warn', 'lanrung', 'CREATE', dumpsPayload({
+    kind: 'AMBIGUITY',
+    severity: 'WARNING',
+    related_records: ['src1', 'room_dlx'],
+    subject: 'Cảnh báo dùng chung hợp lệ',
+    description_vi: 'WARNING không chặn duyệt nên được trỏ tới bản ghi dùng chung.',
+    source_values: 'Không áp dụng lễ',
+    source_ref: 'src1',
+    page_ref: 'p1',
+  })]);
+  const passCsv = serializeCsvRows(passRows);
+  const passRes = validateForZlDimoExport(passCsv);
+  assert.equal(passRes.issues.length, 0, JSON.stringify(passRes.issues));
+  assert.equal(passRes.warnings.length, 0, JSON.stringify(passRes.warnings));
+  assert.equal(passRes.canExport, true);
+  assert.equal(checkZlDimoWarnings(passRes.records).length, 0);
+
+  // Case 3: Exporter obeys BLOCKER-scope rule on conflicting PERIOD dates and non-VND / per-guest lines
+  const { root, dirs, db } = makeStore(t);
+  const bytes = wordFile([
+    'BẢNG GIÁ TA 2027 - KHÁCH SẠN CÁT TRẮNG (NỘI ĐỊA)',
+    'Đơn vị tính: VNĐ, giá phòng/đêm (VND/phòng/đêm), đã bao gồm ăn sáng và VAT.',
+  ], [
+    ['Hạng phòng', 'Kỳ', 'Giá'],
+    ['Deluxe', '01/01/2027 - 30/04/2027', '1.800.000'],
+    ['Suite', '01/09/2027 - 01/05/2027', '2.500.000'],
+    ['Villa', '01/01/2027 - 30/04/2027', '150 USD'],
+    ['Dorm', '01/01/2027 - 30/04/2027', '500.000 / khách'],
+  ]);
+  importDocx(db, dirs, root, { key: 'm-scope', name: 'BangGia-CatTrang-2027.docx', bytes, body: 'Khách sạn Cát Trắng' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+
+  const saved = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id },
+    property: { name: 'Khách sạn Cát Trắng', province_city: 'Đà Nẵng' },
+    rate_type: 'TA', title: 'Bảng giá TA 2027 nội địa', currency: 'VND',
+    stay_start: '2027-01-01', stay_end: '2027-04-30',
+    sheet_excerpts: ['Đơn vị tính: VNĐ, giá phòng/đêm (VND/phòng/đêm), đã bao gồm ăn sáng và VAT.'],
+    conditions: { inclusions: 'Ăn sáng', taxes_fees: 'Đã gồm VAT' },
+    lines: [
+      { room: 'Deluxe', guests: 2, meal_plan: 'BB', price: 1800000, unit: 'phòng/đêm', stay_start: '2027-01-01', stay_end: '2027-04-30', excerpt: 'Deluxe | 01/01/2027 - 30/04/2027 | 1.800.000' },
+      { room: 'Suite', guests: 2, meal_plan: 'BB', price: 2500000, unit: 'phòng/đêm', stay_start: '2027-05-01', stay_end: '2027-09-01', excerpt: 'Suite | 01/09/2027 - 01/05/2027 | 2.500.000' },
+      { room: 'Villa', guests: 2, meal_plan: 'BB', price: 150, currency: 'USD', unit: 'phòng/đêm', stay_start: '2027-01-01', stay_end: '2027-04-30', excerpt: 'Villa | 01/01/2027 - 30/04/2027 | 150 USD' },
+      { room: 'Dorm', guests: 1, meal_plan: 'BB', price: 500000, unit: 'khách/đêm', stay_start: '2027-01-01', stay_end: '2027-04-30', excerpt: 'Dorm | 01/01/2027 - 30/04/2027 | 500.000 / khách' },
+    ],
+  }, { engine: 'codex' });
+  // Simulate inverted period dates in DB (e.g., from legacy import) to verify CONFLICT handling
+  db.prepare("UPDATE rate_sheet_lines SET stay_start='2027-09-01', stay_end='2027-05-01' WHERE sheet_id=? AND room='Suite'")
+    .run(saved.id);
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(saved.property_id);
+  linkHotel(db, prop.property_key, 'h_cat_trang_dn');
+
+  const exp = exportHotelV3Csv(db, saved.property_id);
+  assert.equal(exp.ok, true, JSON.stringify(exp.validation));
+  assert.equal(exp.validation.issues.length, 0);
+  assert.equal(exp.validation.warnings.length, 0);
+
+  const parsed = validateForZlDimoExport(exp.csv);
+  assert.equal(parsed.canExport, true);
+  // Deluxe VND rate stays CANDIDATE, Suite with conflicted PERIOD dates is BLOCKED
+  const dlxRate = parsed.records.find(r => r.record_type === 'ROOM_RATE' && r.payload.amount === '1800000');
+  const suiteRate = parsed.records.find(r => r.record_type === 'ROOM_RATE' && r.payload.amount === '2500000');
+  assert.equal(dlxRate.payload.effective_state, 'CANDIDATE');
+  assert.equal(suiteRate.payload.effective_state, 'BLOCKED');
+  // Every BLOCKER REVIEW_ITEM targets ONLY ROOM_RATE/CHARGE/POLICY (never shared records)
+  const recordTypeById = new Map(parsed.records.map(r => [r.record_id, r.record_type]));
+  const blockers = parsed.records.filter(r => r.record_type === 'REVIEW_ITEM' && r.payload.severity === 'BLOCKER');
+  assert.ok(blockers.length >= 1, 'blocked Suite rate should have its own BLOCKER review item');
+  for (const b of blockers) {
+    for (const rel of b.payload.related_records) {
+      assert.ok(['ROOM_RATE', 'CHARGE', 'POLICY'].includes(recordTypeById.get(rel)),
+        `BLOCKER ${b.record_id} must not target ${recordTypeById.get(rel)} (${rel})`);
+    }
+  }
+  // Conflicted PERIOD + USD + per-guest warnings exist at WARNING level (not BLOCKER)
+  const warnReviews = parsed.records.filter(r => r.record_type === 'REVIEW_ITEM' && r.payload.severity === 'WARNING');
+  assert.ok(warnReviews.some(r => r.payload.kind === 'CONFLICT'), 'conflicted period emits WARNING');
+  assert.ok(warnReviews.some(r => r.payload.kind === 'SCOPE' && /USD/u.test(r.payload.description_vi)), 'USD emits WARNING');
+  assert.ok(warnReviews.some(r => r.payload.kind === 'SCOPE' && /ROOM_NIGHT/u.test(r.payload.description_vi)), 'per-guest emits WARNING');
+
+  const python = detectPython();
+  if (python) {
+    const pyRes = runPythonParity(python, [
+      { name: 'pass_case', csv: passCsv },
+      { name: 'exporter_scope_case', csv: exp.csv },
+    ]);
+    for (const r of pyRes) assert.equal(r.issues.length, 0, `${r.name}: ${JSON.stringify(r.issues)}`);
+  }
+});
+
+test('buildReplacementList detects versioned ROOM_RATE, CHARGE, and POLICY replacements accurately', () => {
+  const sampleText = readFileSync(SAMPLE_CSV, 'utf8');
+  const prevRows = parseCsvText(sampleText);
+  const currRows = prevRows.map(r => [...r]);
+
+  // Replace ROOM_RATE (row 6): 1.850.000 -> 1.950.000 (and update REVIEW_ITEM ref on row 9)
+  const ratePayload = JSON.parse(currRows[6][5]);
+  currRows[6][2] = 'rate_dlx_low_wd_v2';
+  currRows[6][5] = dumpsPayload({ ...ratePayload, amount: '1950000', raw_amount_text: '1.950.000' });
+  const revPayload = JSON.parse(currRows[9][5]);
+  currRows[9][5] = dumpsPayload({ ...revPayload, related_records: ['rate_dlx_low_wd_v2'] });
+
+  // Replace CHARGE (row 7): child surcharge 250.000 -> 300.000
+  const chgPayload = JSON.parse(currRows[7][5]);
+  currRows[7][2] = 'chg_child_v2';
+  currRows[7][5] = dumpsPayload({ ...chgPayload, amount: '300000', raw_amount_text: '300.000' });
+
+  // Replace POLICY (row 8): cancellation 7 days -> 5 days
+  const polPayload = JSON.parse(currRows[8][5]);
+  currRows[8][2] = 'pol_cancel_v2';
+  currRows[8][5] = dumpsPayload({
+    ...polPayload,
+    days_before_max: 4,
+    penalty_percent: '50',
+    normalized_rule_vi: 'Hủy trong vòng 5 ngày trước ngày đến: phạt 50% tổng đặt phòng.',
+  });
+
+  const currCsv = serializeCsvRows(currRows);
+  assert.equal(validateForZlDimoExport(currCsv).canExport, true);
+
+  const list = buildReplacementList(sampleText, currCsv);
+  assert.equal(list.length, 3);
+
+  const rateRep = list.find(x => x.record_type === 'ROOM_RATE');
+  assert.equal(rateRep.old_record_id, 'rate_dlx_low_wd');
+  assert.equal(rateRep.new_record_id, 'rate_dlx_low_wd_v2');
+  assert.equal(rateRep.room, 'Deluxe Double');
+  assert.match(rateRep.period, /Thấp điểm 2027/u);
+  assert.equal(rateRep.day_type, 'WEEKDAY (SUN,MON,TUE,WED,THU)');
+  assert.equal(rateRep.old_value, '1.850.000');
+  assert.equal(rateRep.new_value, '1.950.000');
+
+  const chgRep = list.find(x => x.record_type === 'CHARGE');
+  assert.equal(chgRep.old_record_id, 'chg_child');
+  assert.equal(chgRep.new_record_id, 'chg_child_v2');
+  assert.equal(chgRep.old_value, '250.000');
+  assert.equal(chgRep.new_value, '300.000');
+
+  const polRep = list.find(x => x.record_type === 'POLICY');
+  assert.equal(polRep.old_record_id, 'pol_cancel');
+  assert.equal(polRep.new_record_id, 'pol_cancel_v2');
+  assert.match(polRep.old_value, /phạt 100% đêm đầu/u);
+  assert.match(polRep.new_value, /phạt 50% tổng đặt phòng/u);
+
+  const md = formatReplacementsMarkdown(list, { csvFilename: 'lanrung-v2.csv' });
+  assert.match(md, /`lanrung-v2\.csv`/u);
+  assert.match(md, /rate_dlx_low_wd/u);
+  assert.match(md, /chg_child_v2/u);
+  assert.match(md, /pol_cancel_v2/u);
+
+  // Unchanged CSV produces empty replacement list
+  assert.deepEqual(buildReplacementList(sampleText, sampleText), []);
+  assert.equal(formatReplacementsMarkdown([]), null);
 });

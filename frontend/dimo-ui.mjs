@@ -570,12 +570,24 @@ export function dimoV3HotelsMarkup(hotels = [], selectedIds = new Set()) {
 export function dimoV3ResultMarkup(result) {
   if (!result) return '';
   const issues = result.validation?.issues ?? [];
-  if (!result.ok || issues.length > 0) {
-    const items = issues.map(issue => {
-      const prefix = issue.row_number > 0 ? 'Dòng ' + issue.row_number + (issue.record_id ? ' (' + issue.record_id + ')' : '') + ': ' : '';
-      return '<li>' + escape(prefix + (issue.message_vi || issue.message)) + '</li>';
-    }).join('');
-    return '<div class="notice error" role="alert"><strong>Không thể xuất tệp — có ' + issues.length + ' lỗi cần xử lý:</strong><ul>' + items + '</ul></div>';
+  const warnings = result.validation?.warnings ?? [];
+  if (!result.ok || issues.length > 0 || warnings.length > 0) {
+    const blocks = [];
+    if (issues.length > 0) {
+      const items = issues.map(issue => {
+        const prefix = issue.row_number > 0 ? 'Dòng ' + issue.row_number + (issue.record_id ? ' (' + issue.record_id + ')' : '') + ': ' : '';
+        return '<li>' + escape(prefix + (issue.message_vi || issue.message)) + '</li>';
+      }).join('');
+      blocks.push('<div class="notice error" role="alert"><strong>Không thể xuất tệp — có ' + issues.length + ' lỗi cần xử lý:</strong><ul>' + items + '</ul></div>');
+    }
+    if (warnings.length > 0) {
+      const warnItems = warnings.map(warn => {
+        const prefix = warn.row_number > 0 ? 'Dòng ' + warn.row_number + ': ' : '';
+        return '<li>' + escape(prefix + (warn.message_vi || warn.message)) + '</li>';
+      }).join('');
+      blocks.push('<div class="notice error" role="alert"><strong>Chặn xuất — có ' + warnings.length + ' cảnh báo liên kết mục chặn duyệt:</strong><ul>' + warnItems + '</ul></div>');
+    }
+    return blocks.join('');
   }
   const s = result.summary ?? {};
   const parts = Object.entries(s.byType ?? {})
@@ -585,8 +597,29 @@ export function dimoV3ResultMarkup(result) {
     ? '<p class="notice warning">Tệp có ' + (s.reviewBlockers || 0) + ' mục chặn duyệt và ' + (s.reviewWarnings || 0) + ' cảnh báo cần người duyệt xem lại trên DIMO.</p>'
     : '';
   const rateNote = '<p class="subtle">Giá phòng sẵn sàng duyệt: <strong>' + (s.candidateRates ?? 0) + '</strong> · Giá phòng bị chặn: <strong>' + (s.blockedRates ?? 0) + '</strong></p>';
+  const replacements = Array.isArray(result.replacements) ? result.replacements : [];
+  const replacementsBox = replacements.length
+    ? '<div class="dimo-v3-replacements">' +
+        '<p class="notice warning"><strong>Dòng cũ cần từ chối trên DIMO (' + replacements.length + ')</strong><br>' +
+        'CSV v3 không tự thay thế dòng đã duyệt trước đó. Sau khi áp dụng tệp mới và duyệt dòng mới, hãy mở từng mã cũ bên dưới trên DIMO và bấm <strong>Từ chối</strong>.' +
+        (result.replacementsFilename ? '<br>Tệp danh sách kèm theo: <code>' + escape(result.replacementsFilename) + '</code>' : '') +
+        '</p>' +
+        '<div class="table-scroll"><table class="compare-table dimo-v3-replace-table">' +
+          '<thead><tr><th>Loại</th><th>Hạng phòng</th><th>Giai đoạn</th><th>Loại ngày</th><th>Giá / nội dung cũ → mới</th><th>Mã cũ cần từ chối</th><th>Mã mới thay thế</th></tr></thead>' +
+          '<tbody>' +
+            replacements.map(item => '<tr>' +
+              '<td>' + escape(item.record_type_label || v3TypeLabels[item.record_type] || item.record_type) + '</td>' +
+              '<td>' + escape(item.room || '—') + '</td>' +
+              '<td>' + escape(item.period || '—') + '</td>' +
+              '<td>' + escape(item.day_type || '—') + '</td>' +
+              '<td><strong>' + escape((item.old_value ?? '—') + ' → ' + (item.new_value ?? '—')) + '</strong></td>' +
+              '<td><code>' + escape(item.old_record_id) + '</code></td>' +
+              '<td><code>' + escape(item.new_record_id) + '</code></td>' +
+            '</tr>').join('') +
+          '</tbody></table></div></div>'
+    : '';
   return '<div class="notice success"><strong>✔ Kiểm tra đạt (0 lỗi) — ' + escape(s.totalRows ?? 0) + ' bản ghi sẵn sàng lưu</strong>' +
     (result.filename ? '<br>Tên tệp: <code>' + escape(result.filename) + '</code>' : '') +
     (parts.length ? '<br>' + escape(parts.join(' · ')) : '') +
-    '</div>' + rateNote + reviewNote;
+    '</div>' + rateNote + reviewNote + replacementsBox;
 }

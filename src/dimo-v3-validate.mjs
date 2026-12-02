@@ -631,6 +631,51 @@ export function checkGraph(records) {
   return issues;
 }
 
+// zl-dimo-specific safety check (not a v3 schema error): on DIMO, an open BLOCKER
+// REVIEW_ITEM blocks approval of every rate/charge/policy sharing any record in
+// related_records (SOURCE_DOCUMENT, ROOM_CATEGORY, RATE_PLAN, PERIOD).
+export const SHARED_RECORD_TYPES = Object.freeze(['SOURCE_DOCUMENT', 'ROOM_CATEGORY', 'RATE_PLAN', 'PERIOD']);
+const SHARED_RECORD_TYPE_SET = new Set(SHARED_RECORD_TYPES);
+const SHARED_TYPE_LABELS_VI = Object.freeze({
+  SOURCE_DOCUMENT: 'tài liệu nguồn',
+  ROOM_CATEGORY: 'hạng phòng',
+  RATE_PLAN: 'gói giá',
+  PERIOD: 'giai đoạn áp dụng',
+});
+
+export function checkZlDimoWarnings(records) {
+  const warnings = [];
+  const byHotel = new Map();
+  for (const r of records) {
+    let pool = byHotel.get(r.hotel_ref);
+    if (!pool) {
+      pool = new Map();
+      byHotel.set(r.hotel_ref, pool);
+    }
+    pool.set(r.record_id, r);
+  }
+  for (const r of records) {
+    if (r.record_type !== 'REVIEW_ITEM' || r.payload?.severity !== 'BLOCKER') continue;
+    const pool = byHotel.get(r.hotel_ref);
+    if (!pool || !Array.isArray(r.payload.related_records)) continue;
+    for (const rel of r.payload.related_records) {
+      const target = pool.get(rel);
+      if (!target || !SHARED_RECORD_TYPE_SET.has(target.record_type)) continue;
+      const typeVi = SHARED_TYPE_LABELS_VI[target.record_type] ?? target.record_type;
+      warnings.push({
+        code: 'BLOCKER_TARGETS_SHARED_RECORD',
+        row_number: r.row_number,
+        record_id: r.record_id,
+        target_id: rel,
+        target_type: target.record_type,
+        message: `BLOCKER review item references shared ${target.record_type} '${rel}'`,
+        message_vi: `Mục chặn duyệt (${r.record_id}) đang trỏ tới bản ghi dùng chung (${typeVi} "${rel}"), sẽ làm chặn luôn các dòng giá đúng dùng chung bản ghi này trên DIMO. Chỉ trỏ mục chặn tới dòng giá/phụ thu/chính sách bị ảnh hưởng trực tiếp, hoặc chuyển sang mức cảnh báo (WARNING).`,
+      });
+    }
+  }
+  return warnings;
+}
+
 export function parseRows(rows) {
   const issues = [];
   const records = [];
@@ -638,7 +683,7 @@ export function parseRows(rows) {
   const first = iter.next();
   const header = first.done ? null : first.value;
   if (!header || header.length !== HEADER.length || HEADER.some((col, i) => header[i] !== col)) {
-    return { records: [], issues: [makeIssue(1, '', 'header must be exactly: ' + HEADER.join(','))] };
+    return { records: [], issues: [makeIssue(1, '', 'header must be exactly: ' + HEADER.join(','))], warnings: [] };
   }
   const seen = new Set();
   let rowNumber = 1;
@@ -705,7 +750,8 @@ export function parseRows(rows) {
     });
   }
   issues.push(...checkGraph(records));
-  return { records, issues };
+  const warnings = checkZlDimoWarnings(records);
+  return { records, issues, warnings };
 }
 
 function sortKeysDeep(value) {
@@ -782,4 +828,10 @@ export function serializeCsvRows(rows) {
 
 export function validateCsvText(text) {
   return parseRows(parseCsvText(text));
+}
+
+export function validateForZlDimoExport(text) {
+  const res = validateCsvText(text);
+  const canExport = res.issues.length === 0 && res.warnings.length === 0;
+  return { ok: canExport, canExport, ...res };
 }

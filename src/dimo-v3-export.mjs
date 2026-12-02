@@ -679,6 +679,7 @@ function buildHotelRecords(db, property, options = {}) {
 
   // Periods map: groupCode -> { recordId, payload }
   const periodEntries = new Map();
+  const conflictedPeriodGroups = new Map();
   const reviewDrafts = [];
   const ensurePeriod = ({ kind, start, end, label, sourceRef, pageRef, excerpt }) => {
     const pd = periodDates(start, end);
@@ -714,12 +715,14 @@ function buildHotelRecords(db, property, options = {}) {
       },
     });
     if (pd.conflict) {
+      const conflictReason = pd.note || 'Xung đột ngày bắt đầu/kết thúc của giai đoạn áp dụng.';
+      conflictedPeriodGroups.set(groupCode, conflictReason);
       reviewDrafts.push({
         kind: 'CONFLICT',
-        severity: 'BLOCKER',
+        severity: 'WARNING',
         related_records: [recordId],
         subject: `Xung đột ngày kỳ ${periodLabel}`,
-        description_vi: pd.note,
+        description_vi: `${conflictReason} Các dòng giá, phụ thu và chính sách phụ thuộc giai đoạn này đã được đánh dấu bị chặn (BLOCKED).`,
         source_values: pd.raw_text,
         source_ref: sourceRef,
         page_ref: pageRef,
@@ -765,6 +768,9 @@ function buildHotelRecords(db, property, options = {}) {
       if (excluded) {
         state = 'BLOCKED';
         blockedReason = sourceEntry.payload.exclusion_reason;
+      } else if (periodGroup && conflictedPeriodGroups.has(periodGroup)) {
+        state = 'BLOCKED';
+        blockedReason = conflictedPeriodGroups.get(periodGroup);
       } else if (!hasAmountOrPct) {
         state = 'BLOCKED';
         blockedReason = 'Không trích được số tiền hoặc phần trăm cụ thể cho phụ thu từ nguồn.';
@@ -830,6 +836,9 @@ function buildHotelRecords(db, property, options = {}) {
       seenPolicyKeys.add(dedupeKey);
       policyIdx++;
       const recordId = makeRecordId('pol', `${sourceSlug}_${policyFields.policy_type.toLowerCase().slice(0, 12)}_${sha256(dedupeKey).slice(0, 8)}`);
+      const periodConflictReason = periodGroup ? conflictedPeriodGroups.get(periodGroup) ?? null : null;
+      const policyBlocked = excluded || Boolean(periodConflictReason);
+      const policyBlockedReason = excluded ? sourceEntry.payload.exclusion_reason : periodConflictReason;
       policies.push({
         recordId,
         payload: {
@@ -852,8 +861,8 @@ function buildHotelRecords(db, property, options = {}) {
           age_max: policyFields.age_max ?? null,
           normalized_rule_vi: ruleVi,
           boundary_flags: [],
-          effective_state: excluded ? 'BLOCKED' : 'CANDIDATE',
-          blocked_reason: excluded ? sourceEntry.payload.exclusion_reason : null,
+          effective_state: policyBlocked ? 'BLOCKED' : 'CANDIDATE',
+          blocked_reason: policyBlockedReason,
         },
       });
     };
@@ -977,10 +986,10 @@ function buildHotelRecords(db, property, options = {}) {
       if (lineCurrency && lineCurrency !== 'VND') {
         reviewDrafts.push({
           kind: 'SCOPE',
-          severity: 'BLOCKER',
+          severity: 'WARNING',
           related_records: [sourceEntry.recordId],
           subject: `Ngoại tệ ngoài phạm vi VND (${line.room})`,
-          description_vi: `Dòng giá "${line.room}" ghi bằng ${lineCurrency}; CSV v3 chỉ hỗ trợ VND và không tự quy đổi.`,
+          description_vi: `Dòng giá "${line.room}" ghi bằng ${lineCurrency}; CSV v3 chỉ hỗ trợ VND và không tự quy đổi nên dòng này không được xuất (các dòng VND hợp lệ khác của cùng nguồn vẫn được duyệt bình thường).`,
           source_values: line.excerpt,
           source_ref: sourceEntry.recordId,
           page_ref: pageRef,
@@ -992,10 +1001,10 @@ function buildHotelRecords(db, property, options = {}) {
       if (unitCheck.kind === 'per_guest') {
         reviewDrafts.push({
           kind: 'SCOPE',
-          severity: 'BLOCKER',
+          severity: 'WARNING',
           related_records: [sourceEntry.recordId],
           subject: `Đơn vị giá theo khách (${line.room})`,
-          description_vi: `Dòng giá "${line.room}" tính theo "${unitCheck.raw}", không phải ROOM_NIGHT (phòng/đêm) của CSV v3.`,
+          description_vi: `Dòng giá "${line.room}" tính theo "${unitCheck.raw}", không phải ROOM_NIGHT (phòng/đêm) của CSV v3 nên không được xuất (các dòng phòng/đêm hợp lệ khác của cùng nguồn vẫn được duyệt bình thường).`,
           source_values: line.excerpt,
           source_ref: sourceEntry.recordId,
           page_ref: pageRef,
@@ -1045,6 +1054,12 @@ function buildHotelRecords(db, property, options = {}) {
       let dayApplicability = 'ALL_DAYS';
       let daysOfWeek = null;
       const lineBlockedReasons = [...sheetBlockedReasons];
+      if (conflictedPeriodGroups.has(periodGroup)) {
+        lineBlockedReasons.push(conflictedPeriodGroups.get(periodGroup));
+      }
+      if (bookingWindowGroup && conflictedPeriodGroups.has(bookingWindowGroup)) {
+        lineBlockedReasons.push(conflictedPeriodGroups.get(bookingWindowGroup));
+      }
       if (line.day_type === 'weekday' || line.day_type === 'weekend') {
         const normalizedDays = normalizeDaysOfWeek(line.days);
         if (normalizedDays) {
@@ -1090,6 +1105,7 @@ function buildHotelRecords(db, property, options = {}) {
       const recordId = makeRecordId('rate', `${sheetSlug}_v${sheet.version}_l${line.position}`);
       let effectiveState = lineBlockedReasons.length ? 'BLOCKED' : 'CANDIDATE';
       let blockedReason = lineBlockedReasons.length ? cleanText(lineBlockedReasons.join(' '), 500) : null;
+      let overlapPrevId = null;
 
       // Enforce no two CANDIDATE rates share identical scope in the same CSV
       if (effectiveState === 'CANDIDATE') {
@@ -1098,19 +1114,9 @@ function buildHotelRecords(db, property, options = {}) {
           dayApplicability, daysOfWeek, occupancy, sourceEntry.payload.market_scope, rateKind, bookingWindowGroup,
         ]);
         if (seenCandidateScopes.has(scopeKey)) {
-          const prevId = seenCandidateScopes.get(scopeKey);
+          overlapPrevId = seenCandidateScopes.get(scopeKey);
           effectiveState = 'BLOCKED';
-          blockedReason = `Trùng phạm vi với dòng giá ${prevId} trong cùng tệp xuất; cần người duyệt xác nhận bản đúng.`;
-          reviewDrafts.push({
-            kind: 'OVERLAP',
-            severity: 'BLOCKER',
-            related_records: [prevId, recordId],
-            subject: `Trùng phạm vi giá (${line.room})`,
-            description_vi: blockedReason,
-            source_values: line.excerpt,
-            source_ref: sourceEntry.recordId,
-            page_ref: pageRef,
-          });
+          blockedReason = `Trùng phạm vi với dòng giá ${overlapPrevId} trong cùng tệp xuất; cần người duyệt xác nhận bản đúng.`;
         } else {
           seenCandidateScopes.set(scopeKey, recordId);
         }
@@ -1159,7 +1165,18 @@ function buildHotelRecords(db, property, options = {}) {
       sheetRateIds.push(finalRecordId);
       if (holidayRule === 'EXCLUDES_HOLIDAYS') sheetExcludesHolidayIds.push(finalRecordId);
 
-      if (effectiveState === 'BLOCKED' && !excluded && !blockedReason?.startsWith('Trùng phạm vi')) {
+      if (overlapPrevId) {
+        reviewDrafts.push({
+          kind: 'OVERLAP',
+          severity: 'BLOCKER',
+          related_records: [overlapPrevId, finalRecordId],
+          subject: `Trùng phạm vi giá (${line.room})`,
+          description_vi: blockedReason,
+          source_values: line.excerpt,
+          source_ref: sourceEntry.recordId,
+          page_ref: pageRef,
+        });
+      } else if (effectiveState === 'BLOCKED' && !excluded) {
         reviewDrafts.push({
           kind: validPrice ? 'MISSING' : 'DATA_QUALITY',
           severity: 'BLOCKER',
@@ -1258,10 +1275,10 @@ function buildHotelRecords(db, property, options = {}) {
         if (cur && cur !== 'VND') {
           reviewDrafts.push({
             kind: 'SCOPE',
-            severity: 'BLOCKER',
+            severity: 'WARNING',
             related_records: [sourceEntry.recordId],
             subject: `Ưu đãi ngoại tệ (${rate.room})`,
-            description_vi: `Dòng giá ưu đãi "${rate.room}" ghi bằng ${cur}; CSV v3 chỉ hỗ trợ VND.`,
+            description_vi: `Dòng giá ưu đãi "${rate.room}" ghi bằng ${cur}; CSV v3 chỉ hỗ trợ VND nên dòng này không được xuất (các dòng VND hợp lệ khác vẫn được duyệt bình thường).`,
             source_values: excerpt,
             source_ref: sourceEntry.recordId,
             page_ref: 'p1',
@@ -1272,10 +1289,10 @@ function buildHotelRecords(db, property, options = {}) {
         if (unitCheck.kind === 'per_guest') {
           reviewDrafts.push({
             kind: 'SCOPE',
-            severity: 'BLOCKER',
+            severity: 'WARNING',
             related_records: [sourceEntry.recordId],
             subject: `Đơn vị ưu đãi theo khách (${rate.room})`,
-            description_vi: `Dòng giá ưu đãi "${rate.room}" tính theo "${unitCheck.raw}", không phải ROOM_NIGHT.`,
+            description_vi: `Dòng giá ưu đãi "${rate.room}" tính theo "${unitCheck.raw}", không phải ROOM_NIGHT nên không được xuất (các dòng phòng/đêm hợp lệ khác vẫn được duyệt bình thường).`,
             source_values: excerpt,
             source_ref: sourceEntry.recordId,
             page_ref: 'p1',
@@ -1316,6 +1333,8 @@ function buildHotelRecords(db, property, options = {}) {
 
         const reasons = [];
         if (excluded) reasons.push(sourceEntry.payload.exclusion_reason);
+        if (conflictedPeriodGroups.has(ratePeriod)) reasons.push(conflictedPeriodGroups.get(ratePeriod));
+        if (bookGroup && conflictedPeriodGroups.has(bookGroup)) reasons.push(conflictedPeriodGroups.get(bookGroup));
         if (promo.verification === 'needs_review') reasons.push(promo.needs_review_reason || 'Ưu đãi đang ở trạng thái cần duyệt.');
         if (promo.status === 'stop_sell' || promo.status === 'cancelled') reasons.push(`Ưu đãi đang ở trạng thái ${promo.status}.`);
         if (unitCheck.kind !== 'room_night') reasons.push('Nguồn chưa ghi rõ đơn vị tính phòng/đêm.');
@@ -1339,6 +1358,7 @@ function buildHotelRecords(db, property, options = {}) {
         const holidayRule = detectHolidayRule(rate.conditions?.day_type, promo.conditions?.blackout, excerpt);
         let eff = reasons.length ? 'BLOCKED' : 'CANDIDATE';
         let blockedReason = reasons.length ? cleanText(reasons.join(' '), 500) : null;
+        let overlapPrevId = null;
 
         if (eff === 'CANDIDATE') {
           const scopeKey = JSON.stringify([
@@ -1346,55 +1366,75 @@ function buildHotelRecords(db, property, options = {}) {
             dayApp, dow, null, sourceEntry.payload.market_scope, rateKind, bookGroup,
           ]);
           if (seenCandidateScopes.has(scopeKey)) {
-            const prevId = seenCandidateScopes.get(scopeKey);
+            overlapPrevId = seenCandidateScopes.get(scopeKey);
             eff = 'BLOCKED';
-            blockedReason = `Trùng phạm vi với dòng giá ${prevId} trong cùng tệp xuất; cần người duyệt xác nhận.`;
-            reviewDrafts.push({
-              kind: 'OVERLAP',
-              severity: 'BLOCKER',
-              related_records: [prevId, recordId],
-              subject: `Trùng phạm vi ưu đãi (${rate.room})`,
-              description_vi: blockedReason,
-              source_values: excerpt,
-              source_ref: sourceEntry.recordId,
-              page_ref: 'p1',
-            });
+            blockedReason = `Trùng phạm vi với dòng giá ${overlapPrevId} trong cùng tệp xuất; cần người duyệt xác nhận.`;
           } else {
             seenCandidateScopes.set(scopeKey, recordId);
           }
         }
 
-        roomRates.push({
-          recordId,
-          payload: {
+        const promoRatePayload = {
+          source_ref: sourceEntry.recordId,
+          page_ref: 'p1',
+          source_excerpt: excerpt,
+          room_ref: roomRef,
+          rate_plan_ref: ratePlanRef,
+          period_group: ratePeriod,
+          rate_kind: rateKind,
+          market_scope: sourceEntry.payload.market_scope,
+          booking_segment: promoSegment,
+          segment_rule: null,
+          booking_window_group: bookGroup,
+          day_applicability: dayApp,
+          days_of_week: dow,
+          holiday_rule: holidayRule,
+          occupancy: null,
+          meal_basis: mealBasis,
+          currency: 'VND',
+          amount: validPrice ? String(rate.price) : null,
+          raw_amount_text: extractRawAmount(excerpt, validPrice ? rate.price : null),
+          charge_unit: 'ROOM_NIGHT',
+          tax_status: promoTax.tax_status,
+          service_charge_status: promoTax.service_charge_status,
+          min_stay_nights: Number.isInteger(promo.conditions?.min_nights) ? promo.conditions.min_nights : null,
+          conditions: cleanText(rate.conditions?.other, 2000),
+          effective_state: eff,
+          blocked_reason: blockedReason,
+        };
+        const prevExactPromoId = options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(promoRatePayload)}`) ?? null;
+        const finalPromoId = prevExactPromoId ?? recordId;
+        if (eff === 'CANDIDATE') {
+          const scopeKey = JSON.stringify([
+            hotelRef, roomRef, ratePlanRef, ratePeriod, promoSegment,
+            dayApp, dow, null, sourceEntry.payload.market_scope, rateKind, bookGroup,
+          ]);
+          if (seenCandidateScopes.get(scopeKey) === recordId) seenCandidateScopes.set(scopeKey, finalPromoId);
+        }
+        roomRates.push({ recordId: finalPromoId, payload: promoRatePayload });
+        if (overlapPrevId) {
+          reviewDrafts.push({
+            kind: 'OVERLAP',
+            severity: 'BLOCKER',
+            related_records: [overlapPrevId, finalPromoId],
+            subject: `Trùng phạm vi ưu đãi (${rate.room})`,
+            description_vi: blockedReason,
+            source_values: excerpt,
             source_ref: sourceEntry.recordId,
             page_ref: 'p1',
-            source_excerpt: excerpt,
-            room_ref: roomRef,
-            rate_plan_ref: ratePlanRef,
-            period_group: ratePeriod,
-            rate_kind: rateKind,
-            market_scope: sourceEntry.payload.market_scope,
-            booking_segment: promoSegment,
-            segment_rule: null,
-            booking_window_group: bookGroup,
-            day_applicability: dayApp,
-            days_of_week: dow,
-            holiday_rule: holidayRule,
-            occupancy: null,
-            meal_basis: mealBasis,
-            currency: 'VND',
-            amount: validPrice ? String(rate.price) : null,
-            raw_amount_text: extractRawAmount(excerpt, validPrice ? rate.price : null),
-            charge_unit: 'ROOM_NIGHT',
-            tax_status: promoTax.tax_status,
-            service_charge_status: promoTax.service_charge_status,
-            min_stay_nights: Number.isInteger(promo.conditions?.min_nights) ? promo.conditions.min_nights : null,
-            conditions: cleanText(rate.conditions?.other, 2000),
-            effective_state: eff,
-            blocked_reason: blockedReason,
-          },
-        });
+          });
+        } else if (eff === 'BLOCKED' && !excluded) {
+          reviewDrafts.push({
+            kind: validPrice ? 'MISSING' : 'DATA_QUALITY',
+            severity: 'BLOCKER',
+            related_records: [finalPromoId],
+            subject: `Dòng giá ưu đãi bị chặn (${rate.room})`,
+            description_vi: blockedReason,
+            source_values: excerpt,
+            source_ref: sourceEntry.recordId,
+            page_ref: 'p1',
+          });
+        }
       }
     }
   }
@@ -1504,11 +1544,257 @@ function buildHotelRecords(db, property, options = {}) {
   return { preErrors: [], rows, hotelRef, targetHotelId, expectedName, gaps };
 }
 
+const REPLACEMENT_TYPE_LABELS_VI = Object.freeze({
+  ROOM_RATE: 'Giá phòng',
+  CHARGE: 'Phụ thu',
+  POLICY: 'Chính sách',
+});
+
+function formatAmountVi(amount) {
+  if (amount === null || amount === undefined || amount === '') return null;
+  const str = String(amount).trim();
+  const m = str.match(/^(-?)(\d+)(?:\.(\d+))?$/u);
+  if (!m) return str;
+  const intFormatted = m[2].replace(/\B(?=(\d{3})+(?!\d))/gu, '.');
+  return `${m[1]}${intFormatted}${m[3] ? ',' + m[3] : ''}`;
+}
+
+function formatPeriodVi(periodPayload, groupCode) {
+  if (!periodPayload) return groupCode || 'Toàn bộ hiệu lực';
+  const label = cleanText(periodPayload.label, 200);
+  const raw = cleanText(periodPayload.raw_text, 200);
+  if (label && raw && !label.includes(raw)) return `${label} (${raw})`;
+  return label || raw || groupCode || 'Toàn bộ hiệu lực';
+}
+
+function replacementScopeKey(rec) {
+  const p = rec.payload ?? {};
+  if (rec.record_type === 'ROOM_RATE') {
+    return JSON.stringify([
+      'ROOM_RATE', rec.hotel_ref, p.room_ref, p.rate_plan_ref, p.period_group, p.booking_segment,
+      p.day_applicability, p.days_of_week, p.occupancy, p.market_scope, p.rate_kind, p.booking_window_group,
+    ]);
+  }
+  if (rec.record_type === 'CHARGE') {
+    const rooms = Array.isArray(p.applies_to_rooms) ? [...p.applies_to_rooms].sort() : [];
+    return JSON.stringify([
+      'CHARGE', rec.hotel_ref, p.charge_type, rooms, p.from_room_ref, p.to_room_ref,
+      p.rate_plan_ref, p.period_group, p.booking_segment, p.day_applicability, p.age_min, p.age_max,
+    ]);
+  }
+  if (rec.record_type === 'POLICY') {
+    return JSON.stringify([
+      'POLICY', rec.hotel_ref, p.policy_type, p.group_code, p.rate_plan_ref, p.period_group,
+      p.booking_segment, p.day_applicability, p.days_before_min, p.days_before_max, p.age_min, p.age_max,
+    ]);
+  }
+  return null;
+}
+
+function looseChargePolicyKey(rec) {
+  const p = rec.payload ?? {};
+  if (rec.record_type === 'CHARGE') {
+    const rooms = Array.isArray(p.applies_to_rooms) ? [...p.applies_to_rooms].sort() : [];
+    return JSON.stringify(['CHARGE', rec.hotel_ref, p.charge_type, rooms, p.period_group, p.booking_segment, p.day_applicability]);
+  }
+  if (rec.record_type === 'POLICY') {
+    return JSON.stringify(['POLICY', rec.hotel_ref, p.policy_type, p.period_group, p.booking_segment, p.day_applicability]);
+  }
+  return null;
+}
+
+function formatRecordValueVi(rec) {
+  const p = rec.payload ?? {};
+  if (rec.record_type === 'ROOM_RATE') {
+    if (p.amount !== null && p.amount !== undefined) return formatAmountVi(p.amount);
+    return p.raw_amount_text ? `Bị chặn (${p.raw_amount_text})` : 'Bị chặn';
+  }
+  if (rec.record_type === 'CHARGE') {
+    if (p.amount !== null && p.amount !== undefined) return formatAmountVi(p.amount);
+    if (p.percent !== null && p.percent !== undefined) return `${p.percent}%`;
+    return p.raw_amount_text || 'Bị chặn';
+  }
+  if (rec.record_type === 'POLICY') {
+    return cleanText(p.normalized_rule_vi, 240) || '—';
+  }
+  return '—';
+}
+
+function formatReplacementRoomVi(rec, roomNames) {
+  const p = rec.payload ?? {};
+  const lookup = ref => roomNames.get(`${rec.hotel_ref}\u0000${ref}`) ?? ref;
+  if (rec.record_type === 'ROOM_RATE') return lookup(p.room_ref);
+  if (rec.record_type === 'CHARGE') {
+    if (p.from_room_ref && p.to_room_ref) return `${lookup(p.from_room_ref)} → ${lookup(p.to_room_ref)}`;
+    if (Array.isArray(p.applies_to_rooms) && p.applies_to_rooms.length) {
+      if (p.applies_to_rooms.length === 1 && p.applies_to_rooms[0] === 'ALL') return 'Tất cả hạng phòng';
+      return p.applies_to_rooms.map(r => (r === 'ALL' ? 'Tất cả hạng phòng' : lookup(r))).join(', ');
+    }
+    return 'Tất cả hạng phòng';
+  }
+  return 'Toàn khách sạn';
+}
+
+function parseRecordsInput(input) {
+  if (!input) return [];
+  if (Array.isArray(input)) return input;
+  if (typeof input === 'string' && input.trim()) return parseRows(parseCsvText(input)).records;
+  return [];
+}
+
+export function buildReplacementList(previousInput, currentInput) {
+  const prevRecords = parseRecordsInput(previousInput);
+  const currRecords = parseRecordsInput(currentInput);
+  if (!prevRecords.length || !currRecords.length) return [];
+
+  const hotelNames = new Map();
+  const roomNames = new Map();
+  const periodMap = new Map();
+  const collectMeta = list => {
+    for (const r of list) {
+      if (r.record_type === 'HOTEL_LINK' && r.payload?.expected_name) {
+        hotelNames.set(r.hotel_ref, r.payload.expected_name);
+      } else if (r.record_type === 'ROOM_CATEGORY') {
+        roomNames.set(`${r.hotel_ref}\u0000${r.record_id}`, r.payload?.normalized_name || r.payload?.original_name || r.record_id);
+      } else if (r.record_type === 'PERIOD' && r.payload?.group_code) {
+        periodMap.set(`${r.hotel_ref}\u0000${r.payload.group_code}`, r.payload);
+      }
+    }
+  };
+  collectMeta(prevRecords);
+  collectMeta(currRecords);
+
+  const TARGET_TYPES = new Set(['ROOM_RATE', 'CHARGE', 'POLICY']);
+  const idKey = r => `${r.hotel_ref}\u0000${r.record_type}\u0000${r.record_id}`;
+  const prevIdSet = new Set(prevRecords.filter(r => TARGET_TYPES.has(r.record_type)).map(idKey));
+  const currIdSet = new Set(currRecords.filter(r => TARGET_TYPES.has(r.record_type)).map(idKey));
+
+  const removedByScope = new Map();
+  const removedList = [];
+  for (const r of prevRecords) {
+    if (!TARGET_TYPES.has(r.record_type) || currIdSet.has(idKey(r))) continue;
+    removedList.push(r);
+    const key = replacementScopeKey(r);
+    if (!key) continue;
+    let bucket = removedByScope.get(key);
+    if (!bucket) { bucket = []; removedByScope.set(key, bucket); }
+    bucket.push(r);
+  }
+
+  const addedList = currRecords.filter(r => TARGET_TYPES.has(r.record_type) && !prevIdSet.has(idKey(r)));
+  const consumedPrev = new Set();
+  const matchedCurr = new Set();
+  const pairs = [];
+
+  for (const currRec of addedList) {
+    const key = replacementScopeKey(currRec);
+    const bucket = key ? removedByScope.get(key) : null;
+    if (!bucket || !bucket.length) continue;
+    const avail = bucket.filter(oldRec => !consumedPrev.has(idKey(oldRec)));
+    if (!avail.length) continue;
+    matchedCurr.add(idKey(currRec));
+    for (const oldRec of avail) {
+      consumedPrev.add(idKey(oldRec));
+      pairs.push([oldRec, currRec]);
+    }
+  }
+
+  // Fallback for CHARGE/POLICY whose threshold/boundary changed (e.g., cancellation days or child age band)
+  // only when a single removed record and a single added record share the same subtype + period + segment.
+  const looseOld = new Map();
+  for (const oldRec of removedList) {
+    if (consumedPrev.has(idKey(oldRec)) || oldRec.record_type === 'ROOM_RATE') continue;
+    const k = looseChargePolicyKey(oldRec);
+    if (!k) continue;
+    let b = looseOld.get(k);
+    if (!b) { b = []; looseOld.set(k, b); }
+    b.push(oldRec);
+  }
+  const looseNew = new Map();
+  for (const currRec of addedList) {
+    if (matchedCurr.has(idKey(currRec)) || currRec.record_type === 'ROOM_RATE') continue;
+    const k = looseChargePolicyKey(currRec);
+    if (!k) continue;
+    let b = looseNew.get(k);
+    if (!b) { b = []; looseNew.set(k, b); }
+    b.push(currRec);
+  }
+  for (const [k, newBucket] of looseNew.entries()) {
+    const oldBucket = looseOld.get(k);
+    if (oldBucket?.length === 1 && newBucket.length === 1) {
+      pairs.push([oldBucket[0], newBucket[0]]);
+    }
+  }
+
+  return pairs.map(([oldRec, currRec]) => {
+    const p = currRec.payload ?? {};
+    const dayApp = p.day_applicability ?? 'ALL_DAYS';
+    const dow = p.days_of_week ?? null;
+    let oldValue = formatRecordValueVi(oldRec);
+    let newValue = formatRecordValueVi(currRec);
+    if (oldValue === newValue && oldRec.payload?.effective_state !== currRec.payload?.effective_state) {
+      oldValue = `${oldValue} (${oldRec.payload?.effective_state ?? ''})`;
+      newValue = `${newValue} (${currRec.payload?.effective_state ?? ''})`;
+    }
+    return {
+      record_type: currRec.record_type,
+      record_type_label: REPLACEMENT_TYPE_LABELS_VI[currRec.record_type] ?? currRec.record_type,
+      hotel_ref: currRec.hotel_ref,
+      hotel_name: hotelNames.get(currRec.hotel_ref) ?? currRec.hotel_ref,
+      old_record_id: oldRec.record_id,
+      new_record_id: currRec.record_id,
+      room: formatReplacementRoomVi(currRec, roomNames),
+      period: formatPeriodVi(p.period_group ? periodMap.get(`${currRec.hotel_ref}\u0000${p.period_group}`) : null, p.period_group),
+      day_applicability: dayApp,
+      days_of_week: dow,
+      day_type: dow ? `${dayApp} (${dow})` : dayApp,
+      old_value: oldValue,
+      new_value: newValue,
+    };
+  });
+}
+
+export function replacementsFilenameFor(csvFilename) {
+  if (!csvFilename) return null;
+  const str = String(csvFilename);
+  return /\.csv$/iu.test(str) ? str.replace(/\.csv$/iu, '-thay-the.md') : `${str}-thay-the.md`;
+}
+
+function mdCell(value) {
+  return String(value ?? '—').replace(/\|/gu, '\\|').replace(/\r?\n/gu, ' ');
+}
+
+export function formatReplacementsMarkdown(replacements, { csvFilename = null } = {}) {
+  const list = Array.isArray(replacements) ? replacements : [];
+  if (!list.length) return null;
+  const lines = [
+    '# Dòng cũ cần từ chối trên DIMO',
+    '',
+  ];
+  if (csvFilename) lines.push(`- Tệp CSV mới: \`${csvFilename}\``);
+  lines.push(`- Số dòng cần từ chối thủ công sau khi duyệt dòng mới: **${list.length}**`);
+  lines.push('');
+  lines.push('> Lưu ý: CSV v3 không tự vô hiệu hóa dòng cũ đã duyệt trên DIMO. Sau khi áp dụng tệp CSV mới và duyệt dòng mới, người duyệt cần mở từng `record_id` cũ bên dưới trên DIMO và bấm **Từ chối** để tránh trùng phạm vi có hiệu lực.');
+  lines.push('');
+  lines.push('| STT | Loại | Khách sạn | Hạng phòng | Giai đoạn | Loại ngày | Giá / nội dung cũ → mới | `record_id` cũ (cần từ chối) | `record_id` mới thay thế |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+  list.forEach((item, idx) => {
+    const typeLabel = item.record_type_label || REPLACEMENT_TYPE_LABELS_VI[item.record_type] || item.record_type;
+    lines.push(
+      `| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(item.hotel_name)} | ${mdCell(item.room)} | ${mdCell(item.period)} | ${mdCell(item.day_type)} | ${mdCell(item.old_value)} → ${mdCell(item.new_value)} | \`${mdCell(item.old_record_id)}\` | \`${mdCell(item.new_record_id)}\` |`,
+    );
+  });
+  lines.push('');
+  return lines.join('\n');
+}
+
 export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, includePromotions = true, includeSupplierUpdates = true, previousCsv = null } = {}) {
   const prevRateByPayload = new Map();
   const prevMetaByKey = new Map();
+  let prevParsedRecords = [];
   if (typeof previousCsv === 'string' && previousCsv.trim()) {
     const prev = parseRows(parseCsvText(previousCsv));
+    prevParsedRecords = prev.records;
     for (const rec of prev.records) {
       if (rec.record_type === 'ROOM_RATE') {
         prevRateByPayload.set(`${rec.hotel_ref}\u0000${dumpsPayload(rec.payload)}`, rec.record_id);
@@ -1532,8 +1818,12 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
           message: 'no hotel selected',
           message_vi: 'Hãy chọn ít nhất một khách sạn để xuất CSV v3.',
         }],
+        warnings: [],
       },
       summary: null,
+      replacements: [],
+      replacementsFilename: null,
+      replacementsMarkdown: null,
       gaps: [],
     };
   }
@@ -1580,14 +1870,18 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
       csv: null,
       filename: null,
       hotels,
-      validation: { ok: false, recordCount: Math.max(0, allRows.length - 1), issues: preErrors },
+      validation: { ok: false, recordCount: Math.max(0, allRows.length - 1), issues: preErrors, warnings: [] },
       summary: null,
+      replacements: [],
+      replacementsFilename: null,
+      replacementsMarkdown: null,
       gaps,
     };
   }
 
-  // Strictly validate with the JS v3 validator before allowing export
+  // Strictly validate with the JS v3 validator + zl-dimo BLOCKER-scope guard before allowing export
   const parsed = parseRows(allRows);
+  const warnings = parsed.warnings ?? [];
   const byType = {};
   let candidateRates = 0;
   let blockedRates = 0;
@@ -1615,14 +1909,17 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
     reviewWarnings,
   };
 
-  if (parsed.issues.length > 0) {
+  if (parsed.issues.length > 0 || warnings.length > 0) {
     return {
       ok: false,
       csv: null,
       filename: null,
       hotels,
-      validation: { ok: false, recordCount: parsed.records.length, issues: parsed.issues },
+      validation: { ok: false, recordCount: parsed.records.length, issues: parsed.issues, warnings },
       summary,
+      replacements: [],
+      replacementsFilename: null,
+      replacementsMarkdown: null,
       gaps,
     };
   }
@@ -1630,13 +1927,19 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
   const stamp = localDate().replace(/-/gu, '');
   const baseName = hotelRefs.length === 1 ? `dimo-v3-${hotelRefs[0]}-${stamp}.csv` : `dimo-v3-${hotelRefs.length}-hotels-${stamp}.csv`;
   const csv = serializeCsvRows(allRows);
+  const replacements = prevParsedRecords.length ? buildReplacementList(prevParsedRecords, parsed.records) : [];
+  const replacementsFilename = replacements.length ? replacementsFilenameFor(baseName) : null;
+  const replacementsMarkdown = replacements.length ? formatReplacementsMarkdown(replacements, { csvFilename: baseName }) : null;
   return {
     ok: true,
     csv,
     filename: baseName,
     hotels,
-    validation: { ok: true, recordCount: parsed.records.length, issues: [] },
+    validation: { ok: true, recordCount: parsed.records.length, issues: [], warnings: [] },
     summary,
+    replacements,
+    replacementsFilename,
+    replacementsMarkdown,
     gaps,
   };
 }
