@@ -34,6 +34,8 @@ import { createImageWorker } from './photo-images.mjs';
 import { codexRoomClassifier } from './room-photo-ai.mjs';
 import { editRoomPhotoPlan, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
 import { exportHotelsV3Csv, replacementsFilenameFor } from './dimo-v3-export.mjs';
+import { listOfferPosts, offerPostAction, publishOfferPosts, refreshOfferPosts, refreshOfferPostStatuses, setOfferPublish,
+  setOfferPublishingPaused } from './offer-posts.mjs';
 
 const textOption = {type: 'string'};
 const flagOption = {type: 'boolean'};
@@ -51,6 +53,7 @@ const { positionals: [command = 'help', action], values: options } = parseArgs({
     url: textOption, key: textOption, 'dry-run': flagOption, help: flagOption,
     hotel: textOption, ids: textOption, room: textOption, note: textOption, skip: flagOption,
     'target-hotel-id': textOption, 'expected-name': textOption, out: textOption, previous: textOption,
+    label: textOption, state: textOption, 'show-sender': flagOption, 'hide-sender': flagOption,
   },
 });
 
@@ -93,6 +96,10 @@ const help = `DIMO Zalo Intelligence
   photos album --property ID --url DRIVE_FOLDER_URL | photos list --property ID
   photos scan|classify|refresh --property ID [--hotel DIMO_HOTEL_ID] | photos send --property ID [--ids 1,2] --confirmed
   photos plan --id PHOTO_ID --room "TÊN HẠNG PHÒNG DIMO" [--note LÝ_DO] | photos plan --id PHOTO_ID --skip
+  offers list [--state ready|incomplete|blocked|stopped|published|retracting|retracted --group ID --limit N]
+  offers enable|disable --group ID [--label "TÊN NGUỒN"] [--show-sender|--hide-sender] --confirmed
+  offers stop|publish|retract --id POST_ID --confirmed   (bài ưu đãi nguyên văn)
+  offers pause|resume --confirmed | offers sync --confirmed   (đăng/thu hồi trên DIMO bằng khóa đã lưu)
   dimo export-v3 --id PROPERTY_ID [--target-hotel-id ID --expected-name NAME] [--previous FILE] [--out FILE]
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
   mcp
@@ -642,6 +649,33 @@ async function run() {
             makeClassifier: () => codexRoomClassifier(db),
             onProgress: info => process.stderr.write(info.stage + ' ' + info.done + '/' + info.total + '\n') }));
         } else throw new Error('UNKNOWN_PHOTOS_COMMAND');
+        break;
+      }
+      case 'offers': {
+        if (action === 'list') {
+          refreshOfferPosts(db);
+          const state = options.state === undefined ? null
+            : z.enum(['ready', 'incomplete', 'blocked', 'stopped', 'published', 'retracting', 'retracted']).parse(options.state);
+          out(listOfferPosts(db, { state, groupId: groupId() ?? null, limit: limited() }));
+        } else if (action === 'enable' || action === 'disable') {
+          confirmed();
+          if (options['show-sender'] && options['hide-sender']) throw new Error('INVALID_ARGUMENTS');
+          out(setOfferPublish(db, { groupId: identifier.parse(options.group), enabled: action === 'enable',
+            ...(options.label !== undefined ? { label: options.label.trim() || null } : {}),
+            ...(options['show-sender'] ? { show_sender: true } : options['hide-sender'] ? { show_sender: false } : {}) }));
+        } else if (['stop', 'publish', 'retract'].includes(action)) {
+          confirmed();
+          out(offerPostAction(db, { id: requireId('id'), action }));
+        } else if (action === 'pause' || action === 'resume') {
+          confirmed();
+          out(setOfferPublishingPaused(db, action === 'pause'));
+        } else if (action === 'sync') {
+          confirmed();
+          const client = await dimoClient(db, createDimoSecretStore(dirs));
+          const outcome = await publishOfferPosts(db, dirs, { client });
+          const statuses = outcome.stopped === 'SCOPE_MISSING' ? null : await refreshOfferPostStatuses(db, { client });
+          out({ ...outcome, statuses });
+        } else throw new Error('UNKNOWN_OFFERS_COMMAND');
         break;
       }
       case 'backup': out({ backup: await createBackup(db, dirs) }); break;

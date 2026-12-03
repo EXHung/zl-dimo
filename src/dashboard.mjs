@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { groups, messageById, messages, changeGroup, setting, setSetting } from './database.mjs';
+import { groups, loadAttachment, messageById, messages, changeGroup, setting, setSetting } from './database.mjs';
 import { aiAllowed, archiveExpiredPromotion, bounds, dateSchema, idSchema, promotionHistory, queryPromotions,
   restoreArchivedPromotion, reviewItems, verifyPromotion } from './extraction.mjs';
 import { buildReport, renderReport } from './reporting.mjs';
@@ -39,6 +39,8 @@ import { editRoomPhotoPlan, photoThumb, roomPhotoState, runRoomPhotoTask, setPro
 import { connectDimo, decideDimoPending, decideDimoPendingBatch, dimoClient, disconnectDimo, fetchDimoPending,
   getDimoConnection, promotionDimoStatuses, pushToDimo, refreshDimoPromotions, resumeDimoRun,
   retryContractUpload, searchDimoHotels } from './dimo-sync.mjs';
+import { listOfferPosts, OFFER_SCOPE, offerPost, offerPostAction, offerPublishSetting, publishOfferPosts, refreshOfferPosts,
+  refreshOfferPostStatuses, setOfferPublish, setOfferPublishingPaused } from './offer-posts.mjs';
 import { exportHotelsV3Csv, listV3ExportCandidates, makeHotelRef } from './dimo-v3-export.mjs';
 import { HEADER as V3_HEADER, parseCsvText as parseV3CsvText, serializeCsvRows as serializeV3CsvRows, validateForZlDimoExport } from './dimo-v3-validate.mjs';
 
@@ -47,6 +49,7 @@ const publicFiles = new Map([
   ['/dashboard.css', ['dashboard.css', 'text/css; charset=utf-8']],
   ['/app.mjs', ['app.mjs', 'application/javascript; charset=utf-8']],
   ['/dimo-ui.mjs', ['dimo-ui.mjs', 'application/javascript; charset=utf-8']],
+  ['/offer-posts-ui.mjs', ['offer-posts-ui.mjs', 'application/javascript; charset=utf-8']],
   ['/album-url.mjs', ['album-url.mjs', 'application/javascript; charset=utf-8']],
   ['/tour.mjs', ['tour.mjs', 'application/javascript; charset=utf-8']],
   ['/tours.mjs', ['tours.mjs', 'application/javascript; charset=utf-8']],
@@ -177,6 +180,7 @@ function data(db, dirs, params) {
     return { source, ...zalo,
       mail: source === 'all' && !after && !groupId ? listMailMessages(db, { term, ...range, limit: 10 }) : null };
   }
+  if (view === 'offer-posts') return offerPostsView(db, params, groupId);
   if (view === 'review') return pageOf(reviewItems(db, { after, limit: limit + 1 }), limit);
   if (view === 'message') {
     const message = messageById(db, idSchema.parse(Number(params.get('id'))));
@@ -186,6 +190,21 @@ function data(db, dirs, params) {
   if (view === 'history') return promotionHistory(db, idSchema.parse(Number(params.get('id'))));
   if (view === 'report') return buildReport(db, { from, through, groupId, maxRows: 100 });
   throw new Error('INVALID_ARGUMENTS');
+}
+
+const offerStates = ['ready', 'incomplete', 'blocked', 'stopped', 'published', 'retracting', 'retracted'];
+
+// "Bài ưu đãi": the verbatim posts, the conversations whose posts may go up by themselves, and the last DIMO sync.
+function offerPostsView(db, params, groupId) {
+  if (!hasTable(db, 'offer_posts')) return { available: false, posts: [], conversations: [] };
+  refreshOfferPosts(db);
+  const state = z.enum(offerStates).optional().parse(params.get('state') || undefined);
+  const connection = setting(db, 'dimo_connection', null);
+  const conversations = db.prepare("SELECT id,name,metadata,open_approved,state FROM groups WHERE state!='removed' ORDER BY name,id").all()
+    .map(row => ({ id: row.id, name: row.name, state: row.state, approved: Boolean(row.open_approved),
+      kind: JSON.parse(row.metadata ?? '{}')?.kind === 'contact' ? 'contact' : 'group', publish: offerPublishSetting(db, row.id) }));
+  return { ...listOfferPosts(db, { state, groupId, limit: 100 }), conversations, connected: Boolean(connection),
+    scopeReady: (connection?.scopes ?? []).includes(OFFER_SCOPE), lastSync: setting(db, 'offer_publish_last', null) };
 }
 
 export async function startDashboard(dirs, { port = 0, listCodexModels = scanCodexModels, preflightCheck = checkPreflightStep,
@@ -243,10 +262,39 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   let analysisTask = null;
   // With the shared Chrome (macOS), this process also runs the Zalo scan; it starts once the server listens.
   let zaloScans = null;
-  const busy = () => driveConnecting || !!visionTask || !!analysisTask || !!activeDimoPush || !!(photoTask && !photoTask.finishedAt) || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
+  // Verbatim offer posts go up from this process: after each analysis pass, every 5 minutes while the dashboard is open
+  // and on request. Nothing is sent without a DIMO connection that has the offers:publish scope.
+  let offerTask = null;
+  const syncOffers = () => {
+    if (offerTask || visionAbort.signal.aborted || !hasTable(db, 'offer_posts') || !setting(db, 'dimo_connection', null)) return offerTask;
+    const started = new Date().toISOString();
+    offerTask = (async () => {
+      const client = await dimoClient(db, secretStore, { clientFactory: dimoClientFactory });
+      const outcome = await publishOfferPosts(db, dirs, { client, signal: visionAbort.signal });
+      let statuses = null;
+      if (outcome.stopped !== 'SCOPE_MISSING') {
+        statuses = await refreshOfferPostStatuses(db, { client, signal: visionAbort.signal })
+          .catch(error => ({ error: error.code ?? error.message }));
+      }
+      return { at: started, published: outcome.published?.length ?? 0, retracted: outcome.retracted?.length ?? 0,
+        failed: outcome.failed ?? [], stopped: outcome.stopped ?? null, statuses };
+    })().catch(error => ({ at: started, error: /^[A-Z][A-Z0-9_]{2,70}$/u.test(error?.code ?? error?.message ?? '')
+      ? (error.code ?? error.message) : 'OFFER_SYNC_FAILED' }))
+      .then(record => {
+        if (!visionAbort.signal.aborted) try { setSetting(db, 'offer_publish_last', record); } catch {}
+        return record;
+      })
+      .finally(() => { offerTask = null; });
+    return offerTask;
+  };
+  const offerTimer = setInterval(() => { if (!analysisTask) void syncOffers(); }, 5 * 60_000);
+  offerTimer.unref();
+  const offerFirst = setTimeout(() => { void syncOffers(); }, 30_000);
+  offerFirst.unref();
+  const busy = () => driveConnecting || !!offerTask || !!visionTask || !!analysisTask || !!activeDimoPush || !!(photoTask && !photoTask.finishedAt) || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
   const startAnalysis = () => {
     analysisTask ??= runAnalysisJob(db, dirs, { ...(analysisRunner ? { runAnalyze: analysisRunner } : {}), signal: visionAbort.signal })
-      .catch(() => {}).finally(() => { analysisTask = null; });
+      .catch(() => {}).finally(() => { analysisTask = null; void syncOffers(); });
   };
   const token = randomBytes(32).toString('hex');
   const tokenBytes = Buffer.from(token);
@@ -429,6 +477,48 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
           })
           .finally(() => { current.finishedAt = new Date().toISOString(); });
         return send(202, JSON.stringify(photoTaskView()));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/offer-posts/part') {
+        const post = offerPost(db, idSchema.parse(Number(url.searchParams.get('post'))));
+        const seq = idSchema.parse(Number(url.searchParams.get('seq')));
+        const part = post?.parts.find(item => item.seq === seq && item.kind !== 'text' && item.attachment_id);
+        if (!part) return fail(404, 'NOT_FOUND');
+        const { bytes } = loadAttachment(db, dirs, part.attachment_id);
+        if (part.kind === 'image') {
+          const mime = /^image\/(jpeg|png|webp|gif)$/u.test(part.mime ?? '') ? part.mime : 'application/octet-stream';
+          return send(200, JSON.stringify({ src: 'data:' + mime + ';base64,' + bytes.toString('base64'), mime: part.mime }));
+        }
+        const name = part.name || ('tep-' + part.seq);
+        response.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent(name).replace(/['()*]/gu, char =>
+          '%' + char.charCodeAt(0).toString(16).toUpperCase()));
+        return send(200, bytes, 'application/octet-stream');
+      }
+      if (request.method === 'POST' && url.pathname === '/api/offer-posts/action') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({ id: idSchema, action: z.enum(['stop', 'publish', 'retract']), confirmed: z.literal(true) })
+          .parse(await body(request));
+        const post = offerPostAction(db, input);
+        if (input.action !== 'stop') void syncOffers();
+        return send(200, JSON.stringify(post));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/offer-posts/settings') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const { confirmed: _confirmed, ...input } = z.object({ confirmed: z.literal(true) }).passthrough().parse(await body(request));
+        return send(200, JSON.stringify(setOfferPublish(db, input)));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/offer-posts/pause') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({ paused: z.boolean(), confirmed: z.literal(true) }).parse(await body(request));
+        const result = setOfferPublishingPaused(db, input.paused);
+        if (!input.paused) void syncOffers();
+        return send(200, JSON.stringify(result));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/offer-posts/sync') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
+        if (!hasTable(db, 'offer_posts')) return fail(400, 'DATABASE_MIGRATION_REQUIRED');
+        if (!setting(db, 'dimo_connection', null)) return fail(400, 'DIMO_NOT_CONNECTED');
+        return send(200, JSON.stringify(await syncOffers()));
       }
       if (request.method === 'POST' && url.pathname === '/api/rate-sheets/verify') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
@@ -757,6 +847,8 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
     url: origin + '/#session=' + token,
     close: () => new Promise((resolve, reject) => {
       driveAbort.abort();
+      clearInterval(offerTimer);
+      clearTimeout(offerFirst);
       server.close(async error => {
         if (sessionFile) {
           try {
@@ -768,6 +860,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         visionAbort.abort();
         await visionTask?.catch(() => {});
         await analysisTask?.catch(() => {});
+        await offerTask?.catch(() => {});
         zaloScans?.stop();
         db.close();
         await workBrowser.close().catch(()=>{});

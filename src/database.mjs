@@ -424,6 +424,65 @@ const migrations = [
   );
   CREATE INDEX room_photos_property ON room_photos(property_id, local_status);
   `,
+  // 12: verbatim offer posts. One post is the consecutive messages of one sender (text, album, files) that the AI marked
+  // as an offer; its text is joined from messages.body and its parts are the stored attachments, never rewritten.
+  `
+  CREATE TABLE offer_posts (
+    id INTEGER PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES groups(id),
+    post_key TEXT NOT NULL UNIQUE,
+    sender TEXT,
+    first_message_id INTEGER NOT NULL REFERENCES messages(id),
+    sent_at TEXT NOT NULL,
+    selection TEXT NOT NULL,
+    text_verbatim TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('ready','incomplete','blocked','stopped','published','retracting','retracted')),
+    block_reason TEXT,
+    forced_at TEXT,
+    ai_label TEXT NOT NULL,
+    ai_confidence REAL NOT NULL,
+    ai_reason TEXT,
+    ai_engine TEXT,
+    hotel_hints TEXT NOT NULL DEFAULT '[]',
+    booking_to TEXT,
+    stay_to TEXT,
+    missing_parts INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    published_version INTEGER,
+    publish_after TEXT,
+    dimo_post_id TEXT,
+    dimo_state TEXT,
+    hidden_reason TEXT,
+    published_at TEXT,
+    retracted_at TEXT,
+    retract_reason TEXT,
+    error_code TEXT,
+    message TEXT,
+    run_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX offer_posts_queue ON offer_posts(state, publish_after);
+  CREATE INDEX offer_posts_group ON offer_posts(group_id, sent_at);
+  CREATE TABLE offer_post_parts (
+    post_id INTEGER NOT NULL REFERENCES offer_posts(id),
+    seq INTEGER NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    revision INTEGER NOT NULL,
+    attachment_id INTEGER REFERENCES attachments(id),
+    kind TEXT NOT NULL CHECK(kind IN ('text','image','file')),
+    sha256 TEXT,
+    mime TEXT,
+    name TEXT,
+    bytes INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('ok','missing','not_allowed','rejected')),
+    dimo_media_id TEXT,
+    dimo_media_kind TEXT,
+    PRIMARY KEY(post_id, seq)
+  );
+  CREATE INDEX offer_post_parts_message ON offer_post_parts(message_id);
+  `,
 ];
 
 export function openStore(dirs) {
@@ -512,7 +571,10 @@ export function addGroup(db, { id, name, supplier, metadata, openApproved }) {
     INSERT INTO groups(id,name,supplier,metadata,state,created_at,updated_at,open_approved)
     VALUES(?,?,?,?,'active',?,?,?)
     ON CONFLICT(id) DO UPDATE SET name=excluded.name, supplier=excluded.supplier,
-      metadata=excluded.metadata, updated_at=excluded.updated_at, open_approved=excluded.open_approved,
+      -- The operator's offer-post switch (set in the dashboard) survives a re-enrollment from the scan list or config.
+      metadata=CASE WHEN json_type(groups.metadata,'$.offer_publish') IS NULL THEN excluded.metadata
+        ELSE json_set(excluded.metadata,'$.offer_publish',groups.metadata -> '$.offer_publish') END,
+      updated_at=excluded.updated_at, open_approved=excluded.open_approved,
       state=CASE WHEN groups.state='removed' THEN 'paused' ELSE groups.state END
   `).run(id, name, supplier ?? null, json(metadata ?? {}), time, time, Number(!!openApproved));
 }
