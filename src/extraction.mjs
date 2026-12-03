@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { offerPostInput, saveOfferPosts, validateOfferPosts } from './offer-posts.mjs';
 import { z } from 'zod';
 import { attachmentText, attachmentsFor, messageById, setting, transaction } from './database.mjs';
 import { dateWindow, json, localDate, now, parse } from './runtime.mjs';
@@ -97,6 +98,8 @@ export const submissionSchema = z.strictObject({
   batch_id: batchId,
   results: z.array(result).min(1).max(30),
   promotions: z.array(proposal).max(25),
+  // Verbatim offer posts: which messages form one post as the partner sent it, and its label. No text from the model.
+  offer_posts: z.array(offerPostInput).max(10).optional(),
 });
 
 function batchData(db, id) {
@@ -231,6 +234,9 @@ function validateSubmission(db, input) {
         !sources.some(source => members.has(source.message_id))) throw new Error('EVIDENCE_SCOPE_MISMATCH');
     return { ...item, groupId, sources };
   });
+  const offers = validateOfferPosts(db, input.offer_posts, { members, results });
+  for (const messageId of offers.used) used.add(messageId);
+  proposals.offerPosts = offers.posts;
   for (const item of input.results) {
     if (item.disposition === 'relevant' && !used.has(item.message_id)) throw new Error('RELEVANT_RESULT_REQUIRES_EVIDENCE');
     if (item.disposition === 'needs_review' && !item.reason) throw new Error('REVIEW_REASON_REQUIRED');
@@ -413,7 +419,7 @@ export function completeBatch(db, id, { engine = null } = {}) {
     const revisions = new Map(db.prepare('SELECT message_id,revision FROM batch_messages WHERE run_id=?').all(id)
       .map(row => [row.message_id, row.revision]));
     const time = now();
-    const summary = { id, processed: 0, new: 0, updated: 0, reviews: 0, awaiting_image: 0 };
+    const summary = { id, processed: 0, new: 0, updated: 0, reviews: 0, awaiting_image: 0, offer_posts: 0 };
     // Messages this engine could not settle without the original image: they wait for a vision engine.
     const deferred = new Map(input.results.filter(item => item.disposition === 'needs_image' && !vision)
       .map(item => [item.message_id, item.reason]));
@@ -425,6 +431,7 @@ export function completeBatch(db, id, { engine = null } = {}) {
       else if (outcome === 'review') summary.reviews++;
       else if (outcome !== 'unchanged') summary.updated++;
     }
+    summary.offer_posts = saveOfferPosts(db, proposals.offerPosts, { runId: id, engine: run.extractor, time }).saved;
     const mark = db.prepare("UPDATE messages SET processing_status='processed',processed_at=? WHERE id=?");
     const wait = db.prepare("UPDATE messages SET processing_status='awaiting_image',processed_at=NULL WHERE id=?");
     const request = db.prepare(`INSERT INTO image_requests(message_id,revision,reason,requested_by,request_run,requested_at,status)

@@ -1,5 +1,6 @@
 import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
+import { offerPostsPageMarkup } from './offer-posts-ui.mjs';
 import { albumFieldError, dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, dimoV3HotelsMarkup, dimoV3ResultMarkup,
   driveConnectionMarkup, hotelAlbumMarkup, hotelContractsMarkup, hotelMapsMarkup, hotelRatesMarkup, roomPhotoErrors, roomPhotosMarkup } from './dimo-ui.mjs';
 
@@ -7,6 +8,7 @@ const byId = id => document.getElementById(id);
 const views = {
   operations: ['Thao tác', 'Quét Zalo, Gmail, sao chép thông báo và đẩy dữ liệu lên DIMO.'],
   offers: ['Ưu đãi phòng', 'Ưu đãi còn hiệu lực từ Zalo và email.'],
+  'offer-posts': ['Bài ưu đãi', 'Ưu đãi đối tác lưu nguyên văn kèm ảnh, tệp và tự đăng lên mục Ưu đãi của DIMO.'],
   hotels: ['Khách sạn', 'Hồ sơ khách sạn cục bộ, hợp đồng, bằng chứng thông tin và gộp hồ sơ trùng.'],
   'dimo-pending': ['Chờ xác nhận ghi đè', 'Các mục trùng khách sạn, ưu đãi và hợp đồng do DIMO yêu cầu xác nhận.'],
   rates: ['Giá TA', 'Bảng giá đối tác, chính sách và đối chiếu giá.'],
@@ -313,6 +315,13 @@ const notices = {
   DIMO_URL_INVALID: 'Địa chỉ máy chủ DIMO chưa hợp lệ.',
   DIMO_URL_HTTPS_REQUIRED: 'Địa chỉ DIMO phải dùng HTTPS.',
   DIMO_NOT_CONNECTED: 'Chưa kết nối khóa API DIMO trên máy này.',
+  GROUP_READ_APPROVAL_REQUIRED: 'Nhóm này chưa được duyệt đọc nên chưa bật tự đăng được.',
+  OFFER_POST_NOT_FOUND: 'Không tìm thấy bài ưu đãi này. Hãy làm mới rồi thử lại.',
+  OFFER_POST_NOT_STOPPABLE: 'Bài này không còn ở trạng thái dừng được.',
+  OFFER_POST_NOT_PUBLISHABLE: 'Bài này không ở trạng thái đăng thủ công được.',
+  OFFER_POST_ALREADY_RETRACTED: 'Bài này đã được thu hồi.',
+  ATTACHMENT_NOT_AVAILABLE: 'Không đọc được ảnh hoặc tệp này trong kho cục bộ.',
+  DATABASE_MIGRATION_REQUIRED: 'Kho dữ liệu chưa nâng cấp. Hãy mở lại qua lệnh mới nhất.',
   DIMO_PUSH_IN_PROGRESS: 'Đang có một lượt đẩy lên DIMO. Hãy chờ lượt đó hoàn tất.',
   DIMO_NETWORK_ERROR: 'Không kết nối được tới máy chủ DIMO. Kiểm tra mạng rồi thử lại.',
   DIMO_TIMEOUT: 'Kết nối tới DIMO quá thời gian chờ (20 giây).',
@@ -1665,6 +1674,7 @@ function pageMarkup(result) {
       panel('Model phân tích',codex,'cyan','ai-model') + '</div>';
   }
   if (state.view === 'offers') return offers(result);
+  if (state.view === 'offer-posts') return offerPostsPageMarkup(result, { filter: state.filters.state ?? '' });
   if (state.view === 'hotels') return hotelsPage(result);
   if (state.view === 'dimo-pending') {
     return dimoPendingPageMarkup(result, {
@@ -1745,6 +1755,7 @@ async function refresh() {
     }
     content.innerHTML = pageMarkup(result);
     if (state.view === 'offers') compare();
+    if (state.view === 'offer-posts') loadOfferImages();
     if (state.view === 'operations') { applyScanStatus(result); pollScan(result); void loadDimoStatus(); void loadDriveConnection(); }
     maybeStartTour();
   } catch (error) {
@@ -3178,4 +3189,80 @@ content.addEventListener('change', async ({ target }) => {
     announce(roomPhotoErrors[error?.message] || displayError(error), 'error');
   }
   if (details?.isConnected) void loadRoomPhotos(details);
+});
+
+// "Bài ưu đãi": photos load one by one after the page renders; files download on click.
+function loadOfferImages() {
+  for (const img of content.querySelectorAll('img[data-offer-part]')) {
+    const [post, seq] = img.dataset.offerPart.split(':');
+    void request('/api/offer-posts/part?post=' + encodeURIComponent(post) + '&seq=' + encodeURIComponent(seq)).then(response => response.json())
+      .then(({ src }) => { if (img.isConnected && /^data:image\/(jpeg|png|webp|gif);base64,/u.test(src)) img.src = src; }).catch(() => {});
+  }
+}
+const sendOffer = (path, payload) => request(path, { method: 'POST', headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ ...payload, confirmed: true }) }).then(response => response.json());
+const offerActionDone = { stop: 'Đã dừng đăng bài này.', publish: 'Đã đưa bài vào hàng đăng ngay.', retract: 'Đã thu hồi bài.' };
+content.addEventListener('click', async event => {
+  if (state.view !== 'offer-posts') return;
+  const tab = event.target.closest('[data-offer-state]');
+  if (tab) {
+    state.filters = tab.dataset.offerState ? { state: tab.dataset.offerState } : {};
+    void refresh();
+    return;
+  }
+  const file = event.target.closest('[data-offer-file]');
+  if (file) {
+    const [post, seq] = file.dataset.offerFile.split(':');
+    try {
+      const response = await request('/api/offer-posts/part?post=' + encodeURIComponent(post) + '&seq=' + encodeURIComponent(seq));
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = file.textContent.trim() || 'tep';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+    } catch (error) { announce(displayError(error), 'error'); }
+    return;
+  }
+  const control = event.target.closest('[data-offer-action],[data-offer-sync],[data-offer-pause]');
+  if (!control) return;
+  // Retracting a post others may already see takes a second click on the same button.
+  if (control.dataset.offerAction === 'retract' && control.dataset.armed !== '1') {
+    const label = control.textContent;
+    control.dataset.armed = '1';
+    control.textContent = 'Bấm lần nữa để xác nhận';
+    setTimeout(() => { if (control.isConnected) { control.dataset.armed = ''; control.textContent = label; } }, 5000);
+    return;
+  }
+  control.disabled = true;
+  try {
+    if (control.dataset.offerAction) {
+      await sendOffer('/api/offer-posts/action', { id: Number(control.dataset.offerId), action: control.dataset.offerAction });
+      announce(offerActionDone[control.dataset.offerAction], 'success');
+    } else if (control.dataset.offerSync) {
+      const record = await sendOffer('/api/offer-posts/sync', {});
+      announce(record?.error ? displayError({ message: record.error }) : 'Đã đồng bộ: đăng ' + (record?.published ?? 0) + ', thu hồi ' +
+        (record?.retracted ?? 0) + (record?.failed?.length ? ', lỗi ' + record.failed.length : '') + '.', record?.error ? 'error' : 'success');
+    } else {
+      const paused = control.dataset.offerPause === '1';
+      await sendOffer('/api/offer-posts/pause', { paused });
+      announce(paused ? 'Đã tạm dừng tự đăng bài ưu đãi.' : 'Đã bật lại tự đăng bài ưu đãi.', 'success');
+    }
+    await refresh();
+  } catch (error) {
+    announce(displayError(error), 'error');
+    if (control.isConnected) control.disabled = false;
+  }
+});
+content.addEventListener('submit', async event => {
+  const form = event.target.closest?.('form[data-offer-settings]');
+  if (!form) return;
+  event.preventDefault();
+  const fields = new FormData(form);
+  const label = String(fields.get('label') ?? '').trim();
+  try {
+    await sendOffer('/api/offer-posts/settings', { groupId: form.dataset.offerSettings, enabled: fields.get('enabled') === 'on',
+      show_sender: fields.get('show_sender') === 'on', label: label || null });
+    announce('Đã lưu cài đặt tự đăng của nhóm.', 'success');
+    await refresh();
+  } catch (error) { announce(displayError(error), 'error'); }
 });

@@ -198,7 +198,7 @@ function definitions(db, dirs) {
       z.strictObject({ id: idSchema, beforeVersion: idSchema.optional(),
         limit: z.number().int().min(1).max(3).default(2) }),
       args => promotionHistory(db, args.id, args)),
-    submit_promotions: call('Validate and stage structured promotions and dispositions for every message in the leased batch.',
+    submit_promotions: call('Validate and stage structured promotions and dispositions for every message in the leased batch. For every offer (not a TA, net or contract rate) also list its verbatim post in offer_posts: the message ids that form it as the partner sent it, attachments to leave out, label and confidence. Never put text of your own there; the backend copies the messages word for word.',
       submissionSchema, args => submitBatch(db, args, { engine: runnerExtractor() }), write),
     complete_processing_batch: call('Atomically persist staged proposals, evidence, versions and processing state.',
       z.strictObject({ batchId }), args => completeBatch(db, args.batchId, { engine: runnerExtractor() }), write),

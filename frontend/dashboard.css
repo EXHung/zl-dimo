@@ -975,3 +975,13 @@ dialog form { justify-content: end; }
 .dimo-v3-replacements { margin-top:var(--space-sm); display:flex; flex-direction:column; gap:var(--space-xs); }
 .dimo-v3-replace-table { font-size:0.86rem; }
 .dimo-v3-replace-table code { font-size:0.82rem; word-break:break-all; }
+
+/* Bài ưu đãi: verbatim partner posts */
+.offer-post .offer-text { max-height: 28rem; overflow: auto; }
+.offer-media-list { display: flex; flex-wrap: wrap; gap: var(--space-sm); margin: var(--space-sm) 0; align-items: center; }
+.offer-media { margin: 0; }
+.offer-media img { width: 160px; height: 120px; object-fit: cover; border-radius: 6px; background: var(--status-info); }
+.offer-switch { display: flex; flex-wrap: wrap; gap: var(--space-sm) var(--space-md); align-items: center; padding: var(--space-sm) 0;
+  border-bottom: 1px solid currentColor; border-bottom-color: color-mix(in srgb, currentColor 15%, transparent); }
+.offer-switch strong { flex: 1 1 14rem; }
+.offer-tabs { margin-bottom: var(--space-md); }

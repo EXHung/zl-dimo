@@ -1,0 +1,548 @@
+// Verbatim offer posts: what a partner sent as an offer (not a TA, net or contract rate), copied word for word with its
+// pictures and files, published to the DIMO "Ưu đãi" section for DIMO staff without a review step.
+//
+// The AI only says which messages form one post and labels it; the text is joined here from messages.body and the parts
+// are the stored attachments, so nothing the model writes reaches DIMO. Instead of a review, automatic gates decide:
+// the conversation must be switched on by the operator, the label must be an offer with confidence ≥ 0.85, no sign of an
+// agent-only rate, no spreadsheet, not expired; a 15-minute hold lets an edit or recall settle and lets the operator stop it.
+// Logs carry ids, codes and states only, never a key or the post text.
+import { createHash } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { loadAttachment, setSetting, setting, transaction } from './database.mjs';
+import { hasTable, propertyRef } from './properties.mjs';
+import { fold, json, localDate, now, parse, privateDirectory } from './runtime.mjs';
+
+export const OFFER_SCOPE = 'offers:publish';
+export const OFFER_HOLD_MINUTES = 15;
+export const OFFER_MIN_CONFIDENCE = 0.85;
+export const OFFER_MAX_GAP_MINUTES = 10;
+export const OFFER_MAX_SPAN_MINUTES = 120;
+export const OFFER_INCOMPLETE_HOURS = 6;
+export const OFFER_EXPIRE_DAYS = 30;
+export const OFFER_TEXT_MAX = 20_000;
+export const OFFER_MEDIA_MAX = 30;
+export const OFFER_IMAGE_MAX = 15 * 1024 * 1024;
+export const OFFER_FILE_MAX = 25 * 1024 * 1024;
+export const offerLabels = ['offer_post', 'ta_rate', 'net_rate', 'contract_rate', 'rate_sheet', 'other'];
+
+const id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+export const offerPostInput = z.strictObject({
+  message_ids: z.array(id).min(1).max(20),
+  exclude_attachment_ids: z.array(id).max(30).optional(),
+  label: z.enum(offerLabels),
+  confidence: z.number().min(0).max(1),
+  reason: z.string().trim().min(1).max(300),
+  hotel_hints: z.array(z.strictObject({
+    property_id: id.optional(),
+    name: z.string().trim().min(1).max(200),
+    confidence: z.number().min(0).max(1),
+  })).max(5).optional(),
+  booking_to: z.iso.date().nullable().optional(),
+  stay_to: z.iso.date().nullable().optional(),
+});
+
+const imageTypes = new Map([['image/jpeg', 'jpg'], ['image/png', 'png'], ['image/webp', 'webp'], ['image/heic', 'heic'], ['image/heif', 'heif']]);
+const fileTypes = new Map([
+  ['application/pdf', 'pdf'],
+  ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'docx'],
+  ['application/vnd.openxmlformats-officedocument.presentationml.presentation', 'pptx'],
+]);
+const spreadsheetTypes = new Set(['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.ms-excel',
+  'text/csv', 'application/vnd.oasis.opendocument.spreadsheet']);
+const extensionTypes = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif',
+  pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xls: 'application/vnd.ms-excel', csv: 'text/csv',
+  ods: 'application/vnd.oasis.opendocument.spreadsheet' };
+
+// Signs that a text is an agent-only price list. These win over the AI label: the post is held for the operator.
+const taSignals = [
+  [/\bgia net\b|\bnet rate\b|\bnett? price\b/u, 'giá net'],
+  [/\bgia ta\b|\bta rate\b|\bgia cho ta\b/u, 'giá TA'],
+  [/\bgia dai l[yi]\b|\bchi gui dai l[yi]\b|\bdanh cho dai l[yi]\b/u, 'giá đại lý'],
+  [/\bgia hop dong\b|\bcontract rate\b/u, 'giá hợp đồng'],
+  [/\bhoa hong\b|\bcommission\b/u, 'hoa hồng'],
+  [/\ballotment\b/u, 'allotment'],
+  [/\bkhong (duoc )?(public|cong khai)\b|\bkhong (duoc )?dang( len| lai| tai)?\b(?!\s*k[yi])/u, 'không công khai'],
+  [/\bnoi bo\b|\bconfidential\b|\binternal only\b/u, 'nội bộ'],
+];
+
+export function taSignal(text) {
+  const folded = fold(String(text ?? ''));
+  for (const [pattern, label] of taSignals) if (pattern.test(folded)) return label;
+  return null;
+}
+
+const sha256 = value => createHash('sha256').update(value).digest('hex');
+const minutes = n => n * 60_000;
+const later = (time, ms) => new Date(Date.parse(time) + ms).toISOString();
+
+function offerLog(dirs, entry) {
+  if (!dirs?.logs) return;
+  try {
+    privateDirectory(dirs.logs);
+    appendFileSync(join(dirs.logs, 'offer-posts.log'), json({ at: now(), ...entry }) + '\n', { mode: 0o600 });
+  } catch {}
+}
+
+// ---------- Per-conversation switch ----------
+
+export function offerPublishSetting(db, groupId) {
+  const row = db.prepare('SELECT metadata,open_approved FROM groups WHERE id=?').get(groupId);
+  const value = parse(row?.metadata ?? '{}')?.offer_publish ?? {};
+  // Withdrawing the read approval switches publishing off too.
+  return { enabled: value.enabled === true && Boolean(row?.open_approved), label: value.label ?? null, show_sender: value.show_sender !== false,
+    enabled_at: value.enabled_at ?? null, updated_at: value.updated_at ?? null };
+}
+
+const publishInput = z.strictObject({
+  groupId: z.string().trim().min(1).max(100),
+  enabled: z.boolean(),
+  label: z.string().trim().min(1).max(120).nullable().optional(),
+  show_sender: z.boolean().optional(),
+});
+
+// The operator switches automatic publishing on for one approved group or contact. Posts sent before it was switched on
+// stay local unless the operator publishes them one by one.
+export function setOfferPublish(db, input) {
+  const value = publishInput.parse(input);
+  return transaction(db, () => {
+    const group = db.prepare("SELECT id,name,metadata,open_approved,state FROM groups WHERE id=?").get(value.groupId);
+    if (!group || group.state === 'removed') throw new Error('GROUP_NOT_FOUND');
+    if (value.enabled && !group.open_approved) throw new Error('GROUP_READ_APPROVAL_REQUIRED');
+    const metadata = parse(group.metadata ?? '{}') ?? {};
+    const previous = metadata.offer_publish ?? {};
+    const time = now();
+    metadata.offer_publish = {
+      ...previous,
+      enabled: value.enabled,
+      label: value.label === undefined ? (previous.label ?? null) : value.label,
+      show_sender: value.show_sender ?? previous.show_sender ?? true,
+      enabled_at: value.enabled ? (previous.enabled === true ? previous.enabled_at : time) : (previous.enabled_at ?? null),
+      updated_at: time,
+    };
+    db.prepare('UPDATE groups SET metadata=?,updated_at=? WHERE id=?').run(json(metadata), time, group.id);
+    return { groupId: group.id, ...offerPublishSetting(db, group.id) };
+  });
+}
+
+// ---------- Validation of what the AI submits ----------
+
+// Checks one submission's posts against the leased batch. Returns the normalized posts and the batch messages they use.
+export function validateOfferPosts(db, posts, { members, results }) {
+  const used = new Set();
+  const seen = new Set();
+  const normalized = (posts ?? []).map(item => {
+    const ids = [...new Set(item.message_ids)];
+    if (ids.length !== item.message_ids.length) throw new Error('OFFER_MESSAGE_TWICE');
+    const rows = ids.map(messageId => db.prepare(`SELECT m.id,m.group_id,m.sender,m.sent_at,m.collected_at,m.recalled,m.revision,m.body
+      FROM messages m JOIN groups g ON g.id=m.group_id WHERE m.id=? AND g.state='active'`).get(messageId));
+    if (rows.some(row => !row || row.recalled)) throw new Error('EVIDENCE_NOT_AVAILABLE');
+    rows.sort((a, b) => (a.sent_at ?? a.collected_at).localeCompare(b.sent_at ?? b.collected_at) || a.id - b.id);
+    const groupId = rows[0].group_id;
+    if (rows.some(row => row.group_id !== groupId)) throw new Error('OFFER_SCOPE_MISMATCH');
+    if (!rows.some(row => members.has(row.id))) throw new Error('OFFER_SCOPE_MISMATCH');
+    const senders = new Set(rows.map(row => row.sender).filter(Boolean));
+    if (senders.size > 1) throw new Error('OFFER_SENDER_MISMATCH');
+    const times = rows.map(row => Date.parse(row.sent_at ?? row.collected_at));
+    for (let index = 1; index < times.length; index++) {
+      if (times[index] - times[index - 1] > minutes(OFFER_MAX_GAP_MINUTES)) throw new Error('OFFER_NOT_CONSECUTIVE');
+    }
+    if (times.at(-1) - times[0] > minutes(OFFER_MAX_SPAN_MINUTES)) throw new Error('OFFER_NOT_CONSECUTIVE');
+    for (const row of rows) {
+      if (seen.has(row.id)) throw new Error('OFFER_MESSAGE_TWICE');
+      seen.add(row.id);
+      if (members.has(row.id)) {
+        if (results.get(row.id)?.disposition === 'irrelevant') throw new Error('EVIDENCE_DISPOSITION_MISMATCH');
+        if (results.get(row.id)?.disposition === 'needs_image') throw new Error('IMAGE_PENDING_EVIDENCE');
+        used.add(row.id);
+      }
+    }
+    const exclude = (item.exclude_attachment_ids ?? []).map(attachmentId => {
+      const file = db.prepare(`SELECT a.message_id,a.slot FROM attachments a JOIN messages m ON m.id=a.message_id
+        WHERE a.id=? AND a.revision=m.revision`).get(attachmentId);
+      if (!file || !ids.includes(file.message_id)) throw new Error('OFFER_ATTACHMENT_MISMATCH');
+      return { message_id: file.message_id, slot: file.slot };
+    });
+    const hints = (item.hotel_hints ?? []).map(hint => {
+      if (hint.property_id && !db.prepare('SELECT 1 FROM properties WHERE id=?').get(hint.property_id)) throw new Error('PROPERTY_NOT_FOUND');
+      return hint;
+    });
+    return { ...item, groupId, message_ids: rows.map(row => row.id), exclude, hotel_hints: hints };
+  });
+  return { posts: normalized, used };
+}
+
+// ---------- Building a post from the stored messages ----------
+
+function partType(row) {
+  const extension = String(row.name ?? '').toLowerCase().match(/\.([a-z0-9]{2,5})$/u)?.[1];
+  const mime = String(row.mime ?? '').toLowerCase().split(';')[0].trim() || extensionTypes[extension] || '';
+  const image = row.kind === 'image' || mime.startsWith('image/');
+  return { mime, image, spreadsheet: spreadsheetTypes.has(mime) || ['xlsx', 'xls', 'csv', 'ods'].includes(extension) };
+}
+
+function buildPost(db, selection) {
+  const rows = selection.message_ids.map(messageId => db.prepare(`SELECT id,group_id,sender,sent_at,collected_at,recalled,revision,body,
+    source_key FROM messages WHERE id=?`).get(messageId)).filter(Boolean);
+  rows.sort((a, b) => (a.sent_at ?? a.collected_at).localeCompare(b.sent_at ?? b.collected_at) || a.id - b.id);
+  const excluded = new Set((selection.exclude ?? []).map(item => item.message_id + ':' + item.slot));
+  const parts = [];
+  const texts = [];
+  const extra = [];
+  let spreadsheet = false;
+  for (const row of rows) {
+    const body = String(row.body ?? '').replace(/\r\n?/gu, '\n');
+    if (body.trim()) {
+      texts.push(body);
+      parts.push({ message_id: row.id, revision: row.revision, attachment_id: null, kind: 'text', status: 'ok' });
+    }
+    const files = db.prepare('SELECT * FROM attachments WHERE message_id=? AND revision=? ORDER BY slot').all(row.id, row.revision);
+    for (const file of files) {
+      if (excluded.has(row.id + ':' + file.slot)) continue;
+      const type = partType(file);
+      if (type.spreadsheet) spreadsheet = true;
+      const allowed = type.image ? imageTypes.has(type.mime) && (file.bytes ?? 0) <= OFFER_IMAGE_MAX
+        : fileTypes.has(type.mime) && (file.bytes ?? 0) <= OFFER_FILE_MAX;
+      const stored = file.download_status === 'stored' && /^[0-9a-f]{64}$/u.test(file.sha256 ?? '');
+      parts.push({ message_id: row.id, revision: row.revision, attachment_id: file.id, kind: type.image ? 'image' : 'file',
+        sha256: file.sha256 ?? null, mime: type.mime || null, name: file.name ?? null, bytes: file.bytes ?? null,
+        status: !stored ? 'missing' : allowed && !type.spreadsheet ? 'ok' : 'not_allowed' });
+      extra.push(file.name ?? '', file.ocr_text ?? '');
+    }
+  }
+  const text = texts.join('\n');
+  const media = parts.filter(part => part.kind !== 'text' && part.status === 'ok');
+  return {
+    rows, parts, text, spreadsheet,
+    recalled: rows.length !== selection.message_ids.length || rows.some(row => row.recalled),
+    signal: taSignal([text, ...extra].join('\n')),
+    content_sha256: sha256(text + '\n' + media.map(part => part.sha256).join('\n')),
+    sender: rows.find(row => row.sender)?.sender ?? null,
+    sent_at: rows[0]?.sent_at ?? rows[0]?.collected_at ?? null,
+  };
+}
+
+// Decides the state of one post from its gates. Terminal and operator states are kept.
+function decide(db, post, built, time) {
+  const published = post.published_version !== null && post.published_version !== undefined;
+  if (post.state === 'retracted' || post.state === 'retracting') return { state: post.state };
+  if (built.recalled) {
+    return published ? { state: 'retracting', retract_reason: 'RECALLED' }
+      : { state: 'retracted', retract_reason: 'RECALLED', retracted_at: time };
+  }
+  if (post.state === 'stopped' && !post.forced_at) return { state: 'stopped' };
+  const settings = offerPublishSetting(db, post.group_id);
+  const media = built.parts.filter(part => part.kind !== 'text');
+  const okMedia = media.filter(part => part.status === 'ok');
+  const missing = media.filter(part => part.status === 'missing').length;
+  const notAllowed = media.filter(part => part.status === 'not_allowed').length;
+  const expiresOn = post.booking_to ?? (built.sent_at ? localDate(new Date(Date.parse(built.sent_at) + OFFER_EXPIRE_DAYS * 86_400_000)) : null);
+  let block = null;
+  if (!built.text.trim() && !okMedia.length) block = 'EMPTY';
+  else if (built.text.length > OFFER_TEXT_MAX) block = 'TEXT_TOO_LONG';
+  else if (okMedia.length > OFFER_MEDIA_MAX) block = 'TOO_MANY_MEDIA';
+  else if (!post.forced_at) {
+    if (post.ai_label !== 'offer_post') block = 'NOT_OFFER:' + post.ai_label;
+    else if (post.ai_confidence < OFFER_MIN_CONFIDENCE) block = 'LOW_CONFIDENCE';
+    else if (built.signal) block = 'TA_SIGNAL:' + built.signal;
+    else if (built.spreadsheet) block = 'RATE_SHEET_FILE';
+    else if (!settings.enabled || !settings.enabled_at || (built.sent_at && built.sent_at < settings.enabled_at)) block = 'NOT_ENABLED';
+    else if (!published && expiresOn && expiresOn < localDate(new Date(time))) block = 'EXPIRED';
+  }
+  if (block) {
+    // Something published that now reads as an agent rate (after an edit) is taken down; other reasons leave it up.
+    if (published && /^(NOT_OFFER|LOW_CONFIDENCE|TA_SIGNAL|RATE_SHEET_FILE)/u.test(block)) {
+      return { state: 'retracting', retract_reason: 'BLOCKED_AFTER_EDIT', block_reason: block };
+    }
+    if (published) return { state: 'published', block_reason: null };
+    return { state: 'blocked', block_reason: block };
+  }
+  if (missing && Date.parse(time) - Date.parse(post.created_at) < OFFER_INCOMPLETE_HOURS * 3_600_000) {
+    return { state: 'incomplete', block_reason: null, missing_parts: missing + notAllowed };
+  }
+  return { state: 'ready', block_reason: null, missing_parts: missing + notAllowed };
+}
+
+function writeParts(db, postId, parts) {
+  const previous = new Map(db.prepare('SELECT sha256,dimo_media_id FROM offer_post_parts WHERE post_id=? AND dimo_media_id IS NOT NULL')
+    .all(postId).map(row => [row.sha256, row.dimo_media_id]));
+  db.prepare('DELETE FROM offer_post_parts WHERE post_id=?').run(postId);
+  const insert = db.prepare(`INSERT INTO offer_post_parts(post_id,seq,message_id,revision,attachment_id,kind,sha256,mime,name,bytes,status,dimo_media_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+  parts.forEach((part, index) => insert.run(postId, index + 1, part.message_id, part.revision, part.attachment_id, part.kind,
+    part.sha256 ?? null, part.mime ?? null, part.name ?? null, part.bytes ?? null, part.status,
+    part.sha256 ? previous.get(part.sha256) ?? null : null));
+}
+
+// Rebuilds one post from the current messages (edits, recalls, late downloads) and moves it to its next state.
+function settlePost(db, post, time) {
+  const selection = parse(post.selection);
+  const built = buildPost(db, selection);
+  const changed = built.content_sha256 !== post.content_sha256;
+  const published = post.published_version !== null && post.published_version !== undefined;
+  const version = changed && published && post.version === post.published_version ? post.version + 1 : post.version;
+  // DIMO refused this content (too large, wrong type...) or a file could not be read here: it waits for an edit or the operator, never a blind retry.
+  const dimoRefused = post.state === 'blocked' && /^(DIMO|LOCAL):/u.test(post.block_reason ?? '') && !post.forced_at && !changed && !built.recalled;
+  const next = dimoRefused ? { state: 'blocked' } : decide(db, { ...post, version }, built, time);
+  let state = next.state;
+  // Ready with nothing new for DIMO: it is already there.
+  if (state === 'ready' && published && version === post.published_version) state = 'published';
+  const becameReady = state === 'ready' && (post.state !== 'ready' || changed);
+  const publishAfter = becameReady ? (post.forced_at && !changed && post.state !== 'ready' ? time : later(time, minutes(OFFER_HOLD_MINUTES)))
+    : post.publish_after;
+  db.prepare(`UPDATE offer_posts SET text_verbatim=?,content_sha256=?,sender=?,state=?,block_reason=?,missing_parts=?,version=?,
+    publish_after=?,retract_reason=COALESCE(?,retract_reason),retracted_at=COALESCE(?,retracted_at),updated_at=? WHERE id=?`).run(
+    built.text, built.content_sha256, built.sender ?? post.sender, state,
+    Object.hasOwn(next, 'block_reason') ? next.block_reason : post.block_reason, next.missing_parts ?? post.missing_parts, version,
+    state === 'ready' ? publishAfter : null, next.retract_reason ?? null, next.retracted_at ?? null,
+    changed || state !== post.state ? time : post.updated_at, post.id);
+  if (changed || !db.prepare('SELECT 1 FROM offer_post_parts WHERE post_id=?').get(post.id)) writeParts(db, post.id, built.parts);
+  return { id: post.id, state, changed };
+}
+
+// Saves the posts of one completed batch (inside completeBatch's transaction). A post sharing a message with an existing
+// one extends it, so an album that arrives in the next batch joins the text it belongs to.
+export function saveOfferPosts(db, posts, { runId = null, engine = null, time = now() } = {}) {
+  if (!posts?.length || !hasTable(db, 'offer_posts')) return { saved: 0 };
+  let saved = 0;
+  for (const item of posts) {
+    const existing = db.prepare(`SELECT DISTINCT p.* FROM offer_posts p JOIN offer_post_parts x ON x.post_id=p.id
+      WHERE x.message_id IN (${item.message_ids.map(() => '?').join(',')}) AND p.state<>'retracted' ORDER BY p.id LIMIT 1`).get(...item.message_ids);
+    const fields = [item.label, item.confidence, item.reason, engine, json(item.hotel_hints ?? []), item.booking_to ?? null, item.stay_to ?? null];
+    let post;
+    if (existing) {
+      const previous = parse(existing.selection);
+      const selection = {
+        message_ids: [...new Set([...previous.message_ids, ...item.message_ids])],
+        exclude: [...new Map([...(previous.exclude ?? []), ...item.exclude].map(entry => [entry.message_id + ':' + entry.slot, entry])).values()],
+      };
+      db.prepare(`UPDATE offer_posts SET selection=?,ai_label=?,ai_confidence=?,ai_reason=?,ai_engine=?,hotel_hints=?,booking_to=?,stay_to=?,
+        run_id=?,updated_at=? WHERE id=?`).run(json(selection), ...fields, runId, time, existing.id);
+      post = db.prepare('SELECT * FROM offer_posts WHERE id=?').get(existing.id);
+    } else {
+      const selection = { message_ids: item.message_ids, exclude: item.exclude };
+      const built = buildPost(db, selection);
+      const first = built.rows[0];
+      const key = sha256(first.group_id + '\n' + first.source_key).slice(0, 32);
+      const info = db.prepare(`INSERT INTO offer_posts(group_id,post_key,sender,first_message_id,sent_at,selection,text_verbatim,content_sha256,
+        state,ai_label,ai_confidence,ai_reason,ai_engine,hotel_hints,booking_to,stay_to,run_id,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,'', 'incomplete',?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(post_key) DO NOTHING`).run(first.group_id, key, built.sender, first.id, built.sent_at, json(selection), '',
+        ...fields, runId, time, time);
+      if (!info.changes) continue;
+      post = db.prepare('SELECT * FROM offer_posts WHERE id=?').get(info.lastInsertRowid);
+    }
+    settlePost(db, post, time);
+    saved++;
+  }
+  return { saved };
+}
+
+// Re-reads every open post: edits, recalls, attachments downloaded later, the conversation switch and expiry.
+export function refreshOfferPosts(db, { time = now() } = {}) {
+  if (!hasTable(db, 'offer_posts')) return { checked: 0 };
+  return transaction(db, () => {
+    const rows = db.prepare("SELECT * FROM offer_posts WHERE state NOT IN ('retracted') ORDER BY id").all();
+    for (const post of rows) settlePost(db, post, time);
+    return { checked: rows.length };
+  });
+}
+
+// ---------- Operator actions ----------
+
+export function offerPostAction(db, { id: postId, action }, { time = now() } = {}) {
+  z.enum(['stop', 'publish', 'retract']).parse(action);
+  return transaction(db, () => {
+    const post = db.prepare('SELECT * FROM offer_posts WHERE id=?').get(postId);
+    if (!post) throw new Error('OFFER_POST_NOT_FOUND');
+    const published = post.published_version !== null;
+    if (action === 'stop') {
+      if (!['ready', 'incomplete', 'blocked'].includes(post.state)) throw new Error('OFFER_POST_NOT_STOPPABLE');
+      db.prepare("UPDATE offer_posts SET state='stopped',forced_at=NULL,publish_after=NULL,updated_at=? WHERE id=?").run(time, post.id);
+    } else if (action === 'publish') {
+      if (!['blocked', 'stopped', 'incomplete'].includes(post.state)) throw new Error('OFFER_POST_NOT_PUBLISHABLE');
+      db.prepare("UPDATE offer_posts SET forced_at=?,state='blocked',updated_at=? WHERE id=?").run(time, time, post.id);
+      settlePost(db, { ...db.prepare('SELECT * FROM offer_posts WHERE id=?').get(post.id) }, time);
+    } else {
+      if (post.state === 'retracted' || post.state === 'retracting') throw new Error('OFFER_POST_ALREADY_RETRACTED');
+      if (published) db.prepare("UPDATE offer_posts SET state='retracting',retract_reason='OPERATOR',updated_at=? WHERE id=?").run(time, post.id);
+      else db.prepare("UPDATE offer_posts SET state='retracted',retract_reason='OPERATOR',retracted_at=?,publish_after=NULL,updated_at=? WHERE id=?")
+        .run(time, time, post.id);
+    }
+    return offerPost(db, post.id);
+  });
+}
+
+export function setOfferPublishingPaused(db, paused) {
+  setSetting(db, 'offer_publish_paused', Boolean(paused));
+  return { paused: Boolean(paused) };
+}
+
+// ---------- Reading ----------
+
+const externalId = post => 'zlpost:' + post.post_key.slice(0, 24);
+
+export function offerPost(db, postId) {
+  const post = db.prepare(`SELECT p.*,g.name AS group_name,CASE WHEN json_extract(g.metadata,'$.kind')='contact' THEN 'contact' ELSE 'group' END AS conversation
+    FROM offer_posts p JOIN groups g ON g.id=p.group_id WHERE p.id=?`).get(postId);
+  if (!post) return null;
+  const parts = db.prepare('SELECT seq,message_id,attachment_id,kind,sha256,mime,name,bytes,status,dimo_media_id FROM offer_post_parts WHERE post_id=? ORDER BY seq')
+    .all(post.id);
+  const { selection, ...rest } = post;
+  return { ...rest, external_id: externalId(post), hotel_hints: parse(post.hotel_hints ?? '[]'), parts,
+    publish_setting: offerPublishSetting(db, post.group_id) };
+}
+
+export function listOfferPosts(db, { state = null, groupId = null, limit = 50, after = 0 } = {}) {
+  if (!hasTable(db, 'offer_posts')) return { available: false, posts: [], paused: false };
+  const rows = db.prepare(`SELECT id FROM offer_posts WHERE (? IS NULL OR state=?) AND (? IS NULL OR group_id=?) AND id>?
+    ORDER BY sent_at DESC,id DESC LIMIT ?`).all(state, state, groupId, groupId, after, Math.min(limit, 200));
+  const counts = Object.fromEntries(db.prepare('SELECT state,COUNT(*) n FROM offer_posts GROUP BY state').all().map(row => [row.state, row.n]));
+  return { available: true, paused: setting(db, 'offer_publish_paused', false) === true, counts,
+    posts: rows.map(row => offerPost(db, row.id)) };
+}
+
+// ---------- DIMO ----------
+
+const stopRun = new Set(['SCOPE_MISSING', 'INTEGRATIONS_DISABLED', 'INVALID_API_KEY', 'API_KEY_EXPIRED', 'API_KEY_REVOKED', 'RATE_LIMITED',
+  'DIMO_NETWORK_ERROR', 'DIMO_TIMEOUT']);
+
+function payloadFor(db, post, parts, mediaIds) {
+  const settings = offerPublishSetting(db, post.group_id);
+  const keys = parse(post.selection).message_ids.map(messageId => db.prepare('SELECT source_key FROM messages WHERE id=?').get(messageId)?.source_key)
+    .filter(Boolean).map(key => key.slice(0, 200));
+  const hotelRefs = parse(post.hotel_hints ?? '[]').filter(hint => hint.property_id).map(hint =>
+    db.prepare('SELECT property_key FROM properties WHERE id=?').get(hint.property_id)?.property_key).filter(Boolean).map(propertyRef);
+  const expiresOn = post.booking_to ?? localDate(new Date(Date.parse(post.sent_at) + OFFER_EXPIRE_DAYS * 86_400_000));
+  return {
+    version: post.version,
+    content_sha256: post.content_sha256,
+    text: post.text_verbatim,
+    sent_at: post.sent_at,
+    source: {
+      channel: 'zalo',
+      conversation: post.conversation,
+      label: (settings.label ?? post.group_name ?? '').slice(0, 200),
+      ...(settings.show_sender && post.sender ? { sender_name: post.sender.slice(0, 200) } : {}),
+      message_keys: keys,
+    },
+    media: parts.filter(part => part.kind !== 'text' && part.status === 'ok').map((part, index) => ({
+      media_id: mediaIds.get(part.seq), kind: part.kind, order: index + 1, ...(part.kind === 'file' && part.name ? { filename: part.name.slice(0, 260) } : {}),
+    })),
+    missing_parts: post.missing_parts,
+    hotel_refs: [...new Set(hotelRefs)],
+    booking_to: post.booking_to ?? null,
+    stay_to: post.stay_to ?? null,
+    expires_on: expiresOn,
+  };
+}
+
+function saveResult(db, postId, fields, time) {
+  const keys = Object.keys(fields);
+  db.prepare('UPDATE offer_posts SET ' + keys.map(key => key + '=?').join(',') + ',updated_at=? WHERE id=?')
+    .run(...keys.map(key => fields[key]), time, postId);
+}
+
+// Sends what is due: retractions first, then posts whose hold has passed (media first, then the post). Stops at the
+// first answer that concerns the whole connection (scope, key, rate limit, network) so nothing is hammered.
+export async function publishOfferPosts(db, dirs, { client, time = now(), signal, limit = 20 } = {}) {
+  if (!hasTable(db, 'offer_posts')) return { available: false };
+  const outcome = { published: [], retracted: [], failed: [], stopped: null };
+  if (setting(db, 'offer_publish_paused', false) === true) return { ...outcome, stopped: 'PAUSED' };
+  const scopes = setting(db, 'dimo_connection', null)?.scopes ?? [];
+  if (!scopes.includes(OFFER_SCOPE)) return { ...outcome, stopped: 'SCOPE_MISSING' };
+  refreshOfferPosts(db, { time });
+
+  for (const post of db.prepare("SELECT * FROM offer_posts WHERE state='retracting' ORDER BY id LIMIT ?").all(limit)) {
+    if (outcome.stopped) break;
+    try {
+      await client.deleteOfferPost(externalId(post), post.retract_reason ?? 'OPERATOR', { signal });
+      saveResult(db, post.id, { state: 'retracted', retracted_at: time, dimo_state: 'RETRACTED', error_code: null, message: null }, time);
+      outcome.retracted.push(post.id);
+      offerLog(dirs, { action: 'retract', post: post.id, reason: post.retract_reason });
+    } catch (error) {
+      if (error.status === 404 || error.code === 'OFFER_POST_NOT_FOUND') {
+        saveResult(db, post.id, { state: 'retracted', retracted_at: time, dimo_state: 'RETRACTED', error_code: null }, time);
+        outcome.retracted.push(post.id);
+        continue;
+      }
+      saveResult(db, post.id, { error_code: error.code ?? 'DIMO_ERROR', message: error.dimoMessage ?? null }, time);
+      outcome.failed.push({ id: post.id, code: error.code ?? 'DIMO_ERROR' });
+      if (stopRun.has(error.code) || !error.status || error.status >= 500) outcome.stopped = error.code ?? 'DIMO_ERROR';
+    }
+  }
+
+  const due = db.prepare("SELECT p.*,g.name AS group_name,CASE WHEN json_extract(g.metadata,'$.kind')='contact' THEN 'contact' ELSE 'group' END AS conversation FROM offer_posts p JOIN groups g ON g.id=p.group_id WHERE p.state='ready' AND p.publish_after<=? ORDER BY p.publish_after,p.id LIMIT ?")
+    .all(time, limit);
+  for (const post of due) {
+    if (outcome.stopped) break;
+    if (post.dimo_state === 'HIDDEN_BY_DIMO') {
+      saveResult(db, post.id, { state: 'published', published_version: post.version }, time);
+      continue;
+    }
+    const parts = db.prepare('SELECT * FROM offer_post_parts WHERE post_id=? ORDER BY seq').all(post.id);
+    const mediaIds = new Map();
+    // One upload per distinct file: the same picture sent twice in a post reuses its media id.
+    const bySha = new Map(parts.filter(item => item.dimo_media_id).map(item => [item.sha256, item.dimo_media_id]));
+    try {
+      for (const part of parts.filter(item => item.kind !== 'text' && item.status === 'ok')) {
+        if (bySha.has(part.sha256)) { mediaIds.set(part.seq, bySha.get(part.sha256)); continue; }
+        let bytes;
+        // A file this store cannot hand out (paused group, over the local size limit, damaged) blocks this post only.
+        try { ({ bytes } = loadAttachment(db, dirs, part.attachment_id)); }
+        catch (error) { throw Object.assign(new Error(error.message), { code: error.message, status: 400, local: true }); }
+        const answer = await client.uploadOfferMedia({ bytes, mime: part.mime, filename: part.name || ('media-' + part.seq + '.' +
+          (imageTypes.get(part.mime) ?? fileTypes.get(part.mime) ?? 'bin')), sha256: part.sha256 }, { signal });
+        if (!answer?.media_id) throw Object.assign(new Error('MEDIA_NOT_STORED'), { code: 'MEDIA_NOT_STORED', status: 502 });
+        db.prepare('UPDATE offer_post_parts SET dimo_media_id=? WHERE post_id=? AND sha256=?').run(answer.media_id, post.id, part.sha256);
+        mediaIds.set(part.seq, answer.media_id);
+        bySha.set(part.sha256, answer.media_id);
+      }
+      const answer = await client.putOfferPost(externalId(post), payloadFor(db, post, parts, mediaIds), { signal });
+      saveResult(db, post.id, { state: 'published', published_version: post.version, dimo_post_id: answer?.post_id ?? post.dimo_post_id,
+        dimo_state: answer?.state ?? 'VISIBLE', published_at: post.published_at ?? time, error_code: null,
+        message: answer?.result === 'MERGED_SOURCE' ? 'DIMO gộp vào bài cùng nội dung đã có.' : null }, time);
+      outcome.published.push({ id: post.id, version: post.version, result: answer?.result ?? 'CREATED' });
+      offerLog(dirs, { action: 'publish', post: post.id, version: post.version, result: answer?.result ?? null, media: mediaIds.size });
+    } catch (error) {
+      const code = error.code ?? 'DIMO_ERROR';
+      offerLog(dirs, { action: 'publish', post: post.id, version: post.version, error: code });
+      if (code === 'HIDDEN_BY_DIMO') {
+        saveResult(db, post.id, { state: 'published', published_version: post.version, dimo_state: 'HIDDEN_BY_DIMO', error_code: null }, time);
+        continue;
+      }
+      if (code === 'MEDIA_NOT_FOUND') db.prepare('UPDATE offer_post_parts SET dimo_media_id=NULL WHERE post_id=?').run(post.id);
+      outcome.failed.push({ id: post.id, code });
+      if (stopRun.has(code) || !error.status || error.status >= 500 || code === 'MEDIA_NOT_FOUND') {
+        saveResult(db, post.id, { error_code: code, message: error.dimoMessage ?? null }, time);
+        outcome.stopped = code;
+      } else {
+        // An answer about this post only (too large, wrong type, version conflict...): it waits for the operator.
+        saveResult(db, post.id, { state: 'blocked', block_reason: (error.local ? 'LOCAL:' : 'DIMO:') + code, error_code: code, message: error.dimoMessage ?? null,
+          publish_after: null, forced_at: null }, time);
+      }
+    }
+  }
+  return outcome;
+}
+
+// DIMO's view of the posts this key published: shown, hidden by an admin, expired or retracted.
+export async function refreshOfferPostStatuses(db, { client, signal } = {}) {
+  if (!hasTable(db, 'offer_posts')) return { updated: 0 };
+  const since = setting(db, 'dimo_offer_posts_cursor', null);
+  const data = await client.listOfferPosts({ updated_since: since }, { signal });
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const time = now();
+  transaction(db, () => {
+    for (const item of items) {
+      if (!item?.external_id?.startsWith('zlpost:')) continue;
+      db.prepare(`UPDATE offer_posts SET dimo_state=?,hidden_reason=?,updated_at=? WHERE substr(post_key,1,24)=?`)
+        .run(item.state ?? null, item.hidden_reason ?? null, time, item.external_id.slice(7));
+    }
+    if (data?.server_time) setSetting(db, 'dimo_offer_posts_cursor', data.server_time);
+  });
+  return { updated: items.length };
+}

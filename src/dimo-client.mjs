@@ -177,5 +177,20 @@ export function createDimoClient({
       }
       return request('POST', '/hotels/' + encodeURIComponent(hotelId) + '/room-photos', { ...options, form, photo: true });
     },
+    // Verbatim offer posts. Same retry rules as photos: a network failure is retried with the same body, 429 waits for
+    // exactly Retry-After, every other answer is final.
+    uploadOfferMedia: ({ bytes, mime, filename, sha256 }, options) => {
+      const form = new FormData();
+      form.append('file', new Blob([bytes], { type: mime || 'application/octet-stream' }), filename);
+      form.append('sha256', sha256);
+      form.append('filename', filename);
+      return request('POST', '/offer-posts/media', { ...options, form, photo: true });
+    },
+    putOfferPost: (externalId, body, options) =>
+      request('PUT', '/offer-posts/' + encodeURIComponent(externalId), { ...options, body, photo: true }),
+    deleteOfferPost: (externalId, reason, options) =>
+      request('DELETE', '/offer-posts/' + encodeURIComponent(externalId), { ...options, query: { reason }, photo: true }),
+    listOfferPosts: ({ updated_since = null } = {}, options) =>
+      request('GET', '/offer-posts', { ...options, query: { updated_since } }),
   };
 }
