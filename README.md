@@ -18,7 +18,7 @@ cd zl-dimo
 npm ci --ignore-scripts --no-fund
 ```
 
-- **Zalo**. Chạy `node src/cli.mjs login --live --confirmed`, quét QR trong Chrome riêng rồi đóng cửa sổ. Thêm từng nhóm bạn đồng ý cho hệ thống đọc bằng `node src/cli.mjs groups enroll --live --name "Tên nhóm của bạn" --confirmed --approve-read`. Bước này thiết lập tài khoản Zalo và cấu hình Collector cho kho mới. Để bật quét nền, làm theo hướng dẫn live cho [Windows và macOS](docs/CROSS_PLATFORM.md).
+- **Zalo**. Chạy `node src/cli.mjs login --live --confirmed`, quét QR trong Chrome riêng rồi đóng cửa sổ. Thêm từng nhóm bạn đồng ý cho hệ thống đọc bằng `node src/cli.mjs groups enroll --live --name "Tên nhóm của bạn" --confirmed --approve-read`. Bước này thiết lập tài khoản Zalo và cấu hình Collector cho kho mới. Để bật quét nền, làm theo hướng dẫn live cho [Windows và macOS](docs/CROSS_PLATFORM.md). Trên macOS, dashboard giữ Chrome DIMO nên thêm nhóm bằng **Quét nhóm** ngay trong dashboard. Lệnh `groups enroll` chỉ chạy được khi dashboard đã đóng.
 - **Gmail**. Chạy `node src/cli.mjs mail account --live --account you@example.com --confirmed` với địa chỉ của bạn. Chạy `node src/cli.mjs mail open --live` và tự đăng nhập trong Chrome riêng. Đóng cửa sổ Gmail DIMO, rồi xác minh bằng `node src/cli.mjs mail check --live`.
 - **Dashboard**. Chạy `node src/cli.mjs dashboard --live` và mở liên kết cục bộ được in trong Terminal. Giữ cửa sổ Terminal mở khi dùng dashboard.
 
@@ -80,6 +80,16 @@ Nội dung các bước nằm trong `frontend/tours.mjs`. Để thêm bước, g
 
 Tại **Thao tác**, **Quét nhóm** đọc danh sách hội thoại và mở hộp chọn nhóm mới. **Quét tin tất cả** đọc lịch sử Zalo Web còn mở được của các nhóm đang theo dõi và đã được duyệt. **Quét tin nhóm đã lưu** tiếp tục từ checkpoint. Các nút cần Collector đang chạy. Tiến độ và lỗi hiển thị trên trang. Khi quyền phân tích nhóm đủ, lượt quét tin có thể chạy Codex CLI cục bộ qua MCP sau khi lưu dữ liệu.
 
+**Trên macOS**, dashboard, Zalo Web và Gmail dùng chung một Chrome DIMO. Vì hồ sơ Chrome đó chỉ mở được một lần, chính dashboard chạy các lượt quét Zalo trên **một tab Zalo duy nhất**. Đó cũng là tab dùng để đăng nhập và để Kiểm tra hệ thống xác minh phiên.
+- Các nút quét chạy khi dashboard đang mở, kể cả khi quét nền định kỳ đang tắt. Trạng thái quét hiện **Quét khi bấm nút**.
+- Quét nền định kỳ chạy sau khi bật bằng `node src/cli.mjs enable --live`, và cũng chỉ chạy khi dashboard đang mở. Không cần LaunchAgent. Tác vụ nền cũ nếu còn sẽ tự thoát, không mở Chrome thứ hai.
+- Tab Zalo mở phía sau để không che dashboard. Đừng mở thêm tab Zalo Web khác trong Chrome DIMO.
+- Nếu thoát Chrome DIMO, lượt quét dừng và chờ. DIMO không tự mở lại Chrome; bấm shortcut **Dimo Travel** để mở lại.
+- Nếu dashboard bị tắt đột ngột, lần bấm shortcut sau chờ Chrome DIMO cũ đóng hẳn tối đa 20 giây rồi để Chrome mở lại hồ sơ. Nếu vẫn có tiến trình có thể giữ hồ sơ, DIMO báo `BROWSER_PROFILE_IN_USE`. Thoát hẳn Chrome DIMO (Cmd+Q) rồi bấm lại.
+- Nếu Chrome DIMO khởi động quá 45 giây, DIMO thử lại một lần với GPU tắt (gặp ở máy Mac ảo không tăng tốc đồ họa). Nếu vẫn không mở được, Kiểm tra hệ thống báo `BROWSER_LAUNCH_TIMEOUT`; trong 3 phút sau đó các bước chạy ngầm báo ngay lỗi này thay vì chờ, còn bấm shortcut thì luôn thử lại.
+- Trên Mac chip Apple, shortcut là một script nên macOS có thể mở nó qua Rosetta. Khi đó Chrome cũng chạy bản Intel và mất hàng phút để nạp. Shortcut mới khai báo chạy arm64, còn dashboard luôn được khởi chạy bằng `arch -arm64`, nên Chrome chạy bản gốc kể cả với shortcut cũ. Nên tạo lại shortcut bằng `DIMO_LIVE=1 bash deploy/macos/create-shortcut.sh` sau khi cập nhật.
+- Khi shortcut không mở được, hộp báo lỗi không chặn lần bấm tiếp theo. Shortcut tạo trước bản này cần tạo lại bằng `DIMO_LIVE=1 bash deploy/macos/create-shortcut.sh` để có thay đổi đó.
+
 **Quét người** nằm cạnh Quét nhóm. Nút này chỉ đọc danh sách hội thoại để tìm các cuộc trò chuyện 1–1, không mở hay đọc tin nhắn, rồi mở hộp chọn. Tick người cần theo dõi và bấm **Thêm vào theo dõi**.
 - DIMO phân biệt người theo ID hội thoại của Zalo. Hai người trùng tên vẫn là hai dòng (hộp chọn ghi thêm 4 số cuối của mã). Người đổi tên vẫn là cùng một dòng và tên được cập nhật ở lần Quét người sau.
 - Hội thoại của chính tài khoản (Cloud của tôi) và các dòng nhóm không được đưa vào danh sách.
@@ -140,6 +150,12 @@ Mở [workflow nghiệm thu macOS](https://github.com/EXHung/zl-dimo/actions/wor
 - `vision-flow` chế độ Codex, gồm phân tích chạy từ một LaunchAgent tạm và đối chiếu giá Codex đọc được với giá chỉ có trong ảnh mẫu.
 
 Phần có AI cần secret `OPENAI_API_KEY` trong [Actions secrets](https://github.com/EXHung/zl-dimo/settings/secrets/actions). Trên runner, Codex CLI đăng nhập bằng khóa API này; trên máy người dùng, Codex CLI dùng phiên đăng nhập sẵn có. Workflow không cài agy.
+
+### Kết nối Google Drive cho ảnh hạng phòng
+
+Trong kho thật, mở **Thao tác → Google Drive** và bấm **Kết nối Google Drive**. Phiên này dùng chung cho tất cả khách sạn trong kho. Với mỗi khách sạn, chỉ cần lưu link album mà tài khoản Google đã chọn có quyền xem. Lần đầu, dùng cấu hình **Desktop app** từ dự án Google Cloud đã bật Drive API. Nếu ứng dụng OAuth đang ở chế độ Testing, tài khoản Google cần có trong danh sách người dùng thử.
+
+Chọn tài khoản có quyền xem album trong trình duyệt, đồng ý cấp quyền đọc, rồi quay lại dashboard. Dashboard báo kết nối thành công sau khi xác minh với Drive API. Có thể dùng **Kết nối lại Google Drive** để đổi tài khoản và **Đổi cấu hình OAuth** để thay Client ID hoặc Client secret.
 
 ## Cài đặt và vận hành
 
