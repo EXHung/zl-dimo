@@ -151,6 +151,12 @@ Mở [workflow nghiệm thu macOS](https://github.com/EXHung/zl-dimo/actions/wor
 
 Phần có AI cần secret `OPENAI_API_KEY` trong [Actions secrets](https://github.com/EXHung/zl-dimo/settings/secrets/actions). Trên runner, Codex CLI đăng nhập bằng khóa API này; trên máy người dùng, Codex CLI dùng phiên đăng nhập sẵn có. Workflow không cài agy.
 
+### Kết nối Google Drive cho ảnh hạng phòng
+
+Trong kho thật, mở **Thao tác → Google Drive** và bấm **Kết nối Google Drive**. Phiên này dùng chung cho tất cả khách sạn trong kho. Với mỗi khách sạn, chỉ cần lưu link album mà tài khoản Google đã chọn có quyền xem. Lần đầu, dùng cấu hình **Desktop app** từ dự án Google Cloud đã bật Drive API. Nếu ứng dụng OAuth đang ở chế độ Testing, tài khoản Google cần có trong danh sách người dùng thử.
+
+Chọn tài khoản có quyền xem album trong trình duyệt, đồng ý cấp quyền đọc, rồi quay lại dashboard. Dashboard báo kết nối thành công sau khi xác minh với Drive API. Có thể dùng **Kết nối lại Google Drive** để đổi tài khoản và **Đổi cấu hình OAuth** để thay Client ID hoặc Client secret.
+
 ## Cài đặt và vận hành
 
 - [Windows và macOS](docs/CROSS_PLATFORM.md)

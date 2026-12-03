@@ -32,7 +32,7 @@ import { confirmPropertyLocation } from './property-maps.mjs';
 import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, rejectPropertyContract } from './property-contracts.mjs';
 import { createDimoClient, DimoApiError } from './dimo-client.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
-import { createDriveClient, driveTokenProvider } from './gdrive.mjs';
+import { createDriveClient, DriveError, driveSignIn, driveTokenProvider } from './gdrive.mjs';
 import { createImageWorker } from './photo-images.mjs';
 import { codexRoomClassifier } from './room-photo-ai.mjs';
 import { editRoomPhotoPlan, photoThumb, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
@@ -190,7 +190,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
   visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null,
   sharedChrome = null, zaloScanOptions = {}, dimoSecretStore = null, dimoClientFactory = createDimoClient,
-  driveFactory = null, imageWorkerFactory = null, roomClassifierFactory = null } = {}) {
+  driveFactory = null, driveLogin = null, driveSecretStore = null, imageWorkerFactory = null, roomClassifierFactory = null } = {}) {
   const build = codeStamp();
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
@@ -204,9 +204,15 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   let dimoStartupSynced = false;
   // Room photos: one task at a time (read the Drive album, AI sorting, sending, statuses), followed by the dashboard.
   let photoTask = null;
+  let driveConnecting = false;
+  const driveAbort = new AbortController();
+  const connectDrive = driveLogin ?? (dirs.mode === 'live' ? driveSignIn : null);
+  const driveStore = driveSecretStore ?? createDimoSecretStore(dirs, { purpose: 'gdrive' });
+  const driveClientId = process.env.DIMO_GDRIVE_CLIENT_ID?.trim();
+  const driveClientSecret = process.env.DIMO_GDRIVE_CLIENT_SECRET?.trim();
   const photoFactories = {
     makeDrive: async () => driveFactory ? driveFactory() : createDriveClient({
-      token: driveTokenProvider({ secretStore: createDimoSecretStore(dirs, { purpose: 'gdrive' }) }) }),
+      token: driveTokenProvider({ secretStore: driveStore }) }),
     makeImages: () => imageWorkerFactory ? imageWorkerFactory() : createImageWorker(),
     makeClient: () => dimoClient(db, secretStore, { clientFactory: dimoClientFactory }),
     makeClassifier: () => roomClassifierFactory ? roomClassifierFactory() : codexRoomClassifier(db),
@@ -235,7 +241,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   let analysisTask = null;
   // With the shared Chrome (macOS), this process also runs the Zalo scan; it starts once the server listens.
   let zaloScans = null;
-  const busy = () => !!visionTask || !!analysisTask || !!activeDimoPush || !!(photoTask && !photoTask.finishedAt) || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
+  const busy = () => driveConnecting || !!visionTask || !!analysisTask || !!activeDimoPush || !!(photoTask && !photoTask.finishedAt) || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
   const startAnalysis = () => {
     analysisTask ??= runAnalysisJob(db, dirs, { ...(analysisRunner ? { runAnalyze: analysisRunner } : {}), signal: visionAbort.signal })
       .catch(() => {}).finally(() => { analysisTask = null; });
@@ -354,6 +360,40 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (request.method === 'POST' && url.pathname === '/api/properties/album') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         return send(200, JSON.stringify(setPropertyAlbum(db, await body(request, 16384))));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/drive/status') {
+        return send(200, JSON.stringify(connectDrive ? { configured: Boolean(driveClientId && driveClientSecret),
+          saved: await driveStore.has() } : null));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/drive/connect') {
+        if (request.headers.origin !== origin || !connectDrive) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({ clientId: z.string().trim().max(500).optional(),
+          clientSecret: z.string().trim().max(500).optional() }).parse(await body(request, 4096));
+        if (driveConnecting) return fail(409, 'DRIVE_SIGNIN_BUSY');
+        driveConnecting = true;
+        const cancel = new AbortController();
+        const abortOnClose = () => { if (!response.writableEnded) cancel.abort(); };
+        response.once('close', abortOnClose);
+        const signal = AbortSignal.any([driveAbort.signal, cancel.signal]);
+        try {
+          const override = input.clientId || input.clientSecret;
+          const saved = override ? null : await driveStore.read();
+          const previous = saved ? JSON.parse(saved) : null;
+          const storedConfig = previous?.client_id && previous?.client_secret;
+          const clientId = override ? input.clientId : storedConfig ? previous.client_id : driveClientId;
+          const clientSecret = override ? input.clientSecret : storedConfig ? previous.client_secret : driveClientSecret;
+          if (!clientId || !clientSecret) return fail(400, 'DRIVE_CLIENT_CONFIG_REQUIRED');
+          const login = await connectDrive({ clientId, clientSecret, signal, verifyDrive: true });
+          signal.throwIfAborted();
+          await driveStore.save(login);
+          return send(200, JSON.stringify({ connected: true }));
+        } catch (error) {
+          if (signal.aborted || response.destroyed) return;
+          return fail(400, error instanceof DriveError ? error.code : 'DRIVE_SIGNIN_FAILED');
+        } finally {
+          driveConnecting = false;
+          response.off('close', abortOnClose);
+        }
       }
       if (request.method === 'GET' && url.pathname === '/api/room-photos') {
         const propertyId = idSchema.parse(Number(url.searchParams.get('propertyId')));
@@ -651,25 +691,28 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   if (sharedChrome) zaloScans = hostZaloScans(dirs, sharedChrome, zaloScanOptions);
   return {
     url: origin + '/#session=' + token,
-    close: () => new Promise((resolve, reject) => server.close(async error => {
-      if (sessionFile) {
-        try {
-          const saved = JSON.parse(readFileSync(sessionFile, 'utf8'));
-          if (saved.pid === process.pid && saved.token === token) rmSync(sessionFile, { force: true });
-        } catch {}
-      }
-      await gmailScanner.close().catch(() => {});
-      visionAbort.abort();
-      await visionTask?.catch(() => {});
-      await analysisTask?.catch(() => {});
-      zaloScans?.stop();
-      db.close();
-      await workBrowser.close().catch(()=>{});
-      // Closing Chrome also ends a Zalo read in progress, so the scan loop below finishes promptly.
-      await sharedChrome?.close().catch(()=>{});
-      await zaloScans?.done.catch(()=>{});
-      if (error) reject(error);
-      else resolve();
-    })),
+    close: () => new Promise((resolve, reject) => {
+      driveAbort.abort();
+      server.close(async error => {
+        if (sessionFile) {
+          try {
+            const saved = JSON.parse(readFileSync(sessionFile, 'utf8'));
+            if (saved.pid === process.pid && saved.token === token) rmSync(sessionFile, { force: true });
+          } catch {}
+        }
+        await gmailScanner.close().catch(() => {});
+        visionAbort.abort();
+        await visionTask?.catch(() => {});
+        await analysisTask?.catch(() => {});
+        zaloScans?.stop();
+        db.close();
+        await workBrowser.close().catch(()=>{});
+        // Closing Chrome also ends a Zalo read in progress, so the scan loop below finishes promptly.
+        await sharedChrome?.close().catch(()=>{});
+        await zaloScans?.done.catch(()=>{});
+        if (error) reject(error);
+        else resolve();
+      });
+    }),
   };
 }

@@ -80,6 +80,13 @@ export function createDriveClient({ token, fetchImpl = globalThis.fetch, sleep =
 
   // Every image under the folder and its subfolders (at most three levels down), with the names of the folders above.
   async function listImages(folderId, { resourceKey = null, signal } = {}) {
+    // A folder the account cannot see answers the children query with an empty list, not an error: check it first so
+    // a lost share is reported instead of looking like an empty album.
+    const rootKeys = resourceKey ? folderId + '/' + resourceKey : null;
+    const folderInfo = await call(api + '/files/' + encodeURIComponent(folderId) + '?fields=id,mimeType,trashed&supportsAllDrives=true',
+      { signal, resourceKeys: rootKeys });
+    if (folderInfo?.trashed) throw new DriveError('DRIVE_NOT_FOUND', 404);
+    if (folderInfo?.mimeType !== folderMime) throw new DriveError('DRIVE_NOT_FOLDER');
     const images = [];
     const queue = [{ id: folderId, path: [], depth: 0, key: resourceKey }];
     const seen = new Set();
@@ -128,48 +135,69 @@ export function createDriveClient({ token, fetchImpl = globalThis.fetch, sleep =
 // Sign-in for a desktop OAuth client (PKCE, loopback redirect on 127.0.0.1 only). Opens the consent page in the default
 // browser; the operator signs in there. Returns the JSON string to keep in the secret store.
 export async function driveSignIn({ clientId, clientSecret = null, fetchImpl = globalThis.fetch, open = openInBrowser,
-  timeoutMs = 300_000, onUrl = null } = {}) {
+  timeoutMs = 300_000, onUrl = null, signal = null, verifyDrive = false } = {}) {
   if (!clientId) throw new DriveError('DRIVE_CLIENT_ID_REQUIRED');
+  signal?.throwIfAborted();
   const verifier = randomBytes(48).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   const state = randomBytes(16).toString('hex');
   const server = createServer();
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   const redirect = 'http://127.0.0.1:' + server.address().port + '/';
+  let timer;
+  let abort;
   try {
     const code = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new DriveError('DRIVE_SIGNIN_TIMEOUT')), timeoutMs);
+      signal?.throwIfAborted();
+      abort = () => reject(new DriveError('DRIVE_ABORTED'));
+      signal?.addEventListener('abort', abort, { once: true });
+      timer = setTimeout(() => reject(new DriveError('DRIVE_SIGNIN_TIMEOUT')), timeoutMs);
       server.on('request', (request, response) => {
         const url = new URL(request.url, redirect);
         if (url.pathname !== '/') { response.writeHead(404).end(); return; }
-        const ok = url.searchParams.get('state') === state && url.searchParams.get('code');
-        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-          .end(ok ? '<p>Đã kết nối Google Drive (chỉ đọc). Có thể đóng tab này.</p>' : '<p>Chưa kết nối được Google Drive.</p>');
-        clearTimeout(timer);
-        if (ok) resolve(url.searchParams.get('code'));
+        if (url.searchParams.get('state') !== state) { response.writeHead(400).end(); return; }
+        const code = url.searchParams.get('code');
+        response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+          .end(code ? '<p>Quay lại DIMO để xem kết quả kết nối Google Drive.</p>' : '<p>Chưa kết nối được Google Drive.</p>');
+        if (code) resolve(code);
         else reject(new DriveError(url.searchParams.get('error') === 'access_denied' ? 'DRIVE_SIGNIN_DENIED' : 'DRIVE_SIGNIN_FAILED'));
       });
       const consent = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
         client_id: clientId, redirect_uri: redirect, response_type: 'code', scope: DRIVE_SCOPE, access_type: 'offline',
-        prompt: 'consent', state, code_challenge: challenge, code_challenge_method: 'S256' });
+        prompt: 'select_account consent', state, code_challenge: challenge, code_challenge_method: 'S256' });
       onUrl?.(consent);
-      open(consent);
+      Promise.resolve(open(consent)).catch(() => reject(new DriveError('DRIVE_BROWSER_FAILED')));
     });
-    const response = await fetchImpl(tokenUrl, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    const requestSignal = AbortSignal.any([AbortSignal.timeout(15_000), ...(signal ? [signal] : [])]);
+    const response = await fetchImpl(tokenUrl, { method: 'POST', signal: requestSignal, headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: redirect,
         client_id: clientId, ...(clientSecret ? { client_secret: clientSecret } : {}) }) });
     const data = await response.json().catch(() => null);
     if (!response.ok || !data?.refresh_token) throw new DriveError('DRIVE_SIGNIN_FAILED', response.status);
     if (data.scope && !String(data.scope).split(' ').includes(DRIVE_SCOPE)) throw new DriveError('DRIVE_SCOPE_MISSING');
+    if (verifyDrive) {
+      if (!data.access_token) throw new DriveError('DRIVE_AUTH_FAILED');
+      const check = await fetchImpl(api + '/about?fields=user', { signal: requestSignal,
+        headers: { Authorization: 'Bearer ' + data.access_token } });
+      if (!check.ok) throw new DriveError('DRIVE_ACCESS_CHECK_FAILED', check.status);
+      await check.body?.cancel();
+    }
     return JSON.stringify({ client_id: clientId, ...(clientSecret ? { client_secret: clientSecret } : {}), refresh_token: data.refresh_token,
       scope: DRIVE_SCOPE, saved_at: new Date().toISOString() });
   } finally {
+    clearTimeout(timer);
+    if (abort) signal?.removeEventListener('abort', abort);
     server.close();
+    server.closeAllConnections();
   }
 }
 
 function openInBrowser(url) {
   const [command, args] = process.platform === 'win32' ? ['rundll32.exe', ['url.dll,FileProtocolHandler', url]]
     : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
-  try { spawn(command, args, { stdio: 'ignore', detached: true, windowsHide: true }).unref(); } catch {}
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { stdio: 'ignore', detached: true, windowsHide: true });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
 }

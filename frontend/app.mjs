@@ -1,6 +1,6 @@
 import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
-import { albumFieldError, dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, hotelAlbumMarkup,
+import { albumFieldError, dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, driveConnectionMarkup, hotelAlbumMarkup,
   hotelContractsMarkup, hotelMapsMarkup, hotelRatesMarkup, roomPhotoErrors, roomPhotosMarkup } from './dimo-ui.mjs';
 
 const byId = id => document.getElementById(id);
@@ -1647,6 +1647,7 @@ function pageMarkup(result) {
     }) + '</div>';
     return '<div class="stack">' + dailyNoticePanel(result.notice) +
       panel('Đồng bộ lên DIMO', dimoBody, 'major', 'dimo-sync') +
+      '<div id="drive-connection"></div>' +
       panel('Quét Zalo theo yêu cầu',controls,'major','zalo-scan') +
       analysisPanel(result) + visionPanel(result.vision) +
       panel('Quét Gmail nhà cung cấp',mailControls,'major','gmail-scan') +
@@ -1733,7 +1734,7 @@ async function refresh() {
     }
     content.innerHTML = pageMarkup(result);
     if (state.view === 'offers') compare();
-    if (state.view === 'operations') { applyScanStatus(result); pollScan(result); void loadDimoStatus(); }
+    if (state.view === 'operations') { applyScanStatus(result); pollScan(result); void loadDimoStatus(); void loadDriveConnection(); }
     maybeStartTour();
   } catch (error) {
     if (version !== state.version) return;
@@ -2978,6 +2979,41 @@ content.addEventListener('toggle', event => {
   const details = event.target;
   if (details instanceof HTMLDetailsElement && details.dataset.roomPhotos && details.open) void loadRoomPhotos(details);
 }, true);
+async function loadDriveConnection() {
+  const target = byId('drive-connection');
+  if (!target) return;
+  try {
+    const drive = await (await request('/api/drive/status')).json();
+    if (target.isConnected && drive) {
+      target.innerHTML = panel('Google Drive', '<div class="panel-body">' + driveConnectionMarkup(drive) + '</div>', 'major');
+    }
+  } catch (error) {
+    if (target.isConnected) target.textContent = displayError(error);
+  }
+}
+
+content.addEventListener('submit', async event => {
+  const form = event.target.closest?.('[data-drive-connect]');
+  if (!form) return;
+  event.preventDefault();
+  const button = form.querySelector('button');
+  if (button.disabled) return;
+  const status = form.querySelector('[data-drive-connect-status]');
+  const input = Object.fromEntries(new FormData(form));
+  form.reset();
+  button.disabled = true;
+  status.textContent = 'Đang chờ bạn chọn tài khoản và cấp quyền trong trình duyệt…';
+  try {
+    await request('/api/drive/connect', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input) });
+    await loadDriveConnection();
+    announce('Đã kết nối Google Drive (chỉ đọc).', 'success');
+  } catch (error) {
+    status.textContent = roomPhotoErrors[error?.message] || displayError(error);
+  } finally {
+    button.disabled = false;
+  }
+});
 content.addEventListener('input', ({ target }) => {
   if (!target.hasAttribute?.('data-album-input')) return;
   const line = target.closest('form')?.querySelector('[data-album-error]');

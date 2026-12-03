@@ -511,9 +511,18 @@ const photoErrors = {
 };
 const taskNames = { scan: 'Đọc thư mục Drive', classify: 'AI xếp ảnh', send: 'Gửi ảnh', refresh: 'Cập nhật trạng thái' };
 export const roomPhotoErrors = {
-  ALBUM_URL_MISSING: 'Hồ sơ chưa có link album.', DRIVE_NOT_CONNECTED: 'Chưa kết nối Google Drive. Chạy "drive login" trên máy này (quyền chỉ đọc).',
-  DRIVE_SIGNIN_EXPIRED: 'Phiên Google Drive đã hết hạn; chạy lại "drive login".', DRIVE_AUTH_FAILED: 'Google Drive từ chối đăng nhập.',
-  DRIVE_NOT_FOUND: 'Không thấy thư mục Drive, hoặc tài khoản không có quyền xem.', DRIVE_ACCESS_DENIED: 'Tài khoản Google không có quyền xem thư mục này.',
+  ALBUM_URL_MISSING: 'Hồ sơ chưa có link album.', DRIVE_NOT_CONNECTED: 'Chưa kết nối Google Drive. Vào Thao tác → Google Drive để kết nối.',
+  DRIVE_SIGNIN_EXPIRED: 'Phiên Google Drive đã hết hạn. Vào Thao tác → Google Drive để kết nối lại.', DRIVE_AUTH_FAILED: 'Google Drive từ chối đăng nhập.',
+  DRIVE_CLIENT_CONFIG_REQUIRED: 'Nhập Client ID và Client secret của ứng dụng Desktop trong Google Cloud.',
+  DRIVE_SIGNIN_BUSY: 'Đang chờ một lượt đăng nhập Google. Hãy hoàn tất trong trình duyệt.',
+  DRIVE_SIGNIN_DENIED: 'Bạn đã từ chối cấp quyền đọc Drive.',
+  DRIVE_SIGNIN_TIMEOUT: 'Hết thời gian đăng nhập Google. Hãy thử lại.',
+  DRIVE_SIGNIN_FAILED: 'Chưa kết nối được Google Drive. Kiểm tra cấu hình OAuth rồi thử lại.',
+  DRIVE_BROWSER_FAILED: 'Không mở được trình duyệt mặc định.',
+  DRIVE_ACCESS_CHECK_FAILED: 'Google chưa cho ứng dụng đọc Drive. Kiểm tra Drive API và quyền của tài khoản.',
+  DRIVE_SCOPE_MISSING: 'Tài khoản chưa cấp quyền đọc Google Drive.',
+  DRIVE_NOT_FOUND: 'Không thấy thư mục Drive, hoặc tài khoản không có quyền xem.',
+  DRIVE_NOT_FOLDER: 'Liên kết album không trỏ tới một thư mục Drive.', DRIVE_ACCESS_DENIED: 'Tài khoản Google không có quyền xem thư mục này.',
   DRIVE_RATE_LIMITED: 'Google Drive báo vượt giới hạn; thử lại sau ít phút.', HOTEL_NOT_PUSHED: 'Khách sạn chưa có mã trên DIMO. Đẩy hồ sơ khách sạn lên DIMO trước.',
   PHOTOS_SCOPE_MISSING: 'Khóa DIMO thiếu quyền photos:write. Tạo khóa mới có quyền "Đẩy ảnh hạng phòng (chờ duyệt)" rồi kết nối lại.',
   DIMO_ROOMS_EMPTY: 'DIMO chưa có hạng phòng nào cho khách sạn này.', CODEX_NOT_FOUND: 'Chưa tìm thấy Codex trên máy.',
@@ -532,6 +541,21 @@ function roomSelect(photo, rooms, selected, { empty }) {
     '<option value="">' + escape(empty) + '</option>' +
     rooms.map(room => '<option value="' + escape(room.room_name) + '"' + (room.room_name === selected ? ' selected' : '') + '>' +
       escape(room.room_name) + '</option>').join('') + '</select>';
+}
+
+export function driveConnectionMarkup(drive) {
+  if (!drive) return '';
+  const needsConfig = !drive.configured && !drive.saved;
+  return '<form data-drive-connect autocomplete="off">' +
+    '<p>Kết nối một lần để đọc album của mọi khách sạn mà tài khoản Google này có quyền xem.</p>' +
+    (drive.saved ? '<p class="subtle">Đã lưu phiên Google Drive (chỉ đọc).</p>' : '') +
+    (needsConfig ? '<p>Nhập cấu hình OAuth của ứng dụng Desktop trong Google Cloud một lần.</p>' : '<details><summary>Đổi cấu hình OAuth</summary>') +
+    '<label>Client ID <input name="clientId" maxlength="500"' + (needsConfig ? ' required' : '') + '></label> ' +
+    '<label>Client secret <input name="clientSecret" type="password" autocomplete="new-password" maxlength="500"' +
+    (needsConfig ? ' required' : '') + '></label> ' + (needsConfig ? '' : '</details>') +
+    '<button type="submit" class="button outline">' +
+      (drive.saved ? 'Kết nối lại Google Drive' : 'Kết nối Google Drive') + '</button>' +
+    '<p role="status" data-drive-connect-status></p></form>';
 }
 
 // Preview of an album: proposals (with room, confidence and reason the operator may change), KHONG_XEP, sent photos.

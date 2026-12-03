@@ -7,11 +7,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { albumIssueLabels, parseAlbumUrl } from '../frontend/album-url.mjs';
-import { albumFieldError, dimoPendingPageMarkup, dimoPushResultMarkup, hotelAlbumMarkup, roomPhotosMarkup } from '../frontend/dimo-ui.mjs';
+import { albumFieldError, dimoPendingPageMarkup, dimoPushResultMarkup, driveConnectionMarkup, hotelAlbumMarkup, roomPhotosMarkup } from '../frontend/dimo-ui.mjs';
 import { openStore, setSetting } from '../src/database.mjs';
 import { createDimoClient } from '../src/dimo-client.mjs';
 import { collectPushData, decideDimoPending, pushToDimo } from '../src/dimo-sync.mjs';
-import { createDriveClient, driveTokenProvider } from '../src/gdrive.mjs';
+import { createDriveClient, DRIVE_SCOPE, driveSignIn, driveTokenProvider } from '../src/gdrive.mjs';
 import { createImageWorker, hammingDistance, sniffImage } from '../src/photo-images.mjs';
 import { ensureProperty } from '../src/properties.mjs';
 import { codexRoomClassifier, roomPhotoPrompt } from '../src/room-photo-ai.mjs';
@@ -87,7 +87,7 @@ function fakeImages(traits = new Map()) {
 
 // Drive v3 stand-in: folders and files by id, list with q="'<id>' in parents and trashed = false", media download.
 function fakeDrive(tree, { limits = [] } = {}) {
-  const state = { downloads: [], lists: 0, auth: new Set(), keys: [] };
+  const state = { downloads: [], lists: 0, auth: new Set(), keys: [], metadata: [] };
   const fetchImpl = async (url, init) => {
     state.auth.add(init.headers.Authorization);
     const parsed = new URL(url);
@@ -101,6 +101,11 @@ function fakeDrive(tree, { limits = [] } = {}) {
     }
     const id = decodeURIComponent(parsed.pathname.split('/').pop());
     const file = Object.values(tree).flat().find(item => item.id === id);
+    if (parsed.searchParams.get('alt') !== 'media') {
+      state.metadata.push(id);
+      if (!tree[id] && !file) return Response.json({ error: { code: 404, message: 'File not found' } }, { status: 404 });
+      return Response.json({ id, mimeType: tree[id] ? 'application/vnd.google-apps.folder' : file.mimeType, trashed: false });
+    }
     state.downloads.push(id);
     if (init.headers['X-Goog-Drive-Resource-Keys']) state.keys.push(init.headers['X-Goog-Drive-Resource-Keys']);
     return new Response(file.bytes, { status: 200, headers: { 'content-length': String(file.bytes.length) } });
@@ -252,6 +257,16 @@ test('the Drive album is read three levels deep, images only, downloaded once an
   assert.equal(again.downloaded, 0);
   assert.equal(again.cached, 4);
   assert.equal(drive.state.downloads.length, 4, 'same md5Checksum: not downloaded again');
+
+  // The account lost access to the album (Drive answers 404 for the folder and an empty list for its children):
+  // the scan stops with an error and the photos already listed stay as they are.
+  const unshared = createDriveClient({ token: driveTokenProvider({ env: { DIMO_GDRIVE_ACCESS_TOKEN: driveToken } }),
+    fetchImpl: fakeDrive({}).fetchImpl, sleep: async () => {} });
+  await assert.rejects(scanAlbum(db, dirs, { propertyId, drive: unshared, images }), { code: 'DRIVE_NOT_FOUND' });
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM room_photos WHERE local_status='gone'").get().n, 0, 'no photo is marked gone');
+  const notFolder = fakeDrive({ ...tree });
+  await assert.rejects(createDriveClient({ token: async () => driveToken, fetchImpl: notFolder.fetchImpl })
+    .listImages('f-d1'), { code: 'DRIVE_NOT_FOLDER' });
 
   tree['fold-deluxe'][0].bytes = stripes(13);
   const changed = await scanAlbum(db, dirs, { propertyId, drive: client, images });
@@ -635,6 +650,64 @@ test('the dashboard runs room photo tasks in the background and serves thumbnail
   const album = await fetch(url.origin + '/api/properties/album', { method: 'POST', headers,
     body: JSON.stringify({ id: propertyId, gdrive_album_url: 'https://drive.google.com/file/d/' + folderId + '/view', confirmed: true }) });
   assert.equal((await album.json()).error, 'ALBUM_URL_FILE');
+});
+
+test('the dashboard saves a Drive connection only after OAuth and the Drive API check succeed', async t => {
+  const { dirs } = store(t);
+  const clientSecret = 'synthetic-client-secret';
+  let saved = null;
+  let accepted = false;
+  const dashboard = await startDashboard(dirs, {
+    driveSecretStore: { has: async () => Boolean(saved), read: async () => saved, save: async value => { saved = value; } },
+    driveLogin: options => driveSignIn({ ...options, timeoutMs: 3000,
+      open: async consent => {
+        const params = new URL(consent).searchParams;
+        assert.equal(params.get('prompt'), 'select_account consent');
+        assert.equal(params.get('scope'), DRIVE_SCOPE);
+        const callback = new URL(params.get('redirect_uri'));
+        callback.searchParams.set('code', 'synthetic-code');
+        callback.searchParams.set('state', 'wrong');
+        assert.equal((await fetch(callback)).status, 400);
+        callback.searchParams.set('state', params.get('state'));
+        assert.match(await (await fetch(callback)).text(), /Quay lại DIMO/u);
+      },
+      fetchImpl: async (url, init) => {
+        if (new URL(url).hostname === 'oauth2.googleapis.com') {
+          assert.equal(init.body.get('client_secret'), clientSecret);
+          assert.equal(init.body.get('code'), 'synthetic-code');
+          assert.ok(init.body.get('code_verifier'));
+          return Response.json({ scope: DRIVE_SCOPE, access_token: driveToken, refresh_token: 'synthetic-refresh' });
+        }
+        assert.equal(new URL(url).pathname, '/drive/v3/about');
+        assert.equal(init.headers.Authorization, 'Bearer ' + driveToken);
+        return Response.json({}, { status: accepted ? 200 : 403 });
+      },
+    }),
+  });
+  try {
+    const url = new URL(dashboard.url);
+    const headers = { origin: url.origin, 'x-dimo-session': new URLSearchParams(url.hash.slice(1)).get('session'), 'content-type': 'application/json' };
+    const connect = () => fetch(url.origin + '/api/drive/connect', { method: 'POST', headers,
+      body: JSON.stringify({ clientId: 'synthetic-client-id', clientSecret }) });
+    const before = await (await fetch(url.origin + '/api/drive/status', { headers })).json();
+    assert.equal(before.saved, false);
+    assert.match(driveConnectionMarkup(before), /Kết nối Google Drive/u);
+    const failed = await connect();
+    assert.deepEqual(await failed.json(), { error: 'DRIVE_ACCESS_CHECK_FAILED' });
+    assert.equal(saved, null);
+    accepted = true;
+    const succeeded = await connect();
+    assert.equal(succeeded.status, 200);
+    assert.deepEqual(await succeeded.json(), { connected: true });
+    assert.equal(JSON.parse(saved).refresh_token, 'synthetic-refresh');
+    const state = await (await fetch(url.origin + '/api/drive/status', { headers })).json();
+    assert.equal(state.saved, true);
+    assert.match(driveConnectionMarkup(state), /Kết nối lại Google Drive/u);
+    assert.doesNotMatch(roomPhotosMarkup({ available: true }), /data-drive-connect/u);
+    assert.ok(!JSON.stringify(state).includes(clientSecret));
+  } finally {
+    await dashboard.close();
+  }
 });
 
 test('Chrome checks real pixels: size, near duplicates and JPEG conversion', { skip: process.env.DIMO_TEST_BROWSER !== '1' }, async () => {
