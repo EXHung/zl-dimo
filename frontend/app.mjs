@@ -1,7 +1,7 @@
 import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
-import { albumFieldError, dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, driveConnectionMarkup, hotelAlbumMarkup,
-  hotelContractsMarkup, hotelMapsMarkup, hotelRatesMarkup, roomPhotoErrors, roomPhotosMarkup } from './dimo-ui.mjs';
+import { albumFieldError, dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, dimoV3HotelsMarkup, dimoV3ResultMarkup,
+  driveConnectionMarkup, hotelAlbumMarkup, hotelContractsMarkup, hotelMapsMarkup, hotelRatesMarkup, roomPhotoErrors, roomPhotosMarkup } from './dimo-ui.mjs';
 
 const byId = id => document.getElementById(id);
 const views = {
@@ -28,6 +28,14 @@ const mailCustomWarning = byId('mail-custom-warning');
 const mailCustomAckWrap = byId('mail-custom-ack-wrap');
 const mailCustomAck = byId('mail-custom-ack');
 const mailCustomSubmit = byId('mail-custom-submit');
+const v3Dialog = byId('dimo-v3-export-dialog');
+const v3Form = byId('dimo-v3-export-form');
+const v3HotelsBox = byId('dimo-v3-hotels');
+const v3ResultBox = byId('dimo-v3-result');
+const v3CheckBtn = byId('dimo-v3-check');
+const v3DownloadBtn = byId('dimo-v3-download');
+const v3DownloadReplacementsBtn = byId('dimo-v3-download-replacements');
+let v3LastExport = null;
 const nav = [...byId('navigation').querySelectorAll('button')];
 const launch = new URLSearchParams(location.hash.slice(1));
 const fragment = launch.get('session');
@@ -1610,7 +1618,8 @@ function hotelsPage(result) {
     return '<article class="entry hotel-card" data-property-id="' + item.id + '">' +
       '<div class="entry-top"><h3>' + escape(item.name) +
       (item.star_rating ? ' ' + badge('info', item.star_rating + '★') : '') + '</h3>' +
-      chips([chip(item.promotion_count, 'ưu đãi'), item.contract_count ? chip(item.contract_count, 'hợp đồng') : '']) + '</div>' +
+      '<div class="actions">' + chips([chip(item.promotion_count, 'ưu đãi'), item.contract_count ? chip(item.contract_count, 'hợp đồng') : '']) +
+      '<button type="button" class="button outline" data-dimo-action="open-v3-export" data-property-id="' + item.id + '">Xuất CSV v3</button></div></div>' +
       meta +
       (evList ? '<details class="fold"><summary>Bằng chứng nguồn (' + item.evidence.length + ')</summary><ul>' + evList + '</ul></details>' : '') +
       hotelMapsMarkup(item) + hotelAlbumMarkup(item) + hotelRatesMarkup(item) +
@@ -1618,7 +1627,9 @@ function hotelsPage(result) {
       '<details class="fold"><summary>Sửa thông tin hồ sơ</summary>' + editForm + '</details>' +
       '</article>';
   }).join('');
-  return filters(['term'], 'Tìm') + '<div class="stack">' + mergePanel +
+  return filters(['term'], 'Tìm') +
+    '<div class="actions"><button type="button" class="button outline" data-dimo-action="open-v3-export">Xuất CSV v3 cho DIMO</button></div>' +
+    '<div class="stack">' + mergePanel +
     panel('Hồ sơ khách sạn cục bộ (' + (result.total ?? rows.length) + ')',
       (cards || empty('Chưa có hồ sơ khách sạn nào. Hồ sơ tự được tạo khi phân tích ưu đãi hoặc thông tin khách sạn.')) +
       pager(result.next), 'major') + '</div>';
@@ -2133,6 +2144,118 @@ if (mailCustomForm) {
   });
 }
 
+async function openV3ExportDialog(preselectId = null) {
+  if (!v3Dialog) return;
+  v3LastExport = null;
+  v3DownloadBtn.disabled = true;
+  if (v3DownloadReplacementsBtn) v3DownloadReplacementsBtn.hidden = true;
+  v3ResultBox.innerHTML = '';
+  v3HotelsBox.innerHTML = '<p class="subtle">Đang tải danh sách khách sạn…</p>';
+  if (!v3Dialog.open) v3Dialog.showModal();
+  try {
+    const res = await (await request('/api/dimo/v3-candidates')).json();
+    const hotels = res.hotels ?? [];
+    const selected = new Set();
+    if (preselectId && hotels.some(h => h.id === preselectId)) {
+      selected.add(preselectId);
+    } else {
+      for (const h of hotels) {
+        if (h.linked && (h.rate_sheet_count > 0 || h.promotion_count > 0)) selected.add(h.id);
+      }
+      if (!selected.size && hotels.length) selected.add(hotels[0].id);
+    }
+    v3HotelsBox.innerHTML = dimoV3HotelsMarkup(hotels, selected);
+    v3CheckBtn.disabled = !hotels.length;
+  } catch (error) {
+    v3HotelsBox.innerHTML = '<p class="notice error">' + escape(displayError(error)) + '</p>';
+    v3CheckBtn.disabled = true;
+  }
+}
+
+if (v3Form) {
+  byId('dimo-v3-cancel').addEventListener('click', () => v3Dialog.close());
+  const triggerTextDownload = (text, filename, mime) => {
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  const invalidateV3 = () => {
+    v3LastExport = null;
+    v3DownloadBtn.disabled = true;
+    if (v3DownloadReplacementsBtn) v3DownloadReplacementsBtn.hidden = true;
+  };
+  v3HotelsBox.addEventListener('change', invalidateV3);
+  v3HotelsBox.addEventListener('input', invalidateV3);
+  v3Form.addEventListener('submit', async event => {
+    event.preventDefault();
+    invalidateV3();
+    const checked = [...v3HotelsBox.querySelectorAll('input[name="propertyId"]:checked')].map(el => Number(el.value));
+    if (!checked.length) {
+      v3ResultBox.innerHTML = '<p class="notice error" role="alert">Hãy chọn ít nhất một khách sạn để kiểm tra và xuất tệp.</p>';
+      return;
+    }
+    const targetOverrides = {};
+    for (const id of checked) {
+      const input = v3HotelsBox.querySelector('[data-v3-target-id="' + id + '"]');
+      const val = input?.value?.trim();
+      if (val) targetOverrides[String(id)] = { targetHotelId: val };
+    }
+    v3CheckBtn.disabled = true;
+    v3ResultBox.innerHTML = '<p class="subtle">Đang kiểm tra hợp lệ theo chuẩn CSV v3…</p>';
+    try {
+      const res = await (await request('/api/dimo/v3-export', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          propertyIds: checked,
+          ...(Object.keys(targetOverrides).length ? { targetOverrides } : {}),
+        }),
+      })).json();
+      v3ResultBox.innerHTML = dimoV3ResultMarkup(res);
+      const hasBlocking = (res.validation?.issues?.length ?? 0) > 0 || (res.validation?.warnings?.length ?? 0) > 0;
+      if (res.ok && res.csv && !hasBlocking) {
+        v3LastExport = res;
+        v3DownloadBtn.disabled = false;
+        if (v3DownloadReplacementsBtn) v3DownloadReplacementsBtn.hidden = !res.replacementsMarkdown;
+      }
+    } catch (error) {
+      v3ResultBox.innerHTML = '<p class="notice error" role="alert">' + escape(displayError(error)) + '</p>';
+    } finally {
+      v3CheckBtn.disabled = false;
+    }
+  });
+  v3DownloadReplacementsBtn?.addEventListener('click', () => {
+    if (!v3LastExport?.ok || !v3LastExport.replacementsMarkdown) return;
+    const fname = v3LastExport.replacementsFilename || 'dimo-hotel-contract-v3-thay-the.md';
+    triggerTextDownload(v3LastExport.replacementsMarkdown, fname, 'text/markdown;charset=utf-8');
+    announce('Đã lưu danh sách thay thế ' + fname + '.', 'success');
+  });
+  v3DownloadBtn.addEventListener('click', () => {
+    if (!v3LastExport?.ok || !v3LastExport.csv) return;
+    const csvName = v3LastExport.filename || 'dimo-hotel-contract-v3.csv';
+    triggerTextDownload(v3LastExport.csv, csvName, 'text/csv;charset=utf-8');
+    const repMd = v3LastExport.replacementsMarkdown;
+    const repName = v3LastExport.replacementsFilename;
+    if (repMd && repName) {
+      setTimeout(() => triggerTextDownload(repMd, repName, 'text/markdown;charset=utf-8'), 150);
+    }
+    void request('/api/dimo/v3-record-export', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ csv: v3LastExport.csv }),
+    }).catch(() => {});
+    announce(
+      'Đã lưu tệp ' + csvName + ' (' + (v3LastExport.summary?.totalRows ?? 0) + ' bản ghi)' +
+      (repName ? ' cùng danh sách thay thế ' + repName : '') + '.',
+      'success',
+    );
+  });
+}
+
 content.addEventListener('click', async event => {
   const tabBtn = event.target.closest('[data-dimo-tab]');
   if (tabBtn) {
@@ -2205,6 +2328,11 @@ content.addEventListener('click', async event => {
     }
     if (dimoAction === 'push') { await runDimoPush(false); return; }
     if (dimoAction === 'push-dry') { await runDimoPush(true); return; }
+    if (dimoAction === 'open-v3-export') {
+      const preselectId = dimoBtn.dataset.propertyId ? Number(dimoBtn.dataset.propertyId) : null;
+      await openV3ExportDialog(preselectId);
+      return;
+    }
     if (dimoAction === 'open-pending') { show('dimo-pending', true); return; }
     if (dimoAction === 'reload-pending') { await refresh(); return; }
     if (dimoAction === 'refresh') {

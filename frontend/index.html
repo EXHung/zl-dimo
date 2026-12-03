@@ -161,5 +161,19 @@
       </div>
     </form>
   </dialog>
+  <dialog id="dimo-v3-export-dialog" aria-labelledby="dimo-v3-export-title">
+    <div class="panel-head"><h2 id="dimo-v3-export-title">Xuất CSV v3 cho DIMO</h2></div>
+    <form id="dimo-v3-export-form">
+      <p class="subtle">Chọn khách sạn để kiểm tra hợp lệ theo chuẩn CSV hợp đồng v3 trước khi lưu tệp tải lên Quản trị → Khách sạn → Nhập CSV trên DIMO.</p>
+      <div id="dimo-v3-hotels" class="dimo-v3-hotels"></div>
+      <div id="dimo-v3-result" class="dimo-v3-result" role="status" aria-live="polite"></div>
+      <div class="actions">
+        <button id="dimo-v3-cancel" class="button outline" type="button">Đóng</button>
+        <button id="dimo-v3-check" class="button secondary" type="submit">Kiểm tra dữ liệu</button>
+        <button id="dimo-v3-download-replacements" class="button outline" type="button" hidden>Lưu danh sách thay thế (.md)</button>
+        <button id="dimo-v3-download" class="button" type="button" disabled>Lưu tệp CSV v3</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

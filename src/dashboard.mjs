@@ -26,7 +26,7 @@ import { requestVisionRun, runVisionJob, visionState } from './vision-queue.mjs'
 import { analysisState, requestAnalysisRun, runAnalysisJob } from './analysis-job.mjs';
 import { cachedQuota, refreshCodexQuota } from './codex-quota.mjs';
 import { createWeather, saveWeatherPrefs, weatherPrefsSchema } from './weather.mjs';
-import { hasTable, listProperties, mergeProperties, propertyMergeSchema, updateProperty } from './properties.mjs';
+import { getProperty, hasTable, listProperties, mergeProperties, propertyMergeSchema, updateProperty } from './properties.mjs';
 import { listRateSheets, verifyRateSheet } from './rate-sheets.mjs';
 import { confirmPropertyLocation } from './property-maps.mjs';
 import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, rejectPropertyContract } from './property-contracts.mjs';
@@ -39,6 +39,8 @@ import { editRoomPhotoPlan, photoThumb, roomPhotoState, runRoomPhotoTask, setPro
 import { connectDimo, decideDimoPending, decideDimoPendingBatch, dimoClient, disconnectDimo, fetchDimoPending,
   getDimoConnection, promotionDimoStatuses, pushToDimo, refreshDimoPromotions, resumeDimoRun,
   retryContractUpload, searchDimoHotels } from './dimo-sync.mjs';
+import { exportHotelsV3Csv, listV3ExportCandidates, makeHotelRef } from './dimo-v3-export.mjs';
+import { HEADER as V3_HEADER, parseCsvText as parseV3CsvText, serializeCsvRows as serializeV3CsvRows, validateForZlDimoExport } from './dimo-v3-validate.mjs';
 
 const publicFiles = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -554,6 +556,68 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         const { ref } = z.strictObject({ ref: z.string().min(1).max(200), confirmed: z.literal(true) }).parse(await body(request));
         return send(200, JSON.stringify(await retryContractUpload(db, dirs, secretStore, ref, { clientFactory: dimoClientFactory })));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/dimo/v3-candidates') {
+        return send(200, JSON.stringify({ hotels: listV3ExportCandidates(db) }));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/v3-export') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({
+          propertyIds: z.array(idSchema).min(1).max(50),
+          targetOverrides: z.record(z.string(), z.strictObject({
+            targetHotelId: z.string().trim().min(1).max(120).optional(),
+            expectedName: z.string().trim().min(1).max(200).optional(),
+          })).optional(),
+          includePromotions: z.boolean().optional(),
+          includeSupplierUpdates: z.boolean().optional(),
+          previousCsv: z.string().max(2 * 1024 * 1024).nullable().optional(),
+        }).parse(await body(request, 2 * 1024 * 1024 + 65536));
+        let previousCsv = input.previousCsv;
+        if (previousCsv === undefined) {
+          const saved = setting(db, 'dimo_v3_last_exports', {});
+          if (saved && typeof saved === 'object') {
+            const merged = [V3_HEADER];
+            for (const id of input.propertyIds) {
+              const prop = getProperty(db, id);
+              if (!prop) continue;
+              const prevText = saved[makeHotelRef(prop.property_key)];
+              if (typeof prevText !== 'string' || !prevText.trim()) continue;
+              const rows = parseV3CsvText(prevText);
+              if (rows.length > 1) merged.push(...rows.slice(1));
+            }
+            previousCsv = merged.length > 1 ? serializeV3CsvRows(merged) : null;
+          } else {
+            previousCsv = null;
+          }
+        }
+        return send(200, JSON.stringify(exportHotelsV3Csv(db, { ...input, previousCsv })));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/v3-record-export') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const { csv } = z.strictObject({
+          csv: z.string().min(1).max(2 * 1024 * 1024),
+        }).parse(await body(request, 2 * 1024 * 1024 + 8192));
+        const check = validateForZlDimoExport(csv);
+        if (!check.canExport) return fail(400, 'INVALID_ARGUMENTS');
+        const rows = parseV3CsvText(csv);
+        const byHotel = new Map();
+        for (const row of rows.slice(1)) {
+          const href = row[3];
+          if (!href) continue;
+          let list = byHotel.get(href);
+          if (!list) { list = [V3_HEADER]; byHotel.set(href, list); }
+          list.push(row);
+        }
+        const saved = { ...(setting(db, 'dimo_v3_last_exports', {}) ?? {}) };
+        for (const [href, hotelRows] of byHotel.entries()) {
+          saved[href] = serializeV3CsvRows(hotelRows);
+        }
+        const keys = Object.keys(saved);
+        if (keys.length > 100) {
+          for (const drop of keys.slice(0, keys.length - 100)) delete saved[drop];
+        }
+        setSetting(db, 'dimo_v3_last_exports', saved);
+        return send(200, JSON.stringify({ ok: true, savedHotels: [...byHotel.keys()] }));
       }
       if (request.method==='POST' && url.pathname==='/api/scan') {
         if(request.headers.origin!==origin) return fail(403,'FORBIDDEN');

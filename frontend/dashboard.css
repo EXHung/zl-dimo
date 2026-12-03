@@ -964,3 +964,14 @@ dialog form { justify-content: end; }
 .photo-table td { vertical-align:top; }
 .photo-table input { width:100%; min-width:220px; }
 .photo-thumb img { display:block; width:120px; height:80px; object-fit:cover; border-radius:var(--radius-sm); background:var(--bg-secondary, #eee); }
+#dimo-v3-export-dialog { max-width:52rem; width:min(94vw, 52rem); }
+.dimo-v3-hotels { display:flex; flex-direction:column; gap:var(--space-sm); max-height:42vh; overflow:auto; margin:var(--space-md) 0; }
+.dimo-v3-hotel-row { border:1px solid var(--line); border-radius:var(--radius-sm); padding:var(--space-sm) var(--space-md); background:var(--surface-soft); display:flex; flex-direction:column; gap:var(--space-xs); }
+.dimo-v3-check { display:flex; gap:var(--space-sm); align-items:flex-start; cursor:pointer; }
+.dimo-v3-check input[type="checkbox"] { margin-top:0.25rem; }
+.dimo-v3-override { display:flex; flex-direction:column; gap:0.25rem; font-size:0.88rem; padding-inline-start:1.6rem; }
+.dimo-v3-result { margin:var(--space-sm) 0 var(--space-md); }
+.dimo-v3-result ul { margin:var(--space-xs) 0 0; padding-inline-start:var(--space-lg); }
+.dimo-v3-replacements { margin-top:var(--space-sm); display:flex; flex-direction:column; gap:var(--space-xs); }
+.dimo-v3-replace-table { font-size:0.86rem; }
+.dimo-v3-replace-table code { font-size:0.82rem; word-break:break-all; }

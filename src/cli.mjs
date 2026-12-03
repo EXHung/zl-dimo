@@ -33,6 +33,7 @@ import { createDriveClient, driveSignIn, driveTokenProvider } from './gdrive.mjs
 import { createImageWorker } from './photo-images.mjs';
 import { codexRoomClassifier } from './room-photo-ai.mjs';
 import { editRoomPhotoPlan, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
+import { exportHotelsV3Csv, replacementsFilenameFor } from './dimo-v3-export.mjs';
 
 const textOption = {type: 'string'};
 const flagOption = {type: 'boolean'};
@@ -49,6 +50,7 @@ const { positionals: [command = 'help', action], values: options } = parseArgs({
     languages: textOption, save: flagOption, hours: textOption, days: textOption, mode: textOption,
     url: textOption, key: textOption, 'dry-run': flagOption, help: flagOption,
     hotel: textOption, ids: textOption, room: textOption, note: textOption, skip: flagOption,
+    'target-hotel-id': textOption, 'expected-name': textOption, out: textOption, previous: textOption,
   },
 });
 
@@ -91,6 +93,7 @@ const help = `DIMO Zalo Intelligence
   photos album --property ID --url DRIVE_FOLDER_URL | photos list --property ID
   photos scan|classify|refresh --property ID [--hotel DIMO_HOTEL_ID] | photos send --property ID [--ids 1,2] --confirmed
   photos plan --id PHOTO_ID --room "TÊN HẠNG PHÒNG DIMO" [--note LÝ_DO] | photos plan --id PHOTO_ID --skip
+  dimo export-v3 --id PROPERTY_ID [--target-hotel-id ID --expected-name NAME] [--previous FILE] [--out FILE]
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
   mcp
 Tùy chọn chung: --live, --data-dir ABSOLUTE_PATH. Mặc định dùng kho synthetic riêng.
@@ -574,6 +577,33 @@ async function run() {
           out(await pushToDimo(db, dirs, secretStore, { dryRun: Boolean(options['dry-run']) }));
         } else if (action === 'pending') {
           out(await fetchDimoPending(db, secretStore));
+        } else if (action === 'export-v3') {
+          const propId = requireId('id');
+          const overrides = options['target-hotel-id'] || options['expected-name']
+            ? { [propId]: { targetHotelId: options['target-hotel-id'], expectedName: options['expected-name'] } }
+            : {};
+          const previousCsv = options.previous ? readFileSync(options.previous, 'utf8') : null;
+          const res = exportHotelsV3Csv(db, { propertyIds: [propId], targetOverrides: overrides, previousCsv });
+          if (res.ok && options.out) {
+            writeFileSync(options.out, res.csv, 'utf8');
+            let replacementsFile = null;
+            if (res.replacementsMarkdown) {
+              replacementsFile = replacementsFilenameFor(options.out);
+              writeFileSync(replacementsFile, res.replacementsMarkdown, 'utf8');
+            }
+            out({
+              ok: true,
+              file: options.out,
+              filename: res.filename,
+              replacementsFile,
+              replacements: res.replacements,
+              summary: res.summary,
+              gaps: res.gaps,
+            });
+          } else {
+            out(res);
+            if (!res.ok) process.exitCode = 1;
+          }
         } else throw new Error('UNKNOWN_DIMO_COMMAND');
         break;
       }
