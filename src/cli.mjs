@@ -2,6 +2,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
@@ -18,12 +19,20 @@ import { startDashboard } from './dashboard.mjs';
 import { readCodexRateLimits } from './codex-quota.mjs';
 import { fetchOpenMeteo } from './weather.mjs';
 import { importSupplierMail,listSupplierMail } from './supplier-mail.mjs';
+import { getRateSheet, listRateSheets, queueMailFiles, setMailAi, verifyRateSheet } from './rate-sheets.mjs';
 import { runGmailScan } from './gmail-scan.mjs';
 import { excludedGroupKey } from './group-exclusions.mjs';
 import { createWorkBrowser, dashboardChromeProfile, desktopChromeExecutable, launchVisibleChrome, workChromeProfile } from './work-browser.mjs';
+import { createSharedChrome } from './shared-chrome.mjs';
 import { buildReport, renderReport, writeReport } from './reporting.mjs';
-import { codeStamp, json, localDate, parse, paths, project } from './runtime.mjs';
+import { codeStamp, json, localDate, nativeCommand, parse, paths, project } from './runtime.mjs';
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
+import { createDimoSecretStore } from './dimo-secret.mjs';
+import { connectDimo, dimoClient, disconnectDimo, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
+import { createDriveClient, driveSignIn, driveTokenProvider } from './gdrive.mjs';
+import { createImageWorker } from './photo-images.mjs';
+import { codexRoomClassifier } from './room-photo-ai.mjs';
+import { editRoomPhotoPlan, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
 
 const textOption = {type: 'string'};
 const flagOption = {type: 'boolean'};
@@ -37,7 +46,9 @@ const { positionals: [command = 'help', action], values: options } = parseArgs({
     from: textOption, through: textOption, type: textOption, term: textOption, limit: textOption,
     after: textOption, format: textOption, property: textOption, location: textOption, price: textOption,
     currency: textOption, version: textOption, status: textOption, archived: flagOption, 'include-expired': flagOption,
-    languages: textOption, save: flagOption, hours: textOption, days: textOption, mode: textOption, help: flagOption,
+    languages: textOption, save: flagOption, hours: textOption, days: textOption, mode: textOption,
+    url: textOption, key: textOption, 'dry-run': flagOption, help: flagOption,
+    hotel: textOption, ids: textOption, room: textOption, note: textOption, skip: flagOption,
   },
 });
 
@@ -55,9 +66,12 @@ const help = `DIMO Zalo Intelligence
   groups exclude|unexclude --name NAME --confirmed
   privacy approve-ai|revoke-ai --live --group ID --confirmed
   privacy approve-tracked-ai|revoke-tracked-ai --live --confirmed
+  privacy approve-mail-ai|revoke-mail-ai --live --confirmed   (AI đọc tệp email đối tác)
   enable | stop | collect [--once --fixture PATH --interval SECONDS]
   messages list [--group ID --from YYYY-MM-DD --through YYYY-MM-DD --term TEXT --type TYPE]
   mail import --file ABSOLUTE_MANIFEST --confirmed | mail list [--type rate_sheet|policy|promotion --term TEXT]
+  mail queue --id MAIL_FILE_ID --confirmed   (đưa tệp email đã lưu vào hàng đợi phân tích)
+  rates list [--status needs_review|unverified|verified] | rates show --id ID | rates verify --id ID --version N --confirmed
   mail open --live
   mail check --live
   mail scan --live [--mode today|next|custom] [--hours 1-720 | --days 1-30]
@@ -72,6 +86,11 @@ const help = `DIMO Zalo Intelligence
   analyze --live [--data-dir PATH]   (phân tích hàng đợi bằng model đã chọn, như sau một lượt quét)
   report [--from YYYY-MM-DD --through YYYY-MM-DD --group ID --property NAME --location NAME --format md|json|csv --save]
   ocr --id ID [--languages vie+eng]
+  dimo status|connect|disconnect|push|pending [--live] [--url URL] [--dry-run] [--confirmed]
+  drive login|status|logout   (Google Drive chỉ đọc; login cần DIMO_GDRIVE_CLIENT_ID và DIMO_GDRIVE_CLIENT_SECRET)
+  photos album --property ID --url DRIVE_FOLDER_URL | photos list --property ID
+  photos scan|classify|refresh --property ID [--hotel DIMO_HOTEL_ID] | photos send --property ID [--ids 1,2] --confirmed
+  photos plan --id PHOTO_ID --room "TÊN HẠNG PHÒNG DIMO" [--note LÝ_DO] | photos plan --id PHOTO_ID --skip
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
   mcp
 Tùy chọn chung: --live, --data-dir ABSOLUTE_PATH. Mặc định dùng kho synthetic riêng.
@@ -127,31 +146,48 @@ async function run() {
     return;
   }
   const dirs = paths(options.live ? 'live' : 'mock', options['data-dir']);
+  const sharedChrome = options.live && process.platform === 'darwin';
   const openMail=command==='mail' && action==='open';
   const checkMail=command==='mail' && action==='check';
+  const openZalo=command==='login' && sharedChrome;
   if(openMail || checkMail) live();
+  if(openZalo) confirmed();
   if (command === 'paths') { out(dirs); return; }
   if (command === 'dashboard') {
     const sessionFile = join(dirs.root, 'dashboard-session.json');
     let close = () => {};
-    const dashboard = await startDashboard(dirs, { sessionFile, onShutdown: () => close(),
-      ...(options.live ? { readQuota: readCodexRateLimits, weatherFetch: fetchOpenMeteo } : {}) });
+    // A previous dashboard can still be closing Chrome after its HTTP listener
+    // stops. Wait for it to release the profile before serving the new session.
+    const lock = sharedChrome ? new DatabaseSync(join(dirs.root, 'dashboard-lock.sqlite'), { timeout: 8000 }) : null;
+    let dashboard;
+    try {
+      lock?.exec('BEGIN EXCLUSIVE');
+      dashboard = await startDashboard(dirs, { sessionFile, onShutdown: () => close(),
+        sharedChrome: sharedChrome ? createSharedChrome(dirs) : null,
+        ...(options.live ? { readQuota: readCodexRateLimits, weatherFetch: fetchOpenMeteo } : {}) });
+    } catch (error) {
+      lock?.close();
+      if (sharedChrome && [5, 6].includes(error.errcode)) throw new Error('DASHBOARD_BUSY');
+      throw error;
+    }
+    if (sharedChrome && process.connected) process.disconnect();
     process.stdout.write('DIMO local dashboard · ' + dashboard.url + '\n');
     close = () => {
       process.off('SIGINT', close);
       process.off('SIGTERM', close);
-      void dashboard.close();
+      void dashboard.close().finally(() => lock?.close());
     };
     process.on('SIGINT', close);
     process.on('SIGTERM', close);
     return;
   }
-  if (command === 'open' || openMail || checkMail) {
+  if (command === 'open' || openMail || checkMail || openZalo) {
     if (!existsSync(dirs.db)) throw new Error('DASHBOARD_DATABASE_REQUIRED');
     const sessionFile = join(dirs.root, 'dashboard-session.json');
     let session = await readHealthySession(sessionFile,options.live);
     // A dashboard left running from before an update keeps serving old data to the new page; replace it when idle.
-    if (session && session.health.build !== codeStamp() && !session.health.busy) {
+    const outdated = session && (session.health.build !== codeStamp() || (sharedChrome && !session.health.sharedChrome));
+    if (outdated && !session.health.busy) {
       const stopped = await fetch(session.origin + '/api/shutdown', { method: 'POST',
         headers: { Origin: session.origin, 'x-dimo-session': session.token, 'content-type': 'application/json' },
         body: JSON.stringify({ confirmed: true }), signal: AbortSignal.timeout(3000) }).then(reply => reply.ok).catch(() => false);
@@ -161,27 +197,40 @@ async function run() {
     if (!session) {
       const cliArgs = [join(project, 'src', 'cli.mjs'), 'dashboard', ...(options.live ? ['--live'] : []),
         ...(options['data-dir'] ? ['--data-dir', options['data-dir']] : [])];
-      const child = spawn(process.execPath, cliArgs, { detached: true, stdio: 'ignore', windowsHide: true });
+      // Native on Apple silicon even when the shortcut itself was started under Rosetta (see nativeCommand).
+      const [command, commandArgs] = nativeCommand(process.execPath, cliArgs);
+      const child = spawn(command, commandArgs, { detached: true,
+        stdio: sharedChrome ? ['ignore', 'ignore', 'ignore', 'ipc'] : 'ignore', windowsHide: true });
+      let startupError = null;
+      child.once('error', () => { startupError = 'DASHBOARD_START_FAILED'; });
+      child.once('message', message => {
+        if (/^[A-Z][A-Z0-9_]{2,70}$/.test(message?.dashboardError ?? '')) startupError = message.dashboardError;
+      });
+      child.channel?.unref();
       child.unref();
       for (let attempt = 0; attempt < 40; attempt++) {
         await delay(250);
         session = await readHealthySession(sessionFile,options.live);
-        if (session) break;
+        if (session || startupError) break;
       }
-      if (!session) throw new Error('DASHBOARD_START_FAILED');
+      if (!session) throw new Error(startupError ?? 'DASHBOARD_START_FAILED');
     }
     const target = session.origin + '/#session=' + session.token + '&preflight=1';
-    if (openMail || checkMail) {
-      const response = await fetch(session.origin + (checkMail ? '/api/preflight/gmail' : '/api/work-browser'), {
+    if (sharedChrome && !session.health.sharedChrome) throw new Error('DASHBOARD_BUSY');
+    if (openMail || checkMail || openZalo || sharedChrome) {
+      const route = checkMail ? '/api/preflight/gmail' : openMail ? '/api/work-browser'
+        : openZalo ? '/api/preflight/zalo-login' : '/api/dashboard-browser';
+      const response = await fetch(session.origin + route, {
         method: 'POST',
         headers: { Origin: session.origin, 'x-dimo-session': session.token, 'content-type': 'application/json' },
-        body: JSON.stringify(checkMail ? { confirmed: true } : { page: 'gmail' }),
-        signal: AbortSignal.timeout(50000),
+        body: JSON.stringify(openMail ? { page: 'gmail' } : { confirmed: true }),
+        signal: AbortSignal.timeout(sharedChrome && !checkMail ? 150000 : 50000),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error ?? 'WORK_CHROME_UNAVAILABLE');
       if (checkMail) { out(result); if (!result.ok) process.exitCode = 1; return; }
-      out({ profile: workChromeProfile(dirs) });
+      if (openMail || openZalo) out({ profile: sharedChrome ? dirs.profile : workChromeProfile(dirs) });
+      else out({ opened: session.origin });
       return;
     }
     openDefaultBrowser(target, dirs);
@@ -237,6 +286,9 @@ async function run() {
       }
       case 'collect': {
         if (options.live && options.fixture) throw new Error('FIXTURE_REQUIRES_MOCK');
+        // macOS: the dashboard's Chrome holds the Zalo profile and the dashboard runs the scan (src/hosted-collector.mjs).
+        // A background task left from an earlier install ends here instead of starting a second Chrome on that profile.
+        if (sharedChrome && !options.once) { out({ collector: 'dashboard' }); break; }
         if (options.live && !options.once && !setting(db, 'enabled', false)) break;
         const seconds = number('interval', z.number().int().min(90).max(1800)) ?? 120;
         const adapter = options.live
@@ -368,6 +420,11 @@ async function run() {
       case 'privacy': {
         live();
         confirmed();
+        if (['approve-mail-ai','revoke-mail-ai'].includes(action)) {
+          // Email files from partners are read by AI only after the user approves it for this store.
+          out({ ai_mail_approved: setMailAi(db, action === 'approve-mail-ai').allowed });
+          break;
+        }
         if (['approve-tracked-ai','revoke-tracked-ai'].includes(action)) {
           if (options.group) throw new Error('INVALID_ARGUMENTS');
           const approved=action==='approve-tracked-ai';
@@ -389,6 +446,17 @@ async function run() {
         out({ group, action });
         break;
       }
+      case 'rates': {
+        if (action === 'list') {
+          const verification = z.enum(['needs_review','unverified','verified']).optional().parse(options.status);
+          out(listRateSheets(db, { verification: verification ?? null, limit: limited() }));
+        } else if (action === 'show') out(getRateSheet(db, idSchema.parse(Number(options.id))));
+        else if (action === 'verify') {
+          confirmed();
+          out(verifyRateSheet(db, { id: Number(options.id), version: Number(options.version), confirmed: true }));
+        } else throw new Error('UNKNOWN_RATES_COMMAND');
+        break;
+      }
       case 'mail': {
         if(action==='account') {
           live();
@@ -399,6 +467,9 @@ async function run() {
           confirmed();
           if(!options.file || !isAbsolute(options.file)) throw new Error('ABSOLUTE_MAIL_MANIFEST_REQUIRED');
           out(importSupplierMail(db,dirs,parse(readFileSync(options.file,'utf8').replace(/^\uFEFF/u,''))));
+        } else if(action==='queue') {
+          confirmed();
+          out(queueMailFiles(db,[idSchema.parse(Number(options.id))]));
         } else if(action==='list') {
           const kind=z.enum(['rate_sheet','policy','promotion']).optional().parse(options.type);
           out(listSupplierMail(db,{kind,term:options.term,limit:limited()}));
@@ -482,6 +553,67 @@ async function run() {
         break;
       }
       case 'ocr': out(await runOcr(db, dirs, requireId('id'), options.languages)); break;
+      case 'dimo': {
+        const secretStore = createDimoSecretStore(dirs);
+        if (action === 'status') {
+          out(await getDimoConnection(db, secretStore));
+        } else if (action === 'connect') {
+          confirmed();
+          let apiKey = options.key ?? process.env.DIMO_API_KEY ?? null;
+          if (!apiKey && !process.stdin.isTTY) {
+            const chunks = [];
+            for await (const chunk of process.stdin) chunks.push(chunk);
+            apiKey = Buffer.concat(chunks).toString('utf8').trim() || null;
+          }
+          out(await connectDimo(db, secretStore, { baseUrl: options.url, apiKey }));
+        } else if (action === 'disconnect') {
+          confirmed();
+          out(await disconnectDimo(db, secretStore));
+        } else if (action === 'push') {
+          confirmed();
+          out(await pushToDimo(db, dirs, secretStore, { dryRun: Boolean(options['dry-run']) }));
+        } else if (action === 'pending') {
+          out(await fetchDimoPending(db, secretStore));
+        } else throw new Error('UNKNOWN_DIMO_COMMAND');
+        break;
+      }
+      case 'drive': {
+        const store = createDimoSecretStore(dirs, { purpose: 'gdrive' });
+        if (action === 'login') {
+          const login = await driveSignIn({ clientId: process.env.DIMO_GDRIVE_CLIENT_ID, clientSecret: process.env.DIMO_GDRIVE_CLIENT_SECRET,
+            onUrl: () => process.stderr.write('Mở trang đăng nhập Google (quyền chỉ đọc Drive) trong trình duyệt mặc định…\n') });
+          await store.save(login);
+          out({ connected: true, scope: 'drive.readonly' });
+        } else if (action === 'status') {
+          out({ connected: await store.has(), env_token: Boolean(process.env.DIMO_GDRIVE_ACCESS_TOKEN) });
+        } else if (action === 'logout') {
+          await store.remove();
+          out({ connected: false });
+        } else throw new Error('UNKNOWN_DRIVE_COMMAND');
+        break;
+      }
+      case 'photos': {
+        const secretStore = createDimoSecretStore(dirs);
+        if (action === 'album') {
+          out(setPropertyAlbum(db, { id: requireId('property'), gdrive_album_url: options.url ? String(options.url) : null, confirmed: true }));
+        } else if (action === 'list') {
+          out(roomPhotoState(db, requireId('property'), { scopes: setting(db, 'dimo_connection', null)?.scopes ?? [] }));
+        } else if (action === 'plan') {
+          out(editRoomPhotoPlan(db, { id: requireId('id'), room_name: options.skip ? null : String(options.room ?? ''),
+            ...(options.note !== undefined ? { note: String(options.note) } : {}) }));
+        } else if (['scan', 'classify', 'send', 'refresh'].includes(action)) {
+          if (action === 'send') confirmed();
+          const ids = options.ids ? String(options.ids).split(',').map(value => idSchema.parse(Number(value))) : null;
+          out(await runRoomPhotoTask(db, dirs, { task: action, propertyId: requireId('property'), ids,
+            hotelId: options.hotel ? z.string().min(1).max(100).parse(String(options.hotel)) : null,
+            makeDrive: async () => createDriveClient({ token: driveTokenProvider({ secretStore: createDimoSecretStore(dirs, { purpose: 'gdrive' }) }) }),
+            makeImages: () => createImageWorker(),
+            makeClient: () => dimoClient(db, secretStore),
+            makeClassifier: () => codexRoomClassifier(db),
+            onProgress: info => process.stderr.write(info.stage + ' ' + info.done + '/' + info.total + '\n') }));
+        } else throw new Error('UNKNOWN_PHOTOS_COMMAND');
+        break;
+      }
       case 'backup': out({ backup: await createBackup(db, dirs) }); break;
       case 'mcp': await serve(db, dirs); break;
       default: throw new Error('UNKNOWN_COMMAND');
@@ -495,5 +627,6 @@ run().catch(error => {
   const publicCode = /^[A-Z][A-Z0-9_]{2,70}$/.test(error.message) ? error.message :
     error instanceof z.ZodError ? 'INVALID_ARGUMENTS' : (error.code ?? 'DIMO_ERROR');
   process.stderr.write(publicCode + '\n');
+  if (process.connected) process.send({ dashboardError: publicCode }, () => { if (process.connected) process.disconnect(); });
   process.exitCode = 1;
 });

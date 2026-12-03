@@ -226,9 +226,13 @@ test('messages stored without a send time get it back from their Zalo id', t => 
   ingest(db, dirs, group, { events: [{ ...row, sentAt: null, source: 'zalo-web', accountId: 'synthetic', groupId: group.id },
     { sourceId: 'not-a-zalo-id', kind: 'text', text: 'Tin khác', sentAt: null, attachments: [], source: 'zalo-web', accountId: 'synthetic', groupId: group.id }],
   checkpoint: { tail: 'not-a-zalo-id' } });
-  // Take the store back to schema 5, before the send-time repair (6) and the image queue (7), then reopen it.
+  // Take the store back to schema 5, before migrations 6–11, then reopen it to verify full upgrade.
   const version = db.prepare('PRAGMA user_version').get().user_version;
-  db.exec('DROP TABLE image_requests; ALTER TABLE processing_runs DROP COLUMN queue; PRAGMA user_version=5');
+  db.exec(`DROP TABLE room_photos; DROP TABLE rate_sheet_sources; DROP TABLE rate_sheet_lines; DROP TABLE rate_sheets; DROP TABLE mail_file_analysis;
+    ALTER TABLE supplier_mail DROP COLUMN body; DROP TABLE property_contracts; DROP TABLE dimo_pending_cache; DROP TABLE dimo_item_results; DROP TABLE dimo_runs;
+    DROP INDEX promotions_property; ALTER TABLE promotions DROP COLUMN stay_end; ALTER TABLE promotions DROP COLUMN stay_start;
+    ALTER TABLE promotions DROP COLUMN promo_type; ALTER TABLE promotions DROP COLUMN property_id; DROP TABLE properties;
+    DROP TABLE image_requests; ALTER TABLE processing_runs DROP COLUMN queue; PRAGMA user_version=5`);
   db.close();
   const reopened = openStore(dirs);
   try {

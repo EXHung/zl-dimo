@@ -70,14 +70,15 @@ export function defaultWebSelectors() {
   return webSelectors.parse(parse(readFileSync(new URL('../config/zalo-web.json', import.meta.url), 'utf8')));
 }
 
-export async function launchProfile(dirs, headless, { acceptDownloads = false } = {}) {
+export async function launchProfile(dirs, headless, { acceptDownloads = false, viewport, timeout = 15000, args } = {}) {
   privateDirectory(dirs.profile);
   try {
     return await chromium.launchPersistentContext(dirs.profile, {
-      channel: 'chrome', headless, acceptDownloads, timeout: 15000,
+      channel: 'chrome', headless, acceptDownloads, viewport, timeout, ...(args?.length ? { args } : {}),
     });
-  } catch {
-    throw fault('BROWSER_UNAVAILABLE');
+  } catch (error) {
+    // The code stays generic; the shared Chrome of the Mac dashboard reads the cause to say why.
+    throw Object.assign(fault('BROWSER_UNAVAILABLE'), { cause: error });
   }
 }
 
@@ -128,16 +129,24 @@ export async function identifyGroup(dirs, s, label) {
 }
 
 export class WebCollector {
-  constructor(dirs, config, accountId) {
+  // sharedPage: on the Mac, a function that returns DIMO's Zalo tab in the dashboard's Chrome. The collector then
+  // reads in that tab instead of starting its own Chrome, and leaves the tab open when it stops.
+  constructor(dirs, config, accountId, { sharedPage = null } = {}) {
     this.dirs = dirs;
     this.config = config;
     this.accountId = accountId;
+    this.sharedPage = sharedPage;
     this.groupOffsets = new Map();
   }
 
   async connect() {
     if (this.page?.isClosed()) throw fault('BROWSER_CLOSED');
     if (this.page) return;
+    if (this.sharedPage) {
+      this.page = await this.sharedPage();
+      await loadHome(this.page);
+      return;
+    }
     // Downloads are accepted only for the "Lưu về máy" button of a file in an approved group (see readAttachment).
     this.context = await launchProfile(this.dirs, true, { acceptDownloads: Boolean(this.config.documentDownload) });
     this.page = this.context.pages()[0] ?? await this.context.newPage();

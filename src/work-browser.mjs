@@ -7,6 +7,7 @@ import { chromium } from 'playwright';
 import { privateDirectory } from './runtime.mjs';
 
 export function workChromeProfile(dirs) {
+  if (process.platform === 'darwin' && dirs.mode === 'live') return dirs.profile;
   return join(dirs.root, 'work-browser-profile');
 }
 
@@ -131,7 +132,7 @@ export async function verifyGmailIdentity(page, expected, { timeout = 15000 } = 
   }
 }
 
-export function createWorkBrowser(dirs) {
+export function createWorkBrowser(dirs, { sharedChrome = null } = {}) {
   let queueTail = Promise.resolve();
   let activeBackground = 0;
   let queuedBackground = 0;
@@ -165,9 +166,20 @@ export function createWorkBrowser(dirs) {
     return next;
   }
 
-  // Always launches Chrome with headless: true. Never steals focus or touches visible windows.
+  // Standalone work uses headless Chrome. A shared dashboard uses task-owned
+  // tabs in its existing context, so closing a task cannot close the user's tabs.
   async function withHeadless(task, { signal, acceptDownloads = false, waitMs = 6000 } = {}) {
     if (signal?.aborted) throw new Error('PREFLIGHT_ABORTED');
+    if (sharedChrome) {
+      return enqueue(async () => {
+        try {
+          return await sharedChrome.withTabs(task, signal);
+        } catch (error) {
+          if (signal?.aborted) throw new Error('PREFLIGHT_ABORTED');
+          throw error;
+        }
+      });
+    }
     const profile = workChromeProfile(dirs);
     if (activeBackground === 0 && isProfileInUse(profile)) throw new Error('WORK_BROWSER_BUSY');
     return enqueue(async () => {
@@ -233,7 +245,8 @@ export function createWorkBrowser(dirs) {
     const target = new URL(url);
     if (target.origin !== 'https://mail.google.com' || target.username || target.password) throw new Error('INVALID_ARGUMENTS');
     if (activeBackground > 0 || queuedBackground > 0) throw new Error('WORK_BROWSER_SCAN_BUSY');
-    launchVisibleChrome(workChromeProfile(dirs), target.href);
+    if (sharedChrome) await sharedChrome.openTab('gmail', target.href, { force: true });
+    else launchVisibleChrome(workChromeProfile(dirs), target.href);
     return { ok: true };
   }
 
@@ -242,7 +255,8 @@ export function createWorkBrowser(dirs) {
     withHeadless,
     checkMail,
     status: () => ({
-      interactiveOpen: activeBackground === 0 && isProfileInUse(workChromeProfile(dirs)),
+      interactiveOpen: activeBackground === 0 &&
+        (sharedChrome ? sharedChrome.hasTab('gmail') : isProfileInUse(workChromeProfile(dirs))),
       activeBackground,
       queuedBackground,
     }),

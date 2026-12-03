@@ -263,7 +263,7 @@ export function systemStatus(db) {
   const stale = last && Date.now() - Date.parse(last) > staleMs;
   const latest = db.prepare('SELECT MAX(last_collected_at) AS time FROM groups WHERE state=?').get('active').time;
   return {
-    collector: stale && ['running','connecting','retrying','waiting_groups'].includes(state) ? 'heartbeat_stale' : state,
+    collector: stale && ['running','connecting','retrying','waiting_groups','manual_only'].includes(state) ? 'heartbeat_stale' : state,
     source: setting(db, 'mode'), heartbeat: last, heartbeat_stale: !!stale,
     browser_session: setting(db, 'browser_session', 'not_started'), last_collection: latest,
     last_error: setting(db, 'collector_error'), database_version: db.prepare('PRAGMA user_version').get().user_version,
@@ -271,7 +271,9 @@ export function systemStatus(db) {
   };
 }
 
-export async function runCollector(db, dirs, adapter, { once = false, intervalMs = 120000, signal } = {}) {
+// background: set when the dashboard hosts the collector (macOS, one shared Chrome). The loop then runs until the
+// signal aborts, answers the scan buttons at any time and does the periodic round only while background() is true.
+export async function runCollector(db, dirs, adapter, { once = false, intervalMs = 120000, signal, background = null } = {}) {
   const accountId = setting(db, 'account_id', dirs.mode === 'mock' ? 'synthetic' : null);
   const release = lockCollector(dirs, accountId);
   let count = 0;
@@ -279,7 +281,7 @@ export async function runCollector(db, dirs, adapter, { once = false, intervalMs
   let completed = false;
   let halted = false;
   let wasActive = false;
-  const shouldRun = () => !signal?.aborted && (once || setting(db, 'enabled', false));
+  const shouldRun = () => !signal?.aborted && (once || !!background || setting(db, 'enabled', false));
   const readRequestedGroup=async (id,kind,active)=>{
     const group=db.prepare("SELECT * FROM groups WHERE id=? AND state='active'").get(id);
     // A 1–1 chat is read only after the user confirmed it, whatever the mode.
@@ -311,7 +313,7 @@ export async function runCollector(db, dirs, adapter, { once = false, intervalMs
     if (!accountId) throw fault('ACCOUNT_MISMATCH');
     const previousBeat = setting(db, 'heartbeat');
     const previousState = setting(db, 'collector_status');
-    if (previousBeat && previousState !== 'waiting_groups' &&
+    if (previousBeat && !['waiting_groups', 'manual_only'].includes(previousState) && (!background || background()) &&
         Date.now() - Date.parse(previousBeat) > Math.min(240000, intervalMs * 2)) {
       beginGap(db, null, previousBeat, 'collector_interrupted');
     }
@@ -325,10 +327,14 @@ export async function runCollector(db, dirs, adapter, { once = false, intervalMs
       await requested();
       // The background round reads groups only. 1–1 chats are read when the user presses a scan button, so a person
       // does not see their chat opened every few minutes.
-      const active = db.prepare("SELECT * FROM groups WHERE state='active' ORDER BY id").all().filter(group => !isContact(group));
+      const rounds = !background || background();
+      const active = rounds ? db.prepare("SELECT * FROM groups WHERE state='active' ORDER BY id").all().filter(group => !isContact(group)) : [];
       wasActive = !!active.length;
       if (wasActive) setSetting(db, 'collector_status', 'connecting');
-      else setSetting(db, 'collector_status', 'waiting_groups');
+      // A scan that stopped itself for a sign-in stays marked that way, so the session check can switch it back on.
+      else if (rounds || setting(db, 'collector_status') !== 'action_required') {
+        setSetting(db, 'collector_status', rounds ? 'waiting_groups' : 'manual_only');
+      }
       let failed = false;
       let unopened = 0;
       let probed = false;
@@ -386,8 +392,9 @@ export async function runCollector(db, dirs, adapter, { once = false, intervalMs
       if (once) break;
       const delay = failures > 6 ? 900000 : Math.min(intervalMs * 2 ** failures, 900000);
       const until = Date.now() + delay;
-      while (Date.now() < until && setting(db, 'enabled', false) && !signal?.aborted) {
+      while (Date.now() < until && shouldRun()) {
         if(await requested()) break;
+        if (background && !rounds && background()) break; // background scanning was just switched on
         await sleep(Math.min(2000, until - Date.now()), undefined, { signal }).catch(error => {
           if (error.name !== 'AbortError') throw error;
         });

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { attachmentText, attachmentsFor, messageById, setting, transaction } from './database.mjs';
 import { dateWindow, json, localDate, now, parse } from './runtime.mjs';
 import { matchesGroupProperty, priceEvidenceIssue } from './price-evidence.mjs';
+import { ensureProperty, hasColumn, hasPropertiesTable } from './properties.mjs';
 
 export const idSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 // Engines that can look at an original image. Gemini runs over agy, which only hands images to the model as files,
@@ -16,12 +17,25 @@ const detail = z.string().trim().min(1).max(1200);
 const money = z.number().int().nonnegative().max(1_000_000_000_000);
 const confirmation = z.enum(['needs_review','unverified','verified']);
 export const promotionStatus = z.enum(['active','sold_out','stop_sell','cancelled','expired','unknown']);
+export const promoTypes = ['PERCENT_OFF','SPECIAL_RATE','EARLY_BIRD','LAST_MINUTE','LONG_STAY','FREE_NIGHT','PACKAGE','OTHER'];
+export const promoTypeSchema = z.enum(promoTypes);
+export const promoTypeLabels = {
+  PERCENT_OFF: 'Giảm theo %',
+  SPECIAL_RATE: 'Giá phòng ưu đãi',
+  EARLY_BIRD: 'Đặt sớm',
+  LAST_MINUTE: 'Phút chót',
+  LONG_STAY: 'Ở dài ngày',
+  FREE_NIGHT: 'Tặng đêm',
+  PACKAGE: 'Combo / gói',
+  OTHER: 'Khác',
+};
 const kind = z.enum(['promotion','rate_sheet','price_update','availability','conditions','other']);
 const conditionFields = z.strictObject({
   discount_percent: z.number().positive().max(100).nullable().optional(),
   offer_valid_from: dateSchema.nullable().optional(),
   offer_valid_through: dateSchema.nullable().optional(),
   minimum_guests: z.number().int().positive().max(10000).nullable().optional(),
+  min_nights: z.number().int().min(1).max(365).nullable().optional(),
   taxes_fees: detail.nullable().optional(),
   excluded_days: z.array(short).max(30).nullable().optional(),
   weekend_surcharge: detail.nullable().optional(),
@@ -51,14 +65,17 @@ const proposalFields = z.strictObject({
   location: short.nullable().optional(),
   title: short.nullable().optional(),
   kind: kind.optional(),
+  promo_type: promoTypeSchema.nullable().optional(),
   status: promotionStatus.optional(),
   verification: confirmation.exclude(['verified']).optional(),
   confidence: z.number().min(0).max(1).nullable().optional(),
   booking_start: dateSchema.nullable().optional(),
   booking_end: dateSchema.nullable().optional(),
+  stay_start: dateSchema.nullable().optional(),
+  stay_end: dateSchema.nullable().optional(),
   conditions: conditionFields.optional(),
   rates: z.array(rateSchema).max(30).optional(),
-});
+}).refine(item => !item.stay_start || !item.stay_end || item.stay_end >= item.stay_start, 'Invalid stay period');
 const evidence = z.strictObject({
   message_id: idSchema,
   attachment_id: idSchema.optional(),
@@ -137,7 +154,7 @@ export function claimBatch(db, { limit = 8, extractor = 'codex', queue = 'pendin
 }
 
 // Does the text name this calendar day (1/12, 01-12, 1.12, 1 tháng 12, 2026-12-01 ...)?
-function mentionsDate(text, day) {
+export function mentionsDate(text, day) {
   if (!text) return false;
   const [, month, date] = day.split('-').map(Number);
   const folded = String(text).normalize('NFC').toLowerCase();
@@ -238,14 +255,15 @@ export function submitBatch(db, input, { engine = null } = {}) {
 }
 
 const empty = {
-  property: null, location: null, title: null, kind: 'promotion', status: 'unknown',
+  property: null, location: null, title: null, kind: 'promotion', promo_type: null, status: 'unknown',
   verification: 'needs_review', confidence: null, booking_start: null, booking_end: null,
-  conditions: {}, rates: [],
+  stay_start: null, stay_end: null, conditions: {}, rates: [],
 };
-const columns = ['property','location','title','kind','status','verification','confidence','booking_start','booking_end','conditions'];
+const columns = ['property','location','title','kind','promo_type','status','verification','confidence',
+  'booking_start','booking_end','stay_start','stay_end','conditions'];
 
 function asValue(row, db) {
-  const value = Object.fromEntries(columns.map(key => [key, row[key]]));
+  const value = Object.fromEntries(columns.map(key => [key, row[key] ?? null]));
   value.conditions = parse(row.conditions);
   value.rates = db.prepare(`SELECT room,price,original_price,currency,unit,stay_start,stay_end,conditions
     FROM promotion_rates WHERE promotion_id=? ORDER BY id`).all(row.id)
@@ -302,6 +320,7 @@ function writePromotion(db, run, item, time, batchIds, { deferImages = false } =
   const groupMetadata = db.prepare('SELECT metadata FROM groups WHERE id=?').get(item.groupId)?.metadata;
   const property = groupMetadata && parse(groupMetadata).property;
   if (fields.booking_start && fields.booking_end && fields.booking_end < fields.booking_start) return mark('invalid_booking_period');
+  if (fields.stay_start && fields.stay_end && fields.stay_end < fields.stay_start) return mark('invalid_stay_period');
   if (fields.conditions.offer_valid_from && fields.conditions.offer_valid_through &&
     fields.conditions.offer_valid_through < fields.conditions.offer_valid_from) return mark('invalid_offer_period');
   if (!previous && !fields.property && !fields.title) return mark('promotion_identity_missing');
@@ -343,17 +362,23 @@ function writePromotion(db, run, item, time, batchIds, { deferImages = false } =
     return 'unchanged';
   }
   const version = previous ? previous.version + 1 : 1;
-  const values = columns.map(key => key === 'conditions' ? json(fields[key]) : fields[key]);
+  const hasM8 = hasPropertiesTable(db) && hasColumn(db, 'promotions', 'property_id');
+  let propertyId = previous?.property_id ?? null;
+  if (hasM8 && fields.property && (!propertyId || (previous && (fields.property !== old.property || fields.location !== old.location)))) {
+    propertyId = ensureProperty(db, { name: fields.property, province_city: fields.location })?.id ?? propertyId;
+  }
+  const writeCols = hasM8 ? [...columns, 'property_id'] : columns.filter(key => !['promo_type','stay_start','stay_end'].includes(key));
+  const values = writeCols.map(key => key === 'conditions' ? json(fields[key]) : key === 'property_id' ? propertyId : fields[key]);
   let promotionId = previous?.id;
   if (previous) {
-    db.prepare(`UPDATE promotions SET ${columns.map(key => key + '=?').join(',')},
+    db.prepare(`UPDATE promotions SET ${writeCols.map(key => key + '=?').join(',')},
       updated_at=?,version=?,source_order_at=?,source_order_id=? WHERE id=?`)
       .run(...values, time, version, signalTime, signal.id, promotionId);
     db.prepare('DELETE FROM promotion_rates WHERE promotion_id=?').run(promotionId);
   } else {
     promotionId = Number(db.prepare(`INSERT INTO promotions
-      (group_id,supplier,${columns.join(',')},created_at,updated_at,version,source_order_at,source_order_id)
-      VALUES (?,?,${columns.map(() => '?').join(',')},?,?,?,?,?)`).run(
+      (group_id,supplier,${writeCols.join(',')},created_at,updated_at,version,source_order_at,source_order_id)
+      VALUES (?,?,${writeCols.map(() => '?').join(',')},?,?,?,?,?)`).run(
       item.groupId, signal.supplier, ...values, time, time, version, signalTime, signal.id).lastInsertRowid);
   }
   const insertRate = db.prepare(`INSERT INTO promotion_rates(promotion_id,room,price,
@@ -478,7 +503,7 @@ export function queryPromotions(db, filters = {}) {
     expiresFrom ?? null, expiresFrom ?? null, expiresBy ?? null, expiresBy ?? null,
     maxPrice ?? null, currency ?? null, maxPrice ?? null,
     maxPrice ?? null, currency ?? null, currency ?? null, limit).map(row => ({
-    id: row.id, group_id: row.group_id, supplier: row.supplier, version: row.version,
+    id: row.id, group_id: row.group_id, supplier: row.supplier, property_id: row.property_id ?? null, version: row.version,
     updated_at: row.updated_at, ...asValue(row, db), status: row.effective_status, expires_on: row.expires_on,
     archived_at: row.archived_at,
   }));

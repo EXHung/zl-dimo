@@ -155,7 +155,8 @@ async function serviceInstalled(mode, run) {
 }
 
 // Everything the machine needs before scanning. Each item: { id, label, ok, required, detail, install? }.
-export async function checkEnvironment(db, dirs, { chrome, selectors, env = process.env, run = runFile, platform = process.platform } = {}) {
+export async function checkEnvironment(db, dirs, { chrome, selectors, requireCollector = true,
+  env = process.env, run = runFile, platform = process.platform } = {}) {
   const items = [];
   const add = (id, label, ok, required, detail, install) => items.push({ id, label, ok, required, detail,
     ...(install && installCommand(install) ? { install, command: installCommand(install) } : {}) });
@@ -185,11 +186,17 @@ export async function checkEnvironment(db, dirs, { chrome, selectors, env = proc
   const roomy = freeGb === null || freeGb >= 1;
   add('storage', 'Thư mục dữ liệu', writable && roomy, true, !writable ? 'Không ghi được vào thư mục dữ liệu.'
     : freeGb === null ? 'Ghi được.' : 'Còn trống ' + freeGb.toFixed(1).replace('.', ',') + ' GB' + (roomy ? '.' : ', cần ít nhất 1 GB.'));
-  if (dirs.mode === 'live') {
+  if (dirs.mode === 'live' && !requireCollector) {
+    // macOS with the shared Chrome: the dashboard runs the Zalo scan in its own tab, no background task is used.
+    add('service', 'Quét Zalo', true, false, 'Chạy trong dashboard, trên tab Zalo của Chrome DIMO, khi dashboard đang mở. ' +
+      'Không cần tác vụ quét nền.');
+  } else if (dirs.mode === 'live') {
     const service = await serviceInstalled(dirs.mode, run);
     const script = windows ? 'deploy\\windows\\install.ps1 -Live' : 'DIMO_LIVE=1 deploy/macos/install.sh';
     add('service', 'Tác vụ quét nền Zalo', service, true, service ? 'Đã cài, tự chạy khi đăng nhập máy.'
       : 'Chưa cài. Trong thư mục DIMO, chạy ' + script + '.');
+  }
+  if (dirs.mode === 'live') {
     add('selectors', 'Cấu hình Zalo Web', Boolean(selectors), true, selectors ? 'Đã có.' : 'Thiếu tệp cấu hình nhận diện Zalo Web.');
   }
   return items;

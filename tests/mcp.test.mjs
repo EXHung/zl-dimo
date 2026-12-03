@@ -39,7 +39,10 @@ test('MCP stdio lifecycle, schema, strict tools, paged messages, images, ACL and
   try {
     client = await launch(root);
     assert.equal(client.getServerVersion().name, 'dimo-zalo');
-    assert.equal((await client.listTools()).tools.length, 23);
+    const tools = (await client.listTools()).tools.map(tool => tool.name);
+    assert.equal(tools.length, 32);
+    for (const name of ['get_unprocessed_mail_files', 'read_mail_file', 'get_mail_file_image', 'complete_mail_file', 'save_rate_sheet',
+      'get_rate_sheets', 'find_hotels_without_maps', 'save_property_location']) assert.ok(tools.includes(name), name);
     const call = (name, args = {}) => client.callTool({ name, arguments: args }, undefined, { timeout: 5000 });
     assert.equal(parse(await call('get_system_status')).source, 'mock');
     const first = parse(await call('get_messages', { limit: 1 }));
@@ -67,6 +70,15 @@ test('MCP stdio lifecycle, schema, strict tools, paged messages, images, ACL and
     assert.equal(parse(await call('save_supplier_update',{...supplier,groupId:'outside'})).error,'SUPPLIER_SOURCE_SCOPE_MISMATCH');
     assert.equal(parse(await call('save_supplier_update',supplier)).rateSheets,1);
     assert.equal(parse(await call('save_supplier_update',supplier)).rateSheets,1);
+    const facts = parse(await call('save_property_facts', {
+      groupId: 'approved', name: 'Cơ sở Hoa Mẫu', province_city: 'Phú Quốc', star_rating: 5,
+      sources: [{ message_id: 2, fields: ['name'], excerpt: 'Cơ sở Hoa Mẫu' }],
+    }));
+    assert.equal(facts.star_rating, 5);
+    assert.equal(facts.property_key, 'co-so-hoa-mau--phu-quoc');
+    assert.equal(parse(await call('save_property_facts', {
+      groupId: 'outside', name: 'Cơ sở Hoa Mẫu', sources: [{ message_id: 2, excerpt: 'Cơ sở Hoa Mẫu' }],
+    })).error, 'EVIDENCE_SCOPE_MISMATCH');
     const reference = parse(await call('get_processing_reference',{groupId:'approved',term:'dat doan'}));
     assert.equal(reference.experiences.length,1);
     assert.equal(reference.rateSheets[0].rates[0].prices.low,930000);

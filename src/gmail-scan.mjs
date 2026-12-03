@@ -779,7 +779,7 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
                     messageId: msg.messageId,
                     sender: msg.senderEmail || msg.senderName || 'Traveloka',
                     subject: msg.subject,
-                    receivedAt: msg.receivedAt,
+                    receivedAt: msg.receivedAt, body: msg.bodyText?.slice(0, 20000) || undefined,
                     url: detail.url,
                     files: [],
                     records,
@@ -854,7 +854,7 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
                     messageId: msg.messageId,
                     sender: msg.senderEmail || msg.senderName,
                     subject: msg.subject,
-                    receivedAt: msg.receivedAt,
+                    receivedAt: msg.receivedAt, body: msg.bodyText?.slice(0, 20000) || undefined,
                     url: detail.url,
                     files: downloadedFiles,
                     records: [],
@@ -877,7 +877,7 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
               try {
                 importSupplierMail(db, dirs, {
                   mailbox: expected, messageId: msg.messageId, sender: msg.senderEmail || msg.senderName,
-                  subject: msg.subject, receivedAt: msg.receivedAt, url: detail.url, files: [], records: [],
+                  subject: msg.subject, receivedAt: msg.receivedAt, body: msg.bodyText?.slice(0, 20000) || undefined, url: detail.url, files: [], records: [],
                 });
                 if (!existingRow && lookupMail.get(expected.toLowerCase(), msg.messageId)) newMessages++;
               } catch (error) {

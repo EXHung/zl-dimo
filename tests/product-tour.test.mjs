@@ -51,9 +51,11 @@ test('pending tour respects completed, skipped and newer versions', () => {
   assert.deepEqual(pendingTour({ main: { version: 1 } }, registry).steps.map(step => step.title), ['B']);
   assert.deepEqual(pendingTour({}, registry).steps.map(step => step.title), ['A', 'B']);
   assert.equal(pendingTour({ main: { version: 2 } }, registry), null);
-  // Someone who finished the first tour sees only the steps for the analysis panel, the weather and the quota bubble.
+  // Someone who finished the first tour sees only the newer steps; someone who finished version 2 sees only the DIMO sync steps.
   assert.deepEqual(pendingTour({ main: { version: 1, status: 'completed' } }).steps.map(step => step.title),
-    ['Phân tích AI', 'Thời tiết và giao diện', 'Bình quota Codex']);
+    ['Phân tích AI', 'Đẩy dữ liệu lên DIMO', 'Chờ xác nhận ghi đè', 'Thời tiết và giao diện', 'Bình quota Codex']);
+  assert.deepEqual(pendingTour({ main: { version: 2, status: 'completed' } }).steps.map(step => step.title),
+    ['Đẩy dữ liệu lên DIMO', 'Chờ xác nhận ghi đè']);
 });
 
 test('tour progress is stored locally, validated and kept across dashboard restarts', async t => {
@@ -197,7 +199,7 @@ test('first-run product tour guides across screens, adapts to window size and re
   assert.equal(await card.isVisible(), true);
 
   await page.keyboard.press('Enter');
-  await step(2, 'Bảy màn hình chính');
+  await step(2, 'Các màn hình chính');
   await placed(page, 'nav', 'navigation');
   assert.equal(await card.getAttribute('data-side'), 'right');
   // Tab stays inside the card.
@@ -210,20 +212,25 @@ test('first-run product tour guides across screens, adapts to window size and re
   await step(3, 'Thông báo ưu đãi hôm nay');
   await placed(page, 'daily-notice', 'daily notice');
   for (const [number, title, target] of [[4, 'Quét Zalo theo yêu cầu', 'zalo-scan'], [5, 'Phân tích AI', 'ai-analysis'],
-    [6, 'Quét Gmail nhà cung cấp', 'gmail-scan'], [7, 'Model phân tích', 'ai-model']]) {
+    [6, 'Quét Gmail nhà cung cấp', 'gmail-scan'], [7, 'Model phân tích', 'ai-model'],
+    [8, 'Đẩy dữ liệu lên DIMO', 'dimo-sync'], [9, 'Chờ xác nhận ghi đè', 'dimo-pending-nav']]) {
     await card.getByRole('button', { name: 'Tiếp tục', exact: true }).click();
     await step(number, title);
     await placed(page, target, target);
   }
   await card.getByRole('button', { name: 'Tiếp tục', exact: true }).click();
-  await step(8, 'Tra cứu ưu đãi phòng');
+  await step(10, 'Tra cứu ưu đãi phòng');
   assert.equal(await page.locator('#heading').innerText(), 'Ưu đãi phòng');
   await placed(page, 'filters', 'offers filters');
   await card.getByRole('button', { name: 'Quay lại', exact: true }).click();
-  await step(7, 'Model phân tích');
+  await step(9, 'Chờ xác nhận ghi đè');
+  await card.getByRole('button', { name: 'Quay lại', exact: true }).click();
+  await step(8, 'Đẩy dữ liệu lên DIMO');
   assert.equal(await page.locator('#heading').innerText(), 'Thao tác');
   await page.keyboard.press('ArrowRight');
-  await step(8, 'Tra cứu ưu đãi phòng');
+  await step(9, 'Chờ xác nhận ghi đè');
+  await page.keyboard.press('ArrowRight');
+  await step(10, 'Tra cứu ưu đãi phòng');
 
   // The spotlight follows its target through window size changes.
   for (const [width, height] of [[1024, 700], [390, 844], [320, 568], [1366, 900]]) {
@@ -235,29 +242,29 @@ test('first-run product tour guides across screens, adapts to window size and re
   await placed(page, 'filters', 'offers filters after scrolling');
 
   await page.keyboard.press('ArrowRight');
-  await step(9, 'Tin đã quét');
+  await step(11, 'Tin đã quét');
   assert.equal(await page.locator('#heading').innerText(), 'Tin đã quét');
   await placed(page, 'source-tabs', 'message sources');
   await page.keyboard.press('ArrowRight');
-  await step(10, 'Báo cáo theo kỳ');
+  await step(12, 'Báo cáo theo kỳ');
   await placed(page, 'report-export', 'report export');
   assert.deepEqual(await card.locator('.tour-art-files span').allInnerTexts(), ['CSV', 'MD', 'JSON']);
   await page.keyboard.press('ArrowRight');
-  await step(11, 'Trạng thái hệ thống');
+  await step(13, 'Trạng thái hệ thống');
   await placed(page, 'system', 'system status');
   await page.keyboard.press('ArrowRight');
-  await step(12, 'Thời tiết và giao diện');
+  await step(14, 'Thời tiết và giao diện');
   await placed(page, 'weather', 'weather chip');
   await page.keyboard.press('ArrowRight');
-  await step(13, 'Bình quota Codex');
+  await step(15, 'Bình quota Codex');
   await placed(page, 'quota-buddy', 'quota bubble');
   assert.equal(await card.locator('.tour-missing').isHidden(), true);
   await page.keyboard.press('ArrowRight');
-  await step(14, 'Xem lại bất cứ lúc nào');
+  await step(16, 'Xem lại bất cứ lúc nào');
   await placed(page, 'help', 'help button');
   // The last step ends only on an explicit choice.
   await page.keyboard.press('ArrowRight');
-  await step(14, 'Xem lại bất cứ lúc nào');
+  await step(16, 'Xem lại bất cứ lúc nào');
   assert.equal(await activeLabel(), 'Hoàn thành');
   await page.keyboard.press('Enter');
 

@@ -36,7 +36,9 @@ const record = z.discriminatedUnion('kind',[
 ]);
 const ordered = (from,through) => !from || !through || from<=through;
 const schema = z.strictObject({mailbox:z.email(),messageId:key,sender:label,subject:label,
-  receivedAt:z.iso.datetime({offset:true}),url:sourceUrl.optional(),files:z.array(fileInput).max(30),records:z.array(record).max(150)});
+  receivedAt:z.iso.datetime({offset:true}),url:sourceUrl.optional(),
+  // The text of the email itself (hotel name, contact): context for reading its files, never a source of prices alone.
+  body:z.string().max(20000).optional(),files:z.array(fileInput).max(30),records:z.array(record).max(150)});
 
 export const mailFileTypes = {
   '.pdf':'application/pdf', '.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -98,6 +100,9 @@ export function importSupplierMail(db,dirs,input) {
   return transaction(db,()=>{
     db.prepare(`INSERT INTO supplier_mail(mailbox,message_key,sender,subject,received_at,source_url) VALUES(?,?,?,?,?,?)
       ON CONFLICT(mailbox,message_key) DO NOTHING`).run(mailbox,mail.messageId,mail.sender,mail.subject,new Date(mail.receivedAt).toISOString(),mail.url??null);
+    if(mail.body?.trim() && hasColumn(db,'supplier_mail','body')) {
+      db.prepare('UPDATE supplier_mail SET body=? WHERE mailbox=? AND message_key=? AND body IS NULL').run(mail.body.trim(),mailbox,mail.messageId);
+    }
     const source=db.prepare('SELECT id,sender,subject,received_at FROM supplier_mail WHERE mailbox=? AND message_key=?').get(mailbox,mail.messageId);
     if(source.sender!==mail.sender || source.subject!==mail.subject || source.received_at!==new Date(mail.receivedAt).toISOString()) {
       throw new Error('MAIL_SOURCE_CONFLICT');
@@ -111,10 +116,16 @@ export function importSupplierMail(db,dirs,input) {
       const previous=lookup.get(source.id,file.key);
       if(previous && (previous.sha256!==file.digest || previous.name!==file.name || previous.mime!==file.mime)) throw new Error('MAIL_FILE_SOURCE_CONFLICT');
     }
+    // A new file nobody has normalised in this import waits for the analysis, which reads it and saves its rate sheet.
+    const queue=hasTable(db,'mail_file_analysis') ? db.prepare(`INSERT INTO mail_file_analysis(mail_file_id,status,queued_at,updated_at)
+      VALUES(?,'pending',?,?) ON CONFLICT(mail_file_id) DO NOTHING`) : null;
+    const described=new Set(mail.records.map(item=>item.sourceFile).filter(Boolean));
+    const queuedAt=new Date().toISOString();
     for(const file of files) {
       saveBlob(dirs,file.data);
-      db.prepare(`INSERT INTO supplier_mail_files(mail_id,attachment_key,name,mime,bytes,sha256) VALUES(?,?,?,?,?,?)
+      const added=db.prepare(`INSERT INTO supplier_mail_files(mail_id,attachment_key,name,mime,bytes,sha256) VALUES(?,?,?,?,?,?)
         ON CONFLICT(mail_id,attachment_key) DO NOTHING`).run(source.id,file.key,file.name,file.mime,file.size,file.digest);
+      if(queue && added.changes && !described.has(file.key)) queue.run(Number(added.lastInsertRowid),queuedAt,queuedAt);
     }
     // created_at keeps the first time DIMO stored a record; re-imports only refresh the payload.
     const stamped=hasColumn(db,'supplier_mail_records','created_at');
@@ -126,6 +137,7 @@ export function importSupplierMail(db,dirs,input) {
   });
 }
 
+const hasTable = (db,name) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 export const hasMailTables = db => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='supplier_mail_files'").get();
 // The dashboard never migrates, so newer columns are used only once another DIMO command has applied them.
 export const hasColumn = (db,table,column) => !!db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name=?').get(table,column);

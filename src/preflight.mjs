@@ -65,7 +65,7 @@ async function checkChrome(db, dirs, signal) {
   };
 }
 
-function checkZalo(db, dirs) {
+async function checkZalo(db, dirs, { sharedChrome, zaloScans, signal }) {
   const status = systemStatus(db);
   const accountId = setting(db, 'account_id', null);
   if (!accountId) {
@@ -73,6 +73,34 @@ function checkZalo(db, dirs) {
       ok: false, step: 'zalo', code: 'LOGIN_REQUIRED', canLogin: true,
       message: 'Chưa thiết lập tài khoản Zalo trên máy này. Hãy đăng nhập Zalo rồi kiểm tra lại.',
     };
+  }
+  // macOS: the dashboard's Chrome holds the Zalo profile and the dashboard runs the scan. The session is read in
+  // DIMO's one Zalo tab, between two reads of the scan, unless the scan has just confirmed it.
+  if (sharedChrome && zaloScans) {
+    const ready = { ok: true, step: 'zalo', detail: 'Đã xác minh phiên Zalo trong Chrome DIMO. Các nút quét chạy khi dashboard đang mở.' };
+    if (status.browser_session === 'connected' && !status.heartbeat_stale && zaloScans.running()) return ready;
+    if (signal?.aborted) throw new Error('PREFLIGHT_ABORTED');
+    let code = null;
+    try {
+      await zaloScans.verify(accountId);
+    } catch (error) {
+      code = Object.hasOwn(zaloSessionFaults, error.message) ? error.message : 'WEB_APP_NOT_READY';
+    }
+    if (signal?.aborted) throw new Error('PREFLIGHT_ABORTED');
+    setSetting(db, 'browser_session', code ?? 'connected');
+    if (code) {
+      const canLogin = code === 'LOGIN_REQUIRED' || code === 'ACCOUNT_MISMATCH';
+      return { ok: false, step: 'zalo', code, canLogin, message: canLogin
+        ? 'Mở tab Zalo trong Chrome DIMO và đăng nhập tài khoản đã cấu hình, rồi bấm Thử lại.'
+        : zaloSessionFaults[code] };
+    }
+    // A background scan that stopped itself for a sign-in resumes now, as after Mở đăng nhập Zalo on Windows.
+    const paused = !setting(db, 'enabled', false) && setting(db, 'collector_status') === 'action_required';
+    if (paused && db.prepare("SELECT 1 FROM groups WHERE state='active' AND open_approved=1").get()) {
+      setSetting(db, 'enabled', true);
+      setSetting(db, 'collector_status', 'connecting');
+    }
+    return ready;
   }
   if (Object.hasOwn(zaloSessionFaults, status.browser_session)) {
     return {
@@ -95,10 +123,12 @@ function checkZalo(db, dirs) {
 }
 
 // First step: everything the machine needs, with an install button for what can be installed from a terminal.
-async function checkSystem(db, dirs, { environment = checkEnvironment } = {}) {
+async function checkSystem(db, dirs, { environment = checkEnvironment, sharedChrome } = {}) {
   let selectors = false;
   if (dirs.mode === 'live') { try { loadWebSelectors(dirs); selectors = true; } catch {} }
-  const items = await environment(db, dirs, { chrome: Boolean(desktopChromeExecutable()), selectors });
+  const items = await environment(db, dirs, {
+    chrome: Boolean(desktopChromeExecutable()), selectors, requireCollector: !sharedChrome,
+  });
   const blocking = items.filter(item => item.required && !item.ok);
   const optional = items.filter(item => !item.required && !item.ok);
   if (blocking.length) {
@@ -196,8 +226,22 @@ export async function checkPreflightStep(db, dirs, step, options = {}) {
     return { ok: false, step: parsed, demo: true, message: demoDetails[parsed] };
   }
   if (parsed === 'system') return checkSystem(db, dirs, options);
-  if (parsed === 'chrome') return checkChrome(db, dirs, options.signal);
-  if (parsed === 'zalo') return checkZalo(db, dirs);
+  if (parsed === 'chrome') {
+    if (options.sharedChrome) {
+      try {
+        await options.sharedChrome.ready();
+        return { ok: true, step: 'chrome', detail: 'Dashboard, Zalo và Gmail dùng chung hồ sơ Chrome của DIMO.' };
+      } catch (error) {
+        const code = ['BROWSER_PROFILE_IN_USE', 'BROWSER_LAUNCH_TIMEOUT'].includes(error.message) ? error.message : 'BROWSER_UNAVAILABLE';
+        return { ok: false, step: 'chrome', code, message: {
+          BROWSER_PROFILE_IN_USE: 'Một cửa sổ Chrome DIMO cũ vẫn đang giữ hồ sơ này. Thoát hẳn Chrome đó (Cmd+Q) rồi bấm lại shortcut Dimo Travel.',
+          BROWSER_LAUNCH_TIMEOUT: 'Chrome DIMO khởi động quá lâu. Đợi máy rảnh hơn rồi bấm lại shortcut Dimo Travel.',
+        }[code] ?? 'Không mở được hồ sơ Chrome của DIMO. Kiểm tra Google Chrome đã cài, rồi bấm Thử lại.' };
+      }
+    }
+    return checkChrome(db, dirs, options.signal);
+  }
+  if (parsed === 'zalo') return checkZalo(db, dirs, options);
   if(parsed==='gmail') {
     const expected=setting(db,'mail_expected_account');
     if(!expected) return {ok:false,step:'gmail',code:'MAIL_ACCOUNT_REQUIRED',message:'DIMO chưa cấu hình hộp thư cần kiểm tra.'};

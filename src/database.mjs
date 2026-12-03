@@ -155,6 +155,275 @@ const migrations = [
   );
   CREATE INDEX image_requests_status ON image_requests(status, message_id);
   `,
+  // L1: local hotel profiles to gather evidenced facts for DIMO sync, promo_type hint and promotion-level stay dates.
+  `
+  CREATE TABLE properties (
+    id INTEGER PRIMARY KEY,
+    property_key TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    province_city TEXT,
+    address TEXT,
+    phone TEXT,
+    email TEXT,
+    star_rating INTEGER CHECK(star_rating IS NULL OR (star_rating BETWEEN 1 AND 5)),
+    website_url TEXT,
+    evidence TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE promotions ADD COLUMN property_id INTEGER REFERENCES properties(id);
+  ALTER TABLE promotions ADD COLUMN promo_type TEXT;
+  ALTER TABLE promotions ADD COLUMN stay_start TEXT;
+  ALTER TABLE promotions ADD COLUMN stay_end TEXT;
+  CREATE INDEX promotions_property ON promotions(property_id);
+  `,
+  // L2-L4b: local copy of DIMO sync runs, item statuses, pending confirmations and confirmed hotel contracts.
+  `
+  CREATE TABLE dimo_runs (
+    run_id TEXT PRIMARY KEY,
+    client_run_id TEXT NOT NULL,
+    dry_run INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    counts TEXT NOT NULL DEFAULT '{}',
+    items TEXT NOT NULL DEFAULT '[]',
+    error TEXT
+  );
+  CREATE INDEX dimo_runs_started ON dimo_runs(started_at DESC);
+  CREATE TABLE dimo_item_results (
+    ref TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('hotel','promotion','contract')),
+    external_id TEXT,
+    result TEXT NOT NULL,
+    dimo_id TEXT,
+    pending_id TEXT,
+    upload_id TEXT,
+    promo_type TEXT,
+    type_note TEXT,
+    scan_status TEXT,
+    error_code TEXT,
+    message TEXT,
+    review_status TEXT,
+    review_label TEXT,
+    dimo_state TEXT,
+    state_label TEXT,
+    superseded_by TEXT,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX dimo_item_results_external ON dimo_item_results(external_id);
+  CREATE TABLE dimo_pending_cache (
+    pending_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    hotel_ref TEXT,
+    reason TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE property_contracts (
+    id INTEGER PRIMARY KEY,
+    property_id INTEGER NOT NULL REFERENCES properties(id),
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('attachment','mail_file')),
+    attachment_id INTEGER REFERENCES attachments(id),
+    mail_file_id INTEGER REFERENCES supplier_mail_files(id),
+    sha256 TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    media_type TEXT,
+    size_bytes INTEGER NOT NULL,
+    contract_number TEXT,
+    valid_from TEXT,
+    valid_to TEXT,
+    supplier TEXT,
+    status TEXT NOT NULL DEFAULT 'confirmed' CHECK(status IN ('confirmed','rejected')),
+    confirmed_by TEXT,
+    confirmed_at TEXT NOT NULL,
+    CHECK((source_kind='attachment' AND attachment_id IS NOT NULL AND mail_file_id IS NULL) OR
+          (source_kind='mail_file' AND mail_file_id IS NOT NULL AND attachment_id IS NULL))
+  );
+  CREATE UNIQUE INDEX property_contracts_attachment ON property_contracts(property_id, attachment_id) WHERE attachment_id IS NOT NULL;
+  CREATE UNIQUE INDEX property_contracts_mail_file ON property_contracts(property_id, mail_file_id) WHERE mail_file_id IS NOT NULL;
+  `,
+  // Rate sheets read by the analysis from partner files (Zalo attachments and email files), one evidenced row per price,
+  // kept apart from promotions; the email files waiting for that analysis; verified Google Maps places of hotels.
+  `
+  CREATE TABLE rate_sheets (
+    id INTEGER PRIMARY KEY,
+    sheet_key TEXT NOT NULL UNIQUE,
+    property_id INTEGER REFERENCES properties(id),
+    property TEXT NOT NULL,
+    location TEXT,
+    rate_type TEXT NOT NULL CHECK(rate_type IN ('TA','CONTRACT','NET','PUBLIC','OTHER')),
+    title TEXT,
+    supplier TEXT,
+    file_sha256 TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    file_mime TEXT,
+    file_bytes INTEGER NOT NULL,
+    currency TEXT,
+    booking_start TEXT,
+    booking_end TEXT,
+    stay_start TEXT,
+    stay_end TEXT,
+    conditions TEXT NOT NULL DEFAULT '{}',
+    evidence TEXT NOT NULL DEFAULT '[]',
+    verification TEXT NOT NULL CHECK(verification IN ('needs_review','unverified','verified')),
+    issues TEXT NOT NULL DEFAULT '[]',
+    engine TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    reviewed_by TEXT,
+    reviewed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX rate_sheets_property ON rate_sheets(property_id, rate_type);
+  CREATE TABLE rate_sheet_lines (
+    id INTEGER PRIMARY KEY,
+    sheet_id INTEGER NOT NULL REFERENCES rate_sheets(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    room TEXT NOT NULL,
+    guests INTEGER,
+    occupancy TEXT,
+    meal_plan TEXT,
+    price INTEGER,
+    currency TEXT,
+    unit TEXT,
+    booking_start TEXT,
+    booking_end TEXT,
+    stay_start TEXT,
+    stay_end TEXT,
+    season TEXT,
+    day_type TEXT,
+    days TEXT,
+    conditions TEXT NOT NULL DEFAULT '{}',
+    excerpt TEXT NOT NULL,
+    page INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('ok','needs_review')),
+    issues TEXT NOT NULL DEFAULT '[]',
+    UNIQUE(sheet_id, position)
+  );
+  CREATE TABLE rate_sheet_sources (
+    sheet_id INTEGER NOT NULL REFERENCES rate_sheets(id) ON DELETE CASCADE,
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('attachment','mail_file')),
+    group_id TEXT,
+    message_id INTEGER REFERENCES messages(id),
+    attachment_id INTEGER REFERENCES attachments(id),
+    mail_file_id INTEGER REFERENCES supplier_mail_files(id),
+    saved_at TEXT NOT NULL,
+    CHECK((source_kind='attachment' AND attachment_id IS NOT NULL AND mail_file_id IS NULL) OR
+          (source_kind='mail_file' AND mail_file_id IS NOT NULL AND attachment_id IS NULL))
+  );
+  CREATE UNIQUE INDEX rate_sheet_sources_attachment ON rate_sheet_sources(sheet_id, attachment_id) WHERE attachment_id IS NOT NULL;
+  CREATE UNIQUE INDEX rate_sheet_sources_mail_file ON rate_sheet_sources(sheet_id, mail_file_id) WHERE mail_file_id IS NOT NULL;
+  ALTER TABLE supplier_mail ADD COLUMN body TEXT;
+  CREATE TABLE mail_file_analysis (
+    mail_file_id INTEGER PRIMARY KEY REFERENCES supplier_mail_files(id),
+    status TEXT NOT NULL CHECK(status IN ('pending','done','needs_review','irrelevant')),
+    lease_engine TEXT,
+    lease_until TEXT,
+    text TEXT,
+    text_status TEXT,
+    outcome TEXT,
+    reason TEXT,
+    engine TEXT,
+    queued_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX mail_file_analysis_status ON mail_file_analysis(status, mail_file_id);
+  ALTER TABLE properties ADD COLUMN google_maps_url TEXT;
+  ALTER TABLE properties ADD COLUMN maps_status TEXT;
+  ALTER TABLE properties ADD COLUMN maps_evidence TEXT;
+  CREATE TABLE dimo_item_results_v2 (
+    ref TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('hotel','promotion','contract','rate_sheet')),
+    external_id TEXT,
+    result TEXT NOT NULL,
+    dimo_id TEXT,
+    pending_id TEXT,
+    upload_id TEXT,
+    promo_type TEXT,
+    type_note TEXT,
+    scan_status TEXT,
+    error_code TEXT,
+    message TEXT,
+    review_status TEXT,
+    review_label TEXT,
+    dimo_state TEXT,
+    state_label TEXT,
+    superseded_by TEXT,
+    updated_at TEXT NOT NULL,
+    maps_result TEXT,
+    maps_pending_id TEXT,
+    warnings TEXT
+  );
+  INSERT INTO dimo_item_results_v2(ref,kind,external_id,result,dimo_id,pending_id,upload_id,promo_type,type_note,scan_status,
+    error_code,message,review_status,review_label,dimo_state,state_label,superseded_by,updated_at)
+    SELECT ref,kind,external_id,result,dimo_id,pending_id,upload_id,promo_type,type_note,
+    scan_status,error_code,message,review_status,review_label,dimo_state,state_label,superseded_by,updated_at FROM dimo_item_results;
+  DROP TABLE dimo_item_results;
+  ALTER TABLE dimo_item_results_v2 RENAME TO dimo_item_results;
+  CREATE INDEX dimo_item_results_external ON dimo_item_results(external_id);
+  `,
+  // 11: the Google Drive album of a hotel and its photos sorted into DIMO room types (contract v3). One row per Drive
+  // file of the album: what was read from Drive, what the image check and the AI found, the operator's choice and
+  // what DIMO answered. Downloaded files live in the store's photo cache, outside Git and the backup.
+  `
+  ALTER TABLE properties ADD COLUMN gdrive_album_url TEXT;
+  ALTER TABLE dimo_item_results ADD COLUMN album_result TEXT;
+  ALTER TABLE dimo_item_results ADD COLUMN album_pending_id TEXT;
+  CREATE TABLE room_photos (
+    id INTEGER PRIMARY KEY,
+    property_id INTEGER NOT NULL REFERENCES properties(id),
+    folder_id TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    resource_key TEXT,
+    name TEXT NOT NULL,
+    folder_path TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER,
+    md5 TEXT,
+    modified_at TEXT,
+    local_status TEXT NOT NULL DEFAULT 'listed'
+      CHECK(local_status IN ('listed','ready','too_large','too_small','download_failed','broken','cannot_convert','gone')),
+    original_sha256 TEXT,
+    width INTEGER,
+    height INTEGER,
+    format TEXT,
+    phash TEXT,
+    sharpness REAL,
+    brightness REAL,
+    send_sha256 TEXT,
+    send_mime TEXT,
+    send_size INTEGER,
+    converted INTEGER NOT NULL DEFAULT 0,
+    ai_label TEXT,
+    ai_confidence REAL,
+    ai_reason TEXT,
+    ai_scene TEXT,
+    ai_poor INTEGER,
+    ai_engine TEXT,
+    ai_at TEXT,
+    plan_state TEXT CHECK(plan_state IN ('proposed','excluded','chosen')),
+    plan_by TEXT CHECK(plan_by IN ('auto','operator')),
+    plan_room TEXT,
+    plan_note TEXT,
+    plan_reason TEXT,
+    result TEXT,
+    status TEXT,
+    photo_id TEXT,
+    sent_room TEXT,
+    sent_sha256 TEXT,
+    error_code TEXT,
+    message TEXT,
+    reject_reason TEXT,
+    sent_at TEXT,
+    checked_at TEXT,
+    listed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(property_id, file_id)
+  );
+  CREATE INDEX room_photos_property ON room_photos(property_id, local_status);
+  `,
 ];
 
 export function openStore(dirs) {
@@ -169,6 +438,7 @@ export function openStore(dirs) {
         db.exec(migrations[index]);
         db.exec('PRAGMA user_version=' + (index + 1));
       }
+      backfillLegacyProperties(db);
       db.prepare('INSERT OR IGNORE INTO settings VALUES (?,?)').run('mode', json(dirs.mode));
       if (setting(db, 'mode') !== dirs.mode) throw new Error('DATA_DIRECTORY_MODE_MISMATCH');
     });
@@ -176,6 +446,32 @@ export function openStore(dirs) {
   } catch (error) {
     db.close();
     throw error;
+  }
+}
+
+function backfillLegacyProperties(db) {
+  const unlinked = db.prepare('SELECT id,property,location FROM promotions WHERE property IS NOT NULL AND property_id IS NULL ORDER BY id').all();
+  if (!unlinked.length) return;
+  const slug = value => fold(String(value ?? '').normalize('NFKC')).replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '');
+  const makeKey = (name, province) => {
+    const base = slug(name);
+    if (!base) return null;
+    const prov = province ? slug(province) : '';
+    const combined = prov ? base + '--' + prov : base;
+    return combined.length <= 180 ? combined : combined.slice(0, 171).replace(/-+$/gu, '') + '-' + sha256(combined).slice(0, 8);
+  };
+  const find = db.prepare('SELECT id FROM properties WHERE property_key=?');
+  const insert = db.prepare('INSERT INTO properties(property_key,name,province_city,created_at,updated_at) VALUES (?,?,?,?,?)');
+  const link = db.prepare('UPDATE promotions SET property_id=? WHERE id=?');
+  const time = now();
+  for (const row of unlinked) {
+    const name = String(row.property ?? '').trim();
+    const province = row.location?.trim() || null;
+    const key = makeKey(name, province);
+    if (!key) continue;
+    let target = find.get(key)?.id;
+    if (!target) target = Number(insert.run(key, name, province, time, time).lastInsertRowid);
+    link.run(target, row.id);
   }
 }
 

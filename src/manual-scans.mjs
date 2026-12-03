@@ -13,6 +13,7 @@ import { aiAllowed, imageQueueSummary } from './extraction.mjs';
 import { quotaBlock, quotaMessage, recordQuotaSample, refreshCodexQuota } from './codex-quota.mjs';
 import { allowedGroupNames } from './group-exclusions.mjs';
 import { fold, isContact, now, project } from './runtime.mjs';
+import { mailAiAllowed, mailPendingCount } from './rate-sheets.mjs';
 
 // 'catalog' lists groups and 'contacts' lists 1–1 chats; both only read the conversation list. The message scans
 // ('next', 'history', 'saved', 'retry') read every approved group and 1–1 chat, each from its own checkpoint.
@@ -39,6 +40,10 @@ export function scanStatus(db) {
   return job;
 }
 
+export function scanInProgress(db) {
+  return busy.has(scanStatus(db)?.status);
+}
+
 export function scanFailures(db) {
   const job=scanStatus(db);
   const previous=setting(db,failureKey) ?? (!busy.has(job?.status) && job?.errors?.length ?
@@ -53,11 +58,13 @@ export function scanFailures(db) {
   return {kind:previous.kind,rows:[...rows.values()]};
 }
 
-export function requestManualScan(db,kind) {
+// hosted: the dashboard runs the collector itself (macOS). The scan buttons then work whether or not the periodic
+// background round is switched on.
+export function requestManualScan(db,kind,{hosted=false}={}) {
   return transaction(db,()=>{
     const prior=scanStatus(db);
     const heartbeat=setting(db,'heartbeat');
-    if(!setting(db,'enabled',false) || !heartbeat || Date.now()-Date.parse(heartbeat)>240000) throw new Error('SCAN_COLLECTOR_REQUIRED');
+    if(!(hosted || setting(db,'enabled',false)) || !heartbeat || Date.now()-Date.parse(heartbeat)>240000) throw new Error('SCAN_COLLECTOR_REQUIRED');
     if(busy.has(prior?.status) && Date.now()-Date.parse(prior.updatedAt)<240000) throw new Error('SCAN_IN_PROGRESS');
     const job={id:randomUUID(),kind:manualScanKind.parse(kind),status:'queued',updatedAt:now(),groups:0,done:0,saved:0,partial:0,errors:[]};
     const failures=scanFailures(db);
@@ -124,6 +131,8 @@ export const batchesPerSession = 5;
 const analysisPrompt =
   'Đọc AGENTS.md và prompts/DAILY_EXTRACTION.md. Chạy quy trình phân tích tồn đọng qua MCP dimo-zalo. ' +
   'Chỉ đọc dữ liệu đối tác qua MCP. Dùng nguồn giá đã đăng ký khi phù hợp. Giữ bằng chứng và báo số tin còn tồn. ' +
+  'Xử lý cả tệp email đang chờ (get_unprocessed_mail_files) và tìm địa điểm Google Maps cho khách sạn chưa có (find_hotels_without_maps). ' +
+  'Chỉ tìm web bằng tên khách sạn và tỉnh/thành, không đưa nội dung tin, giá hay thông tin liên hệ vào truy vấn. ' +
   'Lượt này xử lý tối đa ' + batchesPerSession + ' lô rồi dừng; hệ thống sẽ mở lượt mới cho phần còn lại. ' +
   'Không mở trình duyệt Zalo, không gửi tin nhắn, không tạo tệp trung gian hoặc sửa cấu hình.';
 // The pass the user starts with "Tiếp tục bằng Codex": only messages another engine left for an image reader.
@@ -177,6 +186,8 @@ export function codexArgs(dirs, { model = null, queue = 'pending' } = {}) {
     '-c', 'mcp_servers.dimo-zalo.args=' + JSON.stringify([cli, 'mcp', '--live', '--data-dir', dirs.root]),
     '-c', 'mcp_servers.dimo-zalo.env.DIMO_EXTRACTOR="codex"',
     ...(queue === 'image' ? ['-c', 'mcp_servers.dimo-zalo.env.DIMO_QUEUE="image"'] : []),
+    // Live web search lets the analysis find and check a hotel's Google Maps place against its official website.
+    ...(queue === 'image' ? [] : ['-c', 'web_search="live"']),
     prompt];
 }
 
@@ -200,8 +211,9 @@ export function analysisArgs(db, dirs) {
   return codexArgs(dirs, { model: engine.id ?? null });
 }
 
+// Zalo messages and email files waiting for the analysis.
 export const pendingCount=db=>db.prepare(`SELECT COUNT(*) AS count FROM messages m JOIN groups g ON g.id=m.group_id
-  WHERE g.state='active' AND m.processing_status='pending'`).get().count;
+  WHERE g.state='active' AND m.processing_status='pending'`).get().count + mailPendingCount(db);
 
 // Runs short analysis sessions one after another until nothing is pending, a session makes no progress,
 // or the overall budget is used. Each session starts with a clean context. When only messages that need an image
@@ -212,7 +224,7 @@ export const pendingCount=db=>db.prepare(`SELECT COUNT(*) AS count FROM messages
 export async function analyze(db,dirs,signal,{runSession=analysisSession,maxSessions=12,budgetMs=45*60000,
   quota=runSession===analysisSession ? options=>refreshCodexQuota(db,options) : null}={}) {
   if(dirs.mode!=='live') return 'synthetic';
-  if(!aiAllowed(db)) return 'approval_required';
+  if(!aiAllowed(db) && !mailAiAllowed(db)) return 'approval_required';
   const settled=()=>imageQueueSummary(db).waiting ? 'image_required' : 'processed';
   if(!pendingCount(db)) return imageQueueSummary(db).waiting ? 'image_required' : 'no_pending';
   const gate=quota && analysisEngine(db).provider==='codex' ? quota : null;
@@ -240,7 +252,7 @@ export async function analyze(db,dirs,signal,{runSession=analysisSession,maxSess
   return result;
 }
 
-const hasPending=db=>!!db.prepare(`SELECT 1 FROM messages m JOIN groups g ON g.id=m.group_id
+const hasPending=db=>mailPendingCount(db)>0 || !!db.prepare(`SELECT 1 FROM messages m JOIN groups g ON g.id=m.group_id
   WHERE g.state='active' AND m.processing_status='pending' LIMIT 1`).get();
 const sessionKey='analysis_last_session';
 

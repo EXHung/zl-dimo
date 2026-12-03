@@ -17,7 +17,7 @@
 export const tours = {
   main: {
     id: 'main',
-    version: 2,
+    version: 3,
     auto: true,
     menu: { label: 'Xem lại hướng dẫn', hint: 'Làm quen các màn hình chính' },
     steps: [
@@ -28,8 +28,8 @@ export const tours = {
       },
       {
         target: 'nav', placement: 'right',
-        title: 'Bảy màn hình chính',
-        text: 'Thao tác để quét và sao chép thông báo. Ưu đãi phòng, Giá TA, Tin đã quét và Hết hạn để tra cứu. Nhóm & lượt quét và Báo cáo để theo dõi độ phủ dữ liệu.',
+        title: 'Các màn hình chính',
+        text: 'Thao tác để quét, sao chép thông báo và đẩy lên DIMO. Ưu đãi phòng, Khách sạn, Chờ xác nhận, Giá TA, Tin đã quét và Hết hạn để tra cứu và xử lý. Nhóm & lượt quét và Báo cáo để theo dõi độ phủ dữ liệu.',
       },
       {
         target: 'daily-notice', view: 'operations', art: 'notice',
@@ -55,6 +55,16 @@ export const tours = {
         target: 'ai-model', view: 'operations',
         title: 'Model phân tích',
         text: 'Chọn model Codex hoặc Gemini dùng để đọc tin và trích xuất ưu đãi. Bấm Quét model để cập nhật danh sách có trên máy.',
+      },
+      {
+        target: 'dimo-sync', view: 'operations', since: 3,
+        title: 'Đẩy dữ liệu lên DIMO',
+        text: 'Sau khi dán khóa kết nối trong Kiểm tra hệ thống, bấm Đẩy lên DIMO để gửi hồ sơ khách sạn, ưu đãi và hợp đồng đã xác nhận. Bạn có thể bấm Xem trước để kiểm tra trước khi ghi.',
+      },
+      {
+        target: 'dimo-pending-nav', placement: 'right', since: 3,
+        title: 'Chờ xác nhận ghi đè',
+        text: 'Mục trùng trên DIMO hiện tại đây kèm bảng so sánh hai bên. Bạn chọn Ghi đè, Chỉ liên kết, chọn khách sạn hoặc Bỏ qua; mọi thay đổi chỉ chạy khi bạn bấm.',
       },
       {
         target: 'filters', view: 'offers',
