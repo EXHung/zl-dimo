@@ -376,6 +376,7 @@ const migrations = [
     property_id INTEGER NOT NULL REFERENCES properties(id),
     folder_id TEXT NOT NULL,
     file_id TEXT NOT NULL,
+    resource_key TEXT,
     name TEXT NOT NULL,
     folder_path TEXT NOT NULL DEFAULT '',
     mime_type TEXT NOT NULL,

@@ -87,7 +87,7 @@ function fakeImages(traits = new Map()) {
 
 // Drive v3 stand-in: folders and files by id, list with q="'<id>' in parents and trashed = false", media download.
 function fakeDrive(tree, { limits = [] } = {}) {
-  const state = { downloads: [], lists: 0, auth: new Set() };
+  const state = { downloads: [], lists: 0, auth: new Set(), keys: [] };
   const fetchImpl = async (url, init) => {
     state.auth.add(init.headers.Authorization);
     const parsed = new URL(url);
@@ -102,6 +102,7 @@ function fakeDrive(tree, { limits = [] } = {}) {
     const id = decodeURIComponent(parsed.pathname.split('/').pop());
     const file = Object.values(tree).flat().find(item => item.id === id);
     state.downloads.push(id);
+    if (init.headers['X-Goog-Drive-Resource-Keys']) state.keys.push(init.headers['X-Goog-Drive-Resource-Keys']);
     return new Response(file.bytes, { status: 200, headers: { 'content-length': String(file.bytes.length) } });
   };
   return { state, fetchImpl };
@@ -213,7 +214,7 @@ test('the Drive album is read three levels deep, images only, downloaded once an
   const tree = {
     [folderId]: [
       { id: 'fold-deluxe', name: 'Deluxe Garden View', mimeType: 'application/vnd.google-apps.folder' },
-      { id: 'f-lobby', name: 'lobby.png', mimeType: 'image/png', bytes: stripes(5) },
+      { id: 'f-lobby', name: 'lobby.png', mimeType: 'image/png', bytes: stripes(5), resourceKey: '0-lobbyKey' },
       { id: 'f-pdf', name: 'bang-gia.pdf', mimeType: 'application/pdf', bytes: Buffer.from('%PDF-1.4') },
       { id: 'f-doc', name: 'Ghi chú', mimeType: 'application/vnd.google-apps.document' },
       { id: 'f-big', name: 'panorama.jpg', mimeType: 'image/jpeg', size: 41 * 1024 * 1024, bytes: Buffer.from('not read') },
@@ -244,6 +245,8 @@ test('the Drive album is read three levels deep, images only, downloaded once an
   assert.equal(rows.find(row => row.file_id === 'f-d1').md5, md5(deluxe));
   assert.equal(drive.state.downloads.includes('f-big'), false, 'over 40 MB is never downloaded');
   assert.equal(first.downloaded, 4);
+  assert.deepEqual(drive.state.keys, ['f-lobby/0-lobbyKey'], 'a file shared with a resource key is downloaded with it');
+  assert.equal(db.prepare("SELECT resource_key FROM room_photos WHERE file_id='f-lobby'").get().resource_key, '0-lobbyKey');
 
   const again = await scanAlbum(db, dirs, { propertyId, drive: client, images });
   assert.equal(again.downloaded, 0);
@@ -379,7 +382,10 @@ function fakeDimo({ scopes = ['hotels:write', 'photos:write'], script = {}, snap
     const next = script[entry.ref]?.shift();
     if (next === 'network') throw new TypeError('fetch failed');
     if (next === 'network-after-save') { state.uploads.set(entry.ref, entry); throw new TypeError('socket hang up'); }
-    if (next) return new Response(JSON.stringify(next.body ?? {}), { status: next.status, headers: next.headers ?? {} });
+    if (next) {
+      next.after?.(state);
+      return new Response(JSON.stringify(next.body ?? {}), { status: next.status, headers: next.headers ?? {} });
+    }
     const duplicate = state.uploads.has(entry.ref);
     state.uploads.set(entry.ref, entry);
     return Response.json({ result: duplicate ? 'DUPLICATE' : 'RECEIVED', photo_id: 'ph-' + entry.ref.slice(6), room_name: entry.room,
@@ -403,14 +409,20 @@ test('photos go one by one as multipart with six fields; a key without photos:wr
     'drive:d1': [{ status: 429, headers: { 'retry-after': '7' }, body: {} }],
     'drive:s1': ['network-after-save'],
   } });
+  db.prepare("UPDATE room_photos SET resource_key='0-key_d5' WHERE file_id='d5'").run();
+  db.prepare("UPDATE room_photos SET plan_note=NULL, ai_reason='' WHERE file_id='s2'").run();
   const result = await sendRoomPhotos(db, dirs, { propertyId, client: client(dimo.fetchImpl), hotelId: 'h_test', images });
   assert.equal(result.stopped, null);
+  const allowed = ['file', 'room_name', 'ref', 'source_sha256', 'source_url', 'note'];
   for (const post of dimo.state.posts) {
-    assert.deepEqual(post.fields, ['file', 'room_name', 'ref', 'source_sha256', 'source_url', 'note']);
+    assert.deepEqual(post.fields.filter(field => !allowed.includes(field)), [], 'no field beyond the six');
+    for (const field of ['file', 'room_name', 'ref', 'source_sha256']) assert.ok(post.fields.includes(field));
     assert.equal(post.sha, sha256(post.bytes), 'source_sha256 is the hash of the bytes sent');
-    assert.equal(post.source_url, 'https://drive.google.com/file/d/' + post.ref.slice(6) + '/view');
-    assert.ok(post.note.length > 0 && post.note.length <= 300);
+    assert.ok(post.note === null || (post.note.length > 0 && post.note.length <= 300));
   }
+  assert.equal(dimo.state.posts.find(post => post.ref === 'drive:d1').source_url, 'https://drive.google.com/file/d/d1/view');
+  assert.equal(dimo.state.posts.find(post => post.ref === 'drive:d5').source_url, 'https://drive.google.com/file/d/d5/view?resourcekey=0-key_d5');
+  assert.equal(dimo.state.posts.find(post => post.ref === 'drive:s2').fields.includes('note'), false, 'an empty note is left out');
   assert.ok(sleeps.includes(7000), '429 waits exactly Retry-After');
   const heicPost = dimo.state.posts.find(post => post.ref === 'drive:d5');
   assert.equal(heicPost.type, 'image/jpeg');
@@ -419,6 +431,8 @@ test('photos go one by one as multipart with six fields; a key without photos:wr
   const suite = dimo.state.posts.filter(post => post.ref === 'drive:s1');
   assert.equal(suite.length, 2, 'a dropped connection is retried with the same request');
   assert.equal(suite[0].sha, suite[1].sha);
+  assert.equal(suite[0].ref, suite[1].ref);
+  assert.ok(suite[0].bytes.equals(suite[1].bytes), 'the retry sends the same bytes');
   const row = ref => ({ ...db.prepare('SELECT result,status,photo_id,sent_room FROM room_photos WHERE file_id=?').get(ref) });
   assert.deepEqual(row('s1'), { result: 'DUPLICATE', status: 'PENDING', photo_id: 'ph-s1', sent_room: 'Suite Ocean' });
   assert.deepEqual(row('d1'), { result: 'RECEIVED', status: 'PENDING', photo_id: 'ph-d1', sent_room: 'Deluxe Garden View' });
@@ -513,8 +527,24 @@ test('each DIMO photo error leads to its own action', async t => {
   await sendRoomPhotos(db, dirs, { propertyId, client: client(later.fetchImpl), hotelId: 'h_test', images });
   assert.equal(later.state.posts.some(post => post.ref === 'drive:d1'), false);
 
-  r = await outcome({ 'drive:d1': [error(409, 'PENDING_FULL', 'Hạng phòng đầy hàng chờ')] });
-  assert.deepEqual(r.result.sent.map(item => item.ref), ['drive:s1', 'drive:s2'], 'only that room stops');
+  const deluxeFull = rooms({ rooms: snapshot.rooms.map(room => room.room_name === 'Deluxe Garden View'
+    ? { ...room, pending_count: 12, free_slots: 0, pending_slots: 0 } : room) });
+  r = await outcome({ 'drive:d1': [{ ...error(409, 'PENDING_FULL', 'Hàng chờ đã đầy'), after: state => { state.roomsSnapshot = deluxeFull; } }] });
+  assert.deepEqual(r.result.sent.map(item => item.ref), ['drive:s1', 'drive:s2'], 'pending_slots 0 for that room: only that room stops');
+  assert.equal(r.result.stopped, null);
+  assert.equal(r.dimo.state.gets, 2, 'GET /rooms again to tell a full room from a full hotel');
+
+  r = await outcome({ 'drive:d1': [error(409, 'PENDING_FULL', 'Hàng chờ đã đầy')] });
+  assert.equal(r.result.stopped, 'PENDING_FULL_HOTEL', 'the room still has pending slots: the hotel queue is full');
+  assert.equal(r.dimo.state.posts.length, 1);
+
+  db.prepare('UPDATE room_photos SET result=NULL,status=NULL,photo_id=NULL,error_code=NULL WHERE property_id=?').run(propertyId);
+  planAlbum(db, propertyId, snapshot);
+  const fullHotel = fakeDimo({ snapshot: rooms({ rooms: snapshot.rooms.map((room, index) => ({ ...room, pending_count: index ? 60 : 60 })) }) });
+  const blocked = await sendRoomPhotos(db, dirs, { propertyId, client: client(fullHotel.fetchImpl), hotelId: 'h_test', images });
+  assert.equal(blocked.stopped, 'PENDING_FULL_HOTEL', '120 photos already waiting: nothing is sent');
+  assert.equal(fullHotel.state.posts.length, 0);
+  assert.match(blocked.message, /120 ảnh/u);
 
   r = await outcome({ 'drive:d1': [error(507, 'STORAGE_FULL', 'Kho đầy')] });
   assert.equal(r.result.stopped, 'STORAGE_FULL');

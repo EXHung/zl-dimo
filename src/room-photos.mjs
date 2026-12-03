@@ -18,6 +18,8 @@ export const NO_ROOM = 'KHONG_XEP';
 export const CONFIDENCE_MIN = 0.8;
 export const NEAR_DUPLICATE_BITS = 6;
 export const PHOTOS_SCOPE = 'photos:write';
+// DIMO holds at most 120 photos waiting for approval per hotel (and 12 per room type).
+export const HOTEL_PENDING_MAX = 120;
 export const photoScenes = ['room_overview', 'room', 'bathroom', 'detail', 'common_area', 'exterior', 'text_or_logo', 'person', 'other'];
 const sceneRank = { room_overview: 0, room: 1, bathroom: 2, detail: 3 };
 const sceneReasons = {
@@ -44,7 +46,9 @@ const cacheFile = (dirs, folder, name) => join(photoCache(dirs), folder, name);
 const md5 = bytes => createHash('md5').update(bytes).digest('hex');
 const words = value => fold(String(value ?? '')).replace(/[^a-z0-9]+/gu, ' ').trim();
 export const photoRef = fileId => 'drive:' + fileId;
-export const photoSourceUrl = fileId => 'https://drive.google.com/file/d/' + fileId + '/view';
+// Only for the DIMO reviewer to open the original; a file shared with a resource key needs it in the link.
+export const photoSourceUrl = (fileId, resourceKey = null) => 'https://drive.google.com/file/d/' + fileId + '/view' +
+  (resourceKey ? '?resourcekey=' + encodeURIComponent(resourceKey) : '');
 
 function writeCache(dirs, folder, name, bytes) {
   const target = cacheFile(dirs, folder, name);
@@ -116,19 +120,20 @@ export async function scanAlbum(db, dirs, { propertyId, drive, images, signal, o
   const listed = new Set();
   transaction(db, () => {
     const select = db.prepare('SELECT * FROM room_photos WHERE property_id=? AND file_id=?');
-    const insert = db.prepare(`INSERT INTO room_photos(property_id,folder_id,file_id,name,folder_path,mime_type,size_bytes,md5,modified_at,
-      local_status,listed_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'listed',?,?)`);
-    const update = db.prepare(`UPDATE room_photos SET folder_id=?,name=?,folder_path=?,mime_type=?,size_bytes=?,md5=?,modified_at=?,
+    const insert = db.prepare(`INSERT INTO room_photos(property_id,folder_id,file_id,resource_key,name,folder_path,mime_type,size_bytes,md5,modified_at,
+      local_status,listed_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'listed',?,?)`);
+    const update = db.prepare(`UPDATE room_photos SET folder_id=?,resource_key=?,name=?,folder_path=?,mime_type=?,size_bytes=?,md5=?,modified_at=?,
       local_status=CASE WHEN ? THEN 'listed' ELSE local_status END,
       ai_label=CASE WHEN ? THEN NULL ELSE ai_label END, plan_state=CASE WHEN ? THEN NULL ELSE plan_state END, updated_at=? WHERE id=?`);
     for (const file of files) {
       listed.add(file.id);
       const path = file.folderPath.join(' / ');
       const row = select.get(propertyId, file.id);
-      if (!row) insert.run(propertyId, album.folderId, file.id, file.name, path, file.mimeType, file.size, file.md5Checksum, file.modifiedTime, time, time);
+      if (!row) insert.run(propertyId, album.folderId, file.id, file.resourceKey ?? null, file.name, path, file.mimeType, file.size, file.md5Checksum,
+        file.modifiedTime, time, time);
       else {
         const changed = (row.md5 ?? null) !== (file.md5Checksum ?? null) || row.local_status === 'gone';
-        update.run(album.folderId, file.name, path, file.mimeType, file.size, file.md5Checksum, file.modifiedTime,
+        update.run(album.folderId, file.resourceKey ?? null, file.name, path, file.mimeType, file.size, file.md5Checksum, file.modifiedTime,
           changed ? 1 : 0, changed && !row.photo_id ? 1 : 0, changed && !row.photo_id ? 1 : 0, time, row.id);
       }
     }
@@ -157,7 +162,7 @@ export async function scanAlbum(db, dirs, { propertyId, drive, images, signal, o
     if (Number(row.size_bytes) > 40 * 1024 * 1024) { set(row.id, { local_status: 'too_large' }); counts.too_large++; continue; }
     let bytes;
     try {
-      bytes = await drive.download({ id: row.file_id, size: row.size_bytes }, { signal });
+      bytes = await drive.download({ id: row.file_id, size: row.size_bytes, resourceKey: row.resource_key }, { signal });
     } catch (error) {
       if (error.code === 'DRIVE_FILE_TOO_LARGE') { set(row.id, { local_status: 'too_large' }); counts.too_large++; continue; }
       if (error.code === 'DRIVE_AUTH_FAILED' || error.code === 'DRIVE_NOT_CONNECTED' || error.code === 'DRIVE_SIGNIN_EXPIRED') throw error;
@@ -444,6 +449,9 @@ export async function sendRoomPhotos(db, dirs, { propertyId, client, hotelId = n
   const sentRefs = new Set(rooms.sent.map(item => item.ref));
   const stoppedRooms = new Set();
   const outcome = { sent: [], failed: [], skipped: [], stopped: null, message: null, rooms_refreshed: false };
+  // The hotel's whole waiting queue: once it holds 120 photos nothing more is sent.
+  let hotelPending = rooms.rooms.reduce((sum, room) => sum + (Number(room.pending_count) || 0), 0);
+  if (hotelPending >= HOTEL_PENDING_MAX) outcome.stopped = 'PENDING_FULL_HOTEL';
   let roomsStale = false;
   const save = (row, fields) => {
     const keys = Object.keys(fields);
@@ -453,6 +461,7 @@ export async function sendRoomPhotos(db, dirs, { propertyId, client, hotelId = n
   let index = 0;
   for (const row of rows) {
     onProgress?.({ stage: 'send', done: index++, total: rows.length, name: row.name });
+    if (!outcome.stopped && hotelPending >= HOTEL_PENDING_MAX) outcome.stopped = 'PENDING_FULL_HOTEL';
     if (outcome.stopped) { outcome.skipped.push({ id: row.id, reason: outcome.stopped }); continue; }
     if (alreadySent(row) || sentRefs.has(photoRef(row.file_id))) { outcome.skipped.push({ id: row.id, reason: 'ALREADY_SENT' }); continue; }
     if (!names.has(row.plan_room)) {
@@ -471,7 +480,7 @@ export async function sendRoomPhotos(db, dirs, { propertyId, client, hotelId = n
         bytes, mime: converted ? 'image/jpeg' : row.send_mime,
         filename: converted ? String(row.name).replace(/\.[A-Za-z0-9]+$/u, '') + '.jpg' : row.name,
         room_name: row.plan_room, ref: photoRef(row.file_id), source_sha256: sha256(bytes),
-        source_url: photoSourceUrl(row.file_id), note: String(row.plan_note || row.ai_reason || '').slice(0, 300),
+        source_url: photoSourceUrl(row.file_id, row.resource_key), note: String(row.plan_note || row.ai_reason || '').slice(0, 300),
       };
       try {
         const answer = await client.uploadRoomPhoto(hotel, fields, { signal });
@@ -479,6 +488,7 @@ export async function sendRoomPhotos(db, dirs, { propertyId, client, hotelId = n
           sent_room: answer?.room_name ?? row.plan_room, sent_sha256: fields.source_sha256, error_code: null,
           message: answer?.message ?? null, reject_reason: null, sent_at: now() });
         left.set(row.plan_room, (left.get(row.plan_room) ?? 1) - 1);
+        if (answer?.result !== 'DUPLICATE') hotelPending++;
         outcome.sent.push({ id: row.id, ref: fields.ref, room_name: row.plan_room, result: answer?.result, status: answer?.status, photo_id: answer?.photo_id });
         photoLog(dirs, { event: 'sent', id: row.id, ref: fields.ref, room: row.plan_room, result: answer?.result, status: answer?.status, photo_id: answer?.photo_id });
         break;
@@ -512,8 +522,15 @@ export async function sendRoomPhotos(db, dirs, { propertyId, client, hotelId = n
         else if (code === 'PHOTO_IN_OTHER_ROOM') fail();
         else if (code === 'PENDING_FULL') {
           fail();
-          const wholeHotel = error.detail?.scope === 'hotel' || /khách sạn|hotel/iu.test(message ?? '');
-          if (wholeHotel) { outcome.stopped = 'PENDING_FULL_HOTEL'; } else stoppedRooms.add(row.plan_room);
+          // The same code for a full room (12) and a full hotel (120): the room's pending_slots on DIMO tell which.
+          let room = null;
+          try {
+            rooms = await loadRooms(db, client, { propertyId, hotelId: hotel, signal });
+            outcome.rooms_refreshed = true;
+            room = rooms.rooms.find(item => item.room_name === row.plan_room);
+          } catch {}
+          if (room && Number(room.pending_slots) === 0) stoppedRooms.add(row.plan_room);
+          else outcome.stopped = 'PENDING_FULL_HOTEL';
         } else if (code === 'STORAGE_FULL' || code === 'STORAGE_ERROR') { fail(); outcome.stopped = code; }
         else if (code === 'DIMO_NETWORK_ERROR' || code === 'DIMO_TIMEOUT') { fail(); outcome.stopped = 'NETWORK'; }
         else if (error?.status === 429) { fail(); outcome.stopped = 'RATE_LIMITED'; }
