@@ -230,6 +230,26 @@ Mã lỗi:
 - Nhãn: tên khách sạn khi có `hotel_refs`, "Hết hạn" sau `booking_to`, và "Nội dung gốc từ đối tác".
 - Không có bước duyệt. Người quản trị DIMO có nút **Ẩn bài** kèm lý do, và lý do này trả về zl-dimo qua `hidden_reason`.
 
+### 6.6 Hợp đồng DIMO bản 4 (migration 0039_offer_posts): các điểm zl-dimo đã sửa cho khớp
+
+Nguồn: `ZL_DIMO_API_CONTRACT.md` §1.1, §1.2, §3.12–§3.15 và §4 phía DIMO. Hiện chỉ có trên D5; production chưa có.
+
+- **Quyền:** khóa thiếu quyền nhận `403 SCOPE_DENIED`, khiến zl-dimo dừng cả lượt. Mỗi lượt đăng gọi `GET /me` trước để kiểm `offers:publish` và cập nhật danh sách quyền đã lưu.
+- **HEIC:** DIMO không dựng được bản xem HEIC. zl-dimo đổi HEIC sang JPEG (Chrome, ffmpeg hoặc sips) trước khi gửi, và chỉ gửi HEIC gốc khi đổi không được.
+- **Quét virus:** PDF, DOCX, PPTX và HEIC được quét trước khi DIMO trả `media_id` (khoảng 30 giây, có thể tới 180 giây). `POST /offer-posts/media` dùng thời gian chờ 210 giây.
+- **Mã lỗi mới:**
+  - `503 SCAN_UNAVAILABLE`, `507 STORAGE_FULL`, `500 STORAGE_ERROR`: dừng lượt, bài chờ lượt sau.
+  - `422 MEDIA_INFECTED`, `MEDIA_TYPE_NOT_ALLOWED` (Office có macro, ActiveX, tệp nhúng, hoặc bảng tính), `MEDIA_TOO_LARGE`: chỉ bỏ tệp đó (phần có `status = rejected`). Bài vẫn đăng, tệp bị bỏ được đếm vào `missing_parts`. `content_sha256` và `version` không đổi.
+  - `409 POST_RETRACTED`: bài chuyển `retracted`.
+  - `404 POST_NOT_FOUND` khi `DELETE`: coi như đã thu hồi.
+- **Kết quả tải tệp:** `201 STORED` hoặc `200 EXISTING`, có thêm `kind` (DIMO xác định theo byte). zl-dimo lưu `kind` này (`dimo_media_kind`) và dùng đúng nó trong `PUT`.
+- **`content_sha256`:** DIMO không tính lại, nên zl-dimo đưa số phần không lấy được vào hash. Nhờ vậy hai bài khác nhau không bao giờ trùng hash.
+- **Trạng thái:**
+  - `GET /offer-posts` phân trang bằng `cursor` và `limit` (500), giữ cùng `updated_since` giữa các trang. Mốc lần sau là `server_time` của trang đầu. zl-dimo lưu `post_id` của từng bài.
+  - Bài bị ẩn (`HIDDEN_BY_DIMO`) ở lại hàng chờ nhưng không được gửi. Khi DIMO trả lại `VISIBLE` (quản lý bấm "Hiện lại"), bản mới nhất được gửi ở lượt sau.
+- **Kiểm tra chặt hơn:** `source.label` và `sender_name` được gộp về một dòng trước khi gửi. Thân `PUT` chỉ có các trường của hợp đồng.
+- **Giới hạn tốc độ mỗi khóa:** `PUT`/`DELETE` 120, tải tệp 60, `GET` 60 yêu cầu/phút. Vượt giới hạn thì nhận 429; zl-dimo chờ đúng `Retry-After`.
+
 ## 7. Câu hỏi cần chốt
 
 Đã chốt:

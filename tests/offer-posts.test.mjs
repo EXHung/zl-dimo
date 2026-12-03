@@ -9,7 +9,7 @@ import { createDimoClient } from '../src/dimo-client.mjs';
 import { claimBatch, completeBatch, submissionSchema, submitBatch } from '../src/extraction.mjs';
 import { listOfferPosts, offerPost, offerPostAction, offerPublishSetting, publishOfferPosts, refreshOfferPosts, refreshOfferPostStatuses,
   setOfferPublish, setOfferPublishingPaused, taSignal } from '../src/offer-posts.mjs';
-import { paths } from '../src/runtime.mjs';
+import { paths, sha256 } from '../src/runtime.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 
 // Everything here is synthetic: invented group names, texts and "images" made of a few bytes.
@@ -278,7 +278,7 @@ test('operator controls, pause, scope, DIMO refusals and hidden posts', async t 
   offerPostAction(db, { id: three.id, action: 'publish' });
   await publishOfferPosts(db, dirs, { client: fakeDimo({ failPut: hidden }), time: later(91 * minute) });
   const hiddenPost = offerPost(db, three.id);
-  assert.equal(hiddenPost.state, 'published');
+  assert.equal(hiddenPost.state, 'ready', 'a hidden post stays queued but is not sent while DIMO hides it');
   assert.equal(hiddenPost.dimo_state, 'HIDDEN_BY_DIMO');
 
   const network = Object.assign(new Error('DIMO_NETWORK_ERROR'), { code: 'DIMO_NETWORK_ERROR' });
@@ -294,7 +294,7 @@ test('operator controls, pause, scope, DIMO refusals and hidden posts', async t 
     { external_id: hiddenPost.external_id, state: 'HIDDEN_BY_DIMO', hidden_reason: 'Trùng bài (mẫu)' }], since: updated_since }) };
   await refreshOfferPostStatuses(db, { client: statusClient });
   assert.equal(offerPost(db, three.id).hidden_reason, 'Trùng bài (mẫu)');
-  assert.equal(offerPostAction(db, { id: three.id, action: 'retract' }).state, 'retracting');
+  assert.equal(offerPostAction(db, { id: three.id, action: 'retract' }).state, 'retracted', 'never published: retracted locally');
 });
 
 test('the client sends offer posts with photo retry rules: 429 waits Retry-After, other answers are final', async () => {
@@ -366,4 +366,186 @@ test('re-enrolling a group keeps its offer switch', t => {
   assert.equal(metadata.offer_publish.label, 'Nguồn giữ nguyên');
   addGroup(db, { id: groupId, name: 'Nhóm ưu đãi mẫu', openApproved: false });
   assert.equal(offerPublishSetting(db, groupId).enabled, false, 'withdrawing read approval switches publishing off');
+});
+
+// ---------- DIMO contract v4 ----------
+
+const dimoError = (code, status, extra = {}) => Object.assign(new Error(code), { code, status, ...extra });
+
+test('v4 (1): the key is checked on GET /me, and SCOPE_DENIED stops the run', async t => {
+  const { dirs, db } = store(t);
+  const groupId = group(db);
+  const [id] = send(db, dirs, groupId, [{ sourceId: 's1', text: 'Ưu đãi quyền (mẫu)', sentAt: later(1000) }]);
+  analyse(db, () => [offer([id])]);
+  connect(db, ['sync:push']);
+  const client = { ...fakeDimo(), getMe: async () => ({ scopes: ['sync:push', 'offers:publish'] }) };
+  const done = await publishOfferPosts(db, dirs, { client, time: later(16 * minute) });
+  assert.equal(done.published.length, 1, 'the scopes DIMO reports now win over the stored ones');
+  assert.ok(listOfferPosts(db).posts.length);
+  const withoutScope = { ...fakeDimo(), getMe: async () => ({ scopes: ['sync:push'] }) };
+  assert.equal((await publishOfferPosts(db, dirs, { client: withoutScope })).stopped, 'SCOPE_MISSING');
+  assert.equal(withoutScope.calls.length, 0);
+
+  const [other] = send(db, dirs, groupId, [{ sourceId: 's2', text: 'Ưu đãi quyền hai (mẫu)', sentAt: later(30 * minute) }]);
+  analyse(db, () => [offer([other])]);
+  connect(db);
+  const denied = fakeDimo({ failPut: dimoError('SCOPE_DENIED', 403) });
+  const outcome = await publishOfferPosts(db, dirs, { client: denied, time: later(60 * minute) });
+  assert.equal(outcome.stopped, 'SCOPE_DENIED');
+  assert.equal(listOfferPosts(db, { state: 'ready' }).posts.length, 1, 'the post waits, it is not blocked');
+});
+
+test('v4 (3): media uploads wait at least 200 seconds for the virus scan', async () => {
+  const timeouts = [];
+  const client = createDimoClient({ baseUrl: 'http://127.0.0.1:9', apiKey: 'zlk_0123456789abcdef.synthetic',
+    makeTimeout: ms => { timeouts.push(ms); return new AbortController().signal; },
+    fetchImpl: async () => new Response('{"media_id":"med_1","sha256":"x","result":"STORED","kind":"file"}', { status: 201 }) });
+  const answer = await client.uploadOfferMedia({ bytes: Buffer.from('%PDF-1.4 synthetic'), mime: 'application/pdf', filename: 'a.pdf', sha256: 'x' });
+  assert.equal(answer.kind, 'file');
+  assert.ok(timeouts[0] >= 200_000, 'media timeout ' + timeouts[0]);
+  await client.putOfferPost('zlpost:abc', { version: 1 }).catch(() => {});
+  assert.ok(timeouts[1] < 200_000, 'other calls keep their shorter timeout');
+});
+
+test('v4 (4): infected or refused files leave the post, scan and storage errors stop, retracted posts close', async t => {
+  const { dirs, db } = store(t);
+  const groupId = group(db);
+  const [id] = send(db, dirs, groupId, [{ sourceId: 'v1', text: 'Ưu đãi kèm tệp (mẫu)', sentAt: later(1000), attachments: [
+    { kind: 'image', name: 'ok.png', mime: 'image/png', bytes: image(20) },
+    { kind: 'document', name: 'tai-lieu.pdf', mime: 'application/pdf', bytes: Buffer.from('%PDF-1.4 synthetic infected') }] }]);
+  analyse(db, () => [offer([id])]);
+  connect(db);
+  const scanDown = { ...fakeDimo(), uploadOfferMedia: async ({ mime }) => {
+    if (mime === 'application/pdf') throw dimoError('SCAN_UNAVAILABLE', 503);
+    return { media_id: 'med_ok', kind: 'image' };
+  } };
+  const stopped = await publishOfferPosts(db, dirs, { client: scanDown, time: later(16 * minute) });
+  assert.equal(stopped.stopped, 'SCAN_UNAVAILABLE');
+  assert.equal(listOfferPosts(db).posts[0].state, 'ready', 'waits for the next run');
+
+  const infected = fakeDimo();
+  infected.uploadOfferMedia = async ({ mime, sha256: sum }) => {
+    infected.calls.push({ op: 'media', mime });
+    if (mime === 'application/pdf') throw dimoError('MEDIA_INFECTED', 422);
+    return { media_id: 'med_ok', sha256: sum, kind: 'image' };
+  };
+  const done = await publishOfferPosts(db, dirs, { client: infected, time: later(17 * minute) });
+  assert.equal(done.published.length, 1);
+  const put = infected.calls.find(call => call.op === 'put');
+  assert.equal(put.body.missing_parts, 1, 'the refused file counts as a missing part');
+  assert.deepEqual(put.body.media.map(item => item.kind), ['image']);
+  let post = listOfferPosts(db).posts[0];
+  assert.equal(post.parts.find(part => part.kind === 'file').status, 'rejected');
+  refreshOfferPosts(db, { time: later(18 * minute) });
+  post = offerPost(db, post.id);
+  assert.equal(post.state, 'published', 'the refusal does not change the content or the version');
+  assert.equal(post.version, 1);
+
+  const [second] = send(db, dirs, groupId, [{ sourceId: 'v2', text: 'Ưu đãi kho đầy (mẫu)', sentAt: later(30 * minute) }]);
+  analyse(db, () => [offer([second])]);
+  const full = await publishOfferPosts(db, dirs, { client: fakeDimo({ failPut: dimoError('STORAGE_FULL', 507) }), time: later(60 * minute) });
+  assert.equal(full.stopped, 'STORAGE_FULL');
+  const closed = await publishOfferPosts(db, dirs, { client: fakeDimo({ failPut: dimoError('POST_RETRACTED', 409) }), time: later(61 * minute) });
+  assert.equal(closed.stopped, null);
+  assert.equal(listOfferPosts(db).posts.find(item => item.first_message_id === second).state, 'retracted');
+
+  offerPostAction(db, { id: post.id, action: 'retract' });
+  const gone = { ...fakeDimo(), deleteOfferPost: async () => { throw dimoError('POST_NOT_FOUND', 404); } };
+  assert.deepEqual((await publishOfferPosts(db, dirs, { client: gone, time: later(62 * minute) })).retracted, [post.id]);
+  assert.equal(offerPost(db, post.id).state, 'retracted');
+});
+
+test('v4 (5): PUT uses the kind DIMO stored; HEIC goes up as JPEG, the original only when converting fails', async t => {
+  const { dirs, db } = store(t);
+  const groupId = group(db);
+  const heic = Buffer.from('synthetic-heic');
+  const [id] = send(db, dirs, groupId, [{ sourceId: 'h1', text: 'Ưu đãi ảnh HEIC (mẫu)', sentAt: later(1000), attachments: [
+    { kind: 'image', name: 'anh.HEIC', mime: 'image/heic', bytes: heic }] }]);
+  analyse(db, () => [offer([id])]);
+  connect(db);
+  const converted = fakeDimo();
+  const jpeg = Buffer.from('synthetic-jpeg-from-heic');
+  await publishOfferPosts(db, dirs, { client: converted, time: later(16 * minute), convertHeic: async bytes => {
+    assert.deepEqual(bytes, heic);
+    return jpeg;
+  } });
+  const upload = converted.calls.find(call => call.op === 'media');
+  assert.deepEqual([upload.mime, upload.filename, upload.sha256, upload.size], ['image/jpeg', 'anh.jpg', sha256(jpeg), jpeg.length]);
+
+  const [other] = send(db, dirs, groupId, [{ sourceId: 'h2', text: 'Ưu đãi HEIC hai (mẫu)', sentAt: later(30 * minute), attachments: [
+    { kind: 'image', name: 'b.heic', mime: 'image/heic', bytes: Buffer.from('synthetic-heic-2') }] }]);
+  analyse(db, () => [offer([other])]);
+  const raw = fakeDimo();
+  raw.uploadOfferMedia = async ({ mime, sha256: sum }) => { raw.calls.push({ op: 'media', mime, sha256: sum }); return { media_id: 'med_h', kind: 'file' }; };
+  await publishOfferPosts(db, dirs, { client: raw, time: later(60 * minute), convertHeic: async () => { throw new Error('HEIC_CONVERTER_MISSING'); } });
+  assert.equal(raw.calls[0].mime, 'image/heic', 'the original goes up when it cannot be converted');
+  const put = raw.calls.find(call => call.op === 'put');
+  assert.deepEqual(put.body.media, [{ media_id: 'med_h', kind: 'file', order: 1, filename: 'b.heic' }].map(({ filename, ...item }) => item),
+    'DIMO keeps an unconverted HEIC as a file, and the PUT says so');
+});
+
+test('v4 (7): statuses are read page by page with the same updated_since, post_id is kept', async t => {
+  const { dirs, db } = store(t);
+  const groupId = group(db);
+  const ids = send(db, dirs, groupId, [
+    { sourceId: 'g1', text: 'Ưu đãi trang một (mẫu)', sentAt: later(1000) },
+    { sourceId: 'g2', text: 'Ưu đãi trang hai (mẫu)', sentAt: later(30 * minute) }]);
+  analyse(db, () => ids.map(item => offer([item])));
+  const [one, two] = ids.map(item => listOfferPosts(db).posts.find(post => post.first_message_id === item));
+  setSetting(db, 'dimo_offer_posts_cursor', '2026-12-01T00:00:00Z');
+  const asked = [];
+  const client = { listOfferPosts: async query => {
+    asked.push(query);
+    if (!query.cursor) return { server_time: '2026-12-03T05:00:00Z', next_cursor: 'c2',
+      items: [{ external_id: one.external_id, post_id: 'post_aaaa1111', version: 1, state: 'VISIBLE', hidden_reason: null }] };
+    return { server_time: '2026-12-03T05:00:09Z', next_cursor: null,
+      items: [{ external_id: two.external_id, post_id: 'post_bbbb2222', version: 1, state: 'EXPIRED', hidden_reason: null },
+        { external_id: 'zlpost:not-ours', state: 'VISIBLE' }] };
+  } };
+  assert.equal((await refreshOfferPostStatuses(db, { client })).updated, 2);
+  assert.deepEqual(asked.map(query => [query.updated_since, query.cursor, query.limit]),
+    [['2026-12-01T00:00:00Z', null, 500], ['2026-12-01T00:00:00Z', 'c2', 500]]);
+  assert.equal(offerPost(db, one.id).dimo_post_id, 'post_aaaa1111');
+  assert.equal(offerPost(db, two.id).dimo_state, 'EXPIRED');
+  const real = createDimoClient({ baseUrl: 'http://127.0.0.1:9', apiKey: 'zlk_0123456789abcdef.synthetic',
+    fetchImpl: async url => { asked.push(new URL(url).search); return new Response('{"items":[]}', { status: 200 }); } });
+  await real.listOfferPosts({ updated_since: '2026-12-03T05:00:00Z', cursor: 'c3', limit: 500 });
+  assert.equal(asked.at(-1), '?updated_since=2026-12-03T05%3A00%3A00Z&cursor=c3&limit=500');
+});
+
+test('v4 (10): a hidden post is not sent; once DIMO shows it again, the new version goes up', async t => {
+  const { dirs, db } = store(t);
+  const groupId = group(db);
+  const [id] = send(db, dirs, groupId, [{ sourceId: 'x1', text: 'Ưu đãi ẩn hiện (mẫu)', sentAt: later(1000) }]);
+  analyse(db, () => [offer([id])]);
+  connect(db);
+  const client = fakeDimo();
+  await publishOfferPosts(db, dirs, { client, time: later(16 * minute) });
+  const post = listOfferPosts(db).posts[0];
+  const status = state => ({ listOfferPosts: async () => ({ server_time: '2026-12-03T06:00:00Z',
+    items: [{ external_id: post.external_id, post_id: 'post_x', state, hidden_reason: state === 'HIDDEN_BY_DIMO' ? 'Thử ẩn (mẫu)' : null }] }) });
+  await refreshOfferPostStatuses(db, { client: status('HIDDEN_BY_DIMO') });
+  assert.equal(offerPost(db, post.id).hidden_reason, 'Thử ẩn (mẫu)');
+
+  send(db, dirs, groupId, [{ sourceId: 'x1', text: 'Ưu đãi ẩn hiện (mẫu) — bản sửa', sentAt: later(1000), edited: true }]);
+  const hiddenRun = await publishOfferPosts(db, dirs, { client, time: later(40 * minute) });
+  assert.equal(hiddenRun.published.length, 0);
+  assert.equal(client.calls.filter(call => call.op === 'put').length, 1, 'nothing is sent while DIMO hides the post');
+  assert.equal(offerPost(db, post.id).version, 2);
+
+  await refreshOfferPostStatuses(db, { client: status('VISIBLE') });
+  assert.equal(offerPost(db, post.id).hidden_reason, null);
+  const shown = await publishOfferPosts(db, dirs, { client, time: later(60 * minute) });
+  assert.deepEqual(shown.published.map(item => item.version), [2], 'shown again: the newer version goes up');
+
+  send(db, dirs, groupId, [{ sourceId: 'x1', text: 'Ưu đãi ẩn hiện (mẫu) — bản ba', sentAt: later(1000), edited: true }]);
+  refreshOfferPosts(db);
+  const refusing = fakeDimo({ failPut: dimoError('HIDDEN_BY_DIMO', 409) });
+  const outcome = await publishOfferPosts(db, dirs, { client: refusing, time: later(80 * minute) });
+  assert.deepEqual(outcome.hidden, [post.id]);
+  assert.equal(outcome.failed.length, 0);
+  const again = await publishOfferPosts(db, dirs, { client: refusing, time: later(90 * minute) });
+  assert.equal(refusing.calls.filter(call => call.op === 'put').length, 1, 'after a 409 HIDDEN_BY_DIMO the tool does not offer it again');
+  assert.equal(again.published.length, 0);
+  assert.match(offerPostsPageMarkup(listOfferPosts(db), { nowMs: Date.now() }), /DIMO đã ẩn/u);
 });

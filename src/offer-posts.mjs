@@ -184,7 +184,8 @@ function partType(row) {
   return { mime, image, spreadsheet: spreadsheetTypes.has(mime) || ['xlsx', 'xls', 'csv', 'ods'].includes(extension) };
 }
 
-function buildPost(db, selection) {
+// rejected: SHA-256 of files DIMO refused (virus, macro, size); they stay out of the post and count as missing parts.
+function buildPost(db, selection, rejected = new Set()) {
   const rows = selection.message_ids.map(messageId => db.prepare(`SELECT id,group_id,sender,sent_at,collected_at,recalled,revision,body,
     source_key FROM messages WHERE id=?`).get(messageId)).filter(Boolean);
   rows.sort((a, b) => (a.sent_at ?? a.collected_at).localeCompare(b.sent_at ?? b.collected_at) || a.id - b.id);
@@ -209,17 +210,20 @@ function buildPost(db, selection) {
       const stored = file.download_status === 'stored' && /^[0-9a-f]{64}$/u.test(file.sha256 ?? '');
       parts.push({ message_id: row.id, revision: row.revision, attachment_id: file.id, kind: type.image ? 'image' : 'file',
         sha256: file.sha256 ?? null, mime: type.mime || null, name: file.name ?? null, bytes: file.bytes ?? null,
-        status: !stored ? 'missing' : allowed && !type.spreadsheet ? 'ok' : 'not_allowed' });
+        status: !stored ? 'missing' : !allowed || type.spreadsheet ? 'not_allowed' : rejected.has(file.sha256) ? 'rejected' : 'ok' });
       extra.push(file.name ?? '', file.ocr_text ?? '');
     }
   }
   const text = texts.join('\n');
-  const media = parts.filter(part => part.kind !== 'text' && part.status === 'ok');
+  // The partner's content: text, the files as sent (a later refusal by DIMO does not change it) and how many parts are not
+  // available here, so two posts that differ only by a missing photo never share a hash.
+  const media = parts.filter(part => part.kind !== 'text' && (part.status === 'ok' || part.status === 'rejected'));
+  const unavailable = parts.filter(part => part.status === 'missing' || part.status === 'not_allowed').length;
   return {
     rows, parts, text, spreadsheet,
     recalled: rows.length !== selection.message_ids.length || rows.some(row => row.recalled),
     signal: taSignal([text, ...extra].join('\n')),
-    content_sha256: sha256(text + '\n' + media.map(part => part.sha256).join('\n')),
+    content_sha256: sha256(text + '\n' + media.map(part => part.sha256).join('\n') + '\n' + unavailable),
     sender: rows.find(row => row.sender)?.sender ?? null,
     sent_at: rows[0]?.sent_at ?? rows[0]?.collected_at ?? null,
   };
@@ -238,7 +242,7 @@ function decide(db, post, built, time) {
   const media = built.parts.filter(part => part.kind !== 'text');
   const okMedia = media.filter(part => part.status === 'ok');
   const missing = media.filter(part => part.status === 'missing').length;
-  const notAllowed = media.filter(part => part.status === 'not_allowed').length;
+  const notAllowed = media.filter(part => part.status === 'not_allowed' || part.status === 'rejected').length;
   const expiresOn = post.booking_to ?? (built.sent_at ? localDate(new Date(Date.parse(built.sent_at) + OFFER_EXPIRE_DAYS * 86_400_000)) : null);
   let block = null;
   if (!built.text.trim() && !okMedia.length) block = 'EMPTY';
@@ -267,20 +271,23 @@ function decide(db, post, built, time) {
 }
 
 function writeParts(db, postId, parts) {
-  const previous = new Map(db.prepare('SELECT sha256,dimo_media_id FROM offer_post_parts WHERE post_id=? AND dimo_media_id IS NOT NULL')
-    .all(postId).map(row => [row.sha256, row.dimo_media_id]));
+  const previous = new Map(db.prepare('SELECT sha256,dimo_media_id,dimo_media_kind FROM offer_post_parts WHERE post_id=? AND dimo_media_id IS NOT NULL')
+    .all(postId).map(row => [row.sha256, row]));
   db.prepare('DELETE FROM offer_post_parts WHERE post_id=?').run(postId);
-  const insert = db.prepare(`INSERT INTO offer_post_parts(post_id,seq,message_id,revision,attachment_id,kind,sha256,mime,name,bytes,status,dimo_media_id)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
-  parts.forEach((part, index) => insert.run(postId, index + 1, part.message_id, part.revision, part.attachment_id, part.kind,
-    part.sha256 ?? null, part.mime ?? null, part.name ?? null, part.bytes ?? null, part.status,
-    part.sha256 ? previous.get(part.sha256) ?? null : null));
+  const insert = db.prepare(`INSERT INTO offer_post_parts(post_id,seq,message_id,revision,attachment_id,kind,sha256,mime,name,bytes,status,
+    dimo_media_id,dimo_media_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  parts.forEach((part, index) => {
+    const kept = part.sha256 && part.status === 'ok' ? previous.get(part.sha256) : null;
+    insert.run(postId, index + 1, part.message_id, part.revision, part.attachment_id, part.kind, part.sha256 ?? null, part.mime ?? null,
+      part.name ?? null, part.bytes ?? null, part.status, kept?.dimo_media_id ?? null, kept?.dimo_media_kind ?? null);
+  });
 }
 
 // Rebuilds one post from the current messages (edits, recalls, late downloads) and moves it to its next state.
 function settlePost(db, post, time) {
   const selection = parse(post.selection);
-  const built = buildPost(db, selection);
+  const rejected = new Set(db.prepare("SELECT sha256 FROM offer_post_parts WHERE post_id=? AND status='rejected'").all(post.id).map(row => row.sha256));
+  const built = buildPost(db, selection, rejected);
   const changed = built.content_sha256 !== post.content_sha256;
   const published = post.published_version !== null && post.published_version !== undefined;
   const version = changed && published && post.version === post.published_version ? post.version + 1 : post.version;
@@ -389,7 +396,7 @@ export function offerPost(db, postId) {
   const post = db.prepare(`SELECT p.*,g.name AS group_name,CASE WHEN json_extract(g.metadata,'$.kind')='contact' THEN 'contact' ELSE 'group' END AS conversation
     FROM offer_posts p JOIN groups g ON g.id=p.group_id WHERE p.id=?`).get(postId);
   if (!post) return null;
-  const parts = db.prepare('SELECT seq,message_id,attachment_id,kind,sha256,mime,name,bytes,status,dimo_media_id FROM offer_post_parts WHERE post_id=? ORDER BY seq')
+  const parts = db.prepare('SELECT seq,message_id,attachment_id,kind,sha256,mime,name,bytes,status,dimo_media_id,dimo_media_kind FROM offer_post_parts WHERE post_id=? ORDER BY seq')
     .all(post.id);
   const { selection, ...rest } = post;
   return { ...rest, external_id: externalId(post), hotel_hints: parse(post.hotel_hints ?? '[]'), parts,
@@ -407,8 +414,15 @@ export function listOfferPosts(db, { state = null, groupId = null, limit = 50, a
 
 // ---------- DIMO ----------
 
-const stopRun = new Set(['SCOPE_MISSING', 'INTEGRATIONS_DISABLED', 'INVALID_API_KEY', 'API_KEY_EXPIRED', 'API_KEY_REVOKED', 'RATE_LIMITED',
-  'DIMO_NETWORK_ERROR', 'DIMO_TIMEOUT']);
+// Answers that concern the whole connection: the run stops and the posts wait for the next one. Any 5xx too
+// (SCAN_UNAVAILABLE, STORAGE_FULL, STORAGE_ERROR...) and a network failure after the client's own retries.
+const stopRun = new Set(['SCOPE_DENIED', 'SCOPE_MISSING', 'INTEGRATIONS_DISABLED', 'INVALID_API_KEY', 'API_KEY_EXPIRED', 'API_KEY_REVOKED',
+  'RATE_LIMITED', 'DIMO_NETWORK_ERROR', 'DIMO_TIMEOUT', 'DIMO_REQUEST_ABORTED']);
+// DIMO refuses one file (virus, Office macro or embedded object, spreadsheet, size): the post goes up without it.
+const fileRefused = new Set(['MEDIA_INFECTED', 'MEDIA_TYPE_NOT_ALLOWED', 'MEDIA_TOO_LARGE']);
+const heicTypes = new Set(['image/heic', 'image/heif']);
+
+const oneLine = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
 
 function payloadFor(db, post, parts, mediaIds) {
   const settings = offerPublishSetting(db, post.group_id);
@@ -425,12 +439,12 @@ function payloadFor(db, post, parts, mediaIds) {
     source: {
       channel: 'zalo',
       conversation: post.conversation,
-      label: (settings.label ?? post.group_name ?? '').slice(0, 200),
-      ...(settings.show_sender && post.sender ? { sender_name: post.sender.slice(0, 200) } : {}),
+      label: oneLine(settings.label ?? post.group_name ?? '').slice(0, 200),
+      ...(settings.show_sender && oneLine(post.sender) ? { sender_name: oneLine(post.sender).slice(0, 200) } : {}),
       message_keys: keys,
     },
     media: parts.filter(part => part.kind !== 'text' && part.status === 'ok').map((part, index) => ({
-      media_id: mediaIds.get(part.seq), kind: part.kind, order: index + 1, ...(part.kind === 'file' && part.name ? { filename: part.name.slice(0, 260) } : {}),
+      media_id: mediaIds.get(part.seq).id, kind: mediaIds.get(part.seq).kind, order: index + 1, ...(part.kind === 'file' && part.name ? { filename: part.name.slice(0, 260) } : {}),
     })),
     missing_parts: post.missing_parts,
     hotel_refs: [...new Set(hotelRefs)],
@@ -448,11 +462,32 @@ function saveResult(db, postId, fields, time) {
 
 // Sends what is due: retractions first, then posts whose hold has passed (media first, then the post). Stops at the
 // first answer that concerns the whole connection (scope, key, rate limit, network) so nothing is hammered.
-export async function publishOfferPosts(db, dirs, { client, time = now(), signal, limit = 20 } = {}) {
+// HEIC goes up as JPEG (DIMO cannot preview HEIC); the original is sent only when converting fails.
+async function heicToJpeg(bytes) {
+  const { createImageWorker } = await import('./photo-images.mjs');
+  const worker = createImageWorker();
+  try { return await worker.toJpeg(bytes, 'heic'); }
+  finally { await worker.close(); }
+}
+
+export async function publishOfferPosts(db, dirs, { client, time = now(), signal, limit = 20, convertHeic = heicToJpeg } = {}) {
   if (!hasTable(db, 'offer_posts')) return { available: false };
-  const outcome = { published: [], retracted: [], failed: [], stopped: null };
+  const outcome = { published: [], retracted: [], failed: [], hidden: [], stopped: null };
   if (setting(db, 'offer_publish_paused', false) === true) return { ...outcome, stopped: 'PAUSED' };
-  const scopes = setting(db, 'dimo_connection', null)?.scopes ?? [];
+  const connection = setting(db, 'dimo_connection', null);
+  let scopes = connection?.scopes ?? [];
+  // The key's scopes as DIMO sees them now (GET /me), kept for the dashboard.
+  if (client.getMe) {
+    try {
+      const me = await client.getMe({ signal });
+      if (Array.isArray(me?.scopes)) {
+        scopes = me.scopes;
+        if (connection) setSetting(db, 'dimo_connection', { ...connection, scopes });
+      }
+    } catch (error) {
+      return { ...outcome, stopped: error.code ?? 'DIMO_ERROR' };
+    }
+  }
   if (!scopes.includes(OFFER_SCOPE)) return { ...outcome, stopped: 'SCOPE_MISSING' };
   refreshOfferPosts(db, { time });
 
@@ -464,7 +499,7 @@ export async function publishOfferPosts(db, dirs, { client, time = now(), signal
       outcome.retracted.push(post.id);
       offerLog(dirs, { action: 'retract', post: post.id, reason: post.retract_reason });
     } catch (error) {
-      if (error.status === 404 || error.code === 'OFFER_POST_NOT_FOUND') {
+      if (error.status === 404 || error.code === 'POST_NOT_FOUND') {
         saveResult(db, post.id, { state: 'retracted', retracted_at: time, dimo_state: 'RETRACTED', error_code: null }, time);
         outcome.retracted.push(post.id);
         continue;
@@ -475,18 +510,15 @@ export async function publishOfferPosts(db, dirs, { client, time = now(), signal
     }
   }
 
-  const due = db.prepare("SELECT p.*,g.name AS group_name,CASE WHEN json_extract(g.metadata,'$.kind')='contact' THEN 'contact' ELSE 'group' END AS conversation FROM offer_posts p JOIN groups g ON g.id=p.group_id WHERE p.state='ready' AND p.publish_after<=? ORDER BY p.publish_after,p.id LIMIT ?")
+  const due = db.prepare("SELECT p.*,g.name AS group_name,CASE WHEN json_extract(g.metadata,'$.kind')='contact' THEN 'contact' ELSE 'group' END AS conversation FROM offer_posts p JOIN groups g ON g.id=p.group_id WHERE p.state='ready' AND p.publish_after<=? AND COALESCE(p.dimo_state,'')<>'HIDDEN_BY_DIMO' ORDER BY p.publish_after,p.id LIMIT ?")
     .all(time, limit);
   for (const post of due) {
     if (outcome.stopped) break;
-    if (post.dimo_state === 'HIDDEN_BY_DIMO') {
-      saveResult(db, post.id, { state: 'published', published_version: post.version }, time);
-      continue;
-    }
-    const parts = db.prepare('SELECT * FROM offer_post_parts WHERE post_id=? ORDER BY seq').all(post.id);
+    let parts = db.prepare('SELECT * FROM offer_post_parts WHERE post_id=? ORDER BY seq').all(post.id);
     const mediaIds = new Map();
-    // One upload per distinct file: the same picture sent twice in a post reuses its media id.
-    const bySha = new Map(parts.filter(item => item.dimo_media_id).map(item => [item.sha256, item.dimo_media_id]));
+    // One upload per distinct file: the same picture twice in a post reuses its media id.
+    const bySha = new Map(parts.filter(item => item.dimo_media_id).map(item => [item.sha256, { id: item.dimo_media_id, kind: item.dimo_media_kind ?? item.kind }]));
+    let refused = 0;
     try {
       for (const part of parts.filter(item => item.kind !== 'text' && item.status === 'ok')) {
         if (bySha.has(part.sha256)) { mediaIds.set(part.seq, bySha.get(part.sha256)); continue; }
@@ -494,12 +526,34 @@ export async function publishOfferPosts(db, dirs, { client, time = now(), signal
         // A file this store cannot hand out (paused group, over the local size limit, damaged) blocks this post only.
         try { ({ bytes } = loadAttachment(db, dirs, part.attachment_id)); }
         catch (error) { throw Object.assign(new Error(error.message), { code: error.message, status: 400, local: true }); }
-        const answer = await client.uploadOfferMedia({ bytes, mime: part.mime, filename: part.name || ('media-' + part.seq + '.' +
-          (imageTypes.get(part.mime) ?? fileTypes.get(part.mime) ?? 'bin')), sha256: part.sha256 }, { signal });
+        const ext = imageTypes.get(part.mime) ?? fileTypes.get(part.mime) ?? 'bin';
+        let upload = { bytes, mime: part.mime, filename: part.name || ('media-' + part.seq + '.' + ext), sha256: part.sha256 };
+        if (heicTypes.has(part.mime)) {
+          try {
+            const jpeg = await convertHeic(bytes);
+            if (jpeg?.length) upload = { bytes: jpeg, mime: 'image/jpeg', sha256: sha256(jpeg),
+              filename: String(upload.filename).replace(/\.(heic|heif)$/iu, '') + '.jpg' };
+          } catch {}
+        }
+        let answer;
+        try { answer = await client.uploadOfferMedia(upload, { signal }); }
+        catch (error) {
+          if (!fileRefused.has(error.code)) throw error;
+          db.prepare("UPDATE offer_post_parts SET status='rejected',dimo_media_id=NULL,dimo_media_kind=NULL WHERE post_id=? AND sha256=?").run(post.id, part.sha256);
+          refused++;
+          offerLog(dirs, { action: 'media', post: post.id, part: part.seq, error: error.code });
+          continue;
+        }
         if (!answer?.media_id) throw Object.assign(new Error('MEDIA_NOT_STORED'), { code: 'MEDIA_NOT_STORED', status: 502 });
-        db.prepare('UPDATE offer_post_parts SET dimo_media_id=? WHERE post_id=? AND sha256=?').run(answer.media_id, post.id, part.sha256);
-        mediaIds.set(part.seq, answer.media_id);
-        bySha.set(part.sha256, answer.media_id);
+        const media = { id: answer.media_id, kind: answer.kind === 'image' || answer.kind === 'file' ? answer.kind : part.kind };
+        db.prepare('UPDATE offer_post_parts SET dimo_media_id=?,dimo_media_kind=? WHERE post_id=? AND sha256=?').run(media.id, media.kind, post.id, part.sha256);
+        mediaIds.set(part.seq, media);
+        bySha.set(part.sha256, media);
+      }
+      if (refused) {
+        parts = db.prepare('SELECT * FROM offer_post_parts WHERE post_id=? ORDER BY seq').all(post.id);
+        post.missing_parts = parts.filter(item => item.kind !== 'text' && item.status !== 'ok').length;
+        db.prepare('UPDATE offer_posts SET missing_parts=? WHERE id=?').run(post.missing_parts, post.id);
       }
       const answer = await client.putOfferPost(externalId(post), payloadFor(db, post, parts, mediaIds), { signal });
       saveResult(db, post.id, { state: 'published', published_version: post.version, dimo_post_id: answer?.post_id ?? post.dimo_post_id,
@@ -511,7 +565,14 @@ export async function publishOfferPosts(db, dirs, { client, time = now(), signal
       const code = error.code ?? 'DIMO_ERROR';
       offerLog(dirs, { action: 'publish', post: post.id, version: post.version, error: code });
       if (code === 'HIDDEN_BY_DIMO') {
-        saveResult(db, post.id, { state: 'published', published_version: post.version, dimo_state: 'HIDDEN_BY_DIMO', error_code: null }, time);
+        // Hidden by a DIMO manager: nothing is sent until DIMO shows it again (GET /offer-posts says VISIBLE).
+        saveResult(db, post.id, { dimo_state: 'HIDDEN_BY_DIMO', error_code: null, message: null }, time);
+        outcome.hidden.push(post.id);
+        continue;
+      }
+      if (code === 'POST_RETRACTED') {
+        saveResult(db, post.id, { state: 'retracted', dimo_state: 'RETRACTED', retracted_at: time, retract_reason: post.retract_reason ?? 'DIMO',
+          publish_after: null, error_code: null }, time);
         continue;
       }
       if (code === 'MEDIA_NOT_FOUND') db.prepare('UPDATE offer_post_parts SET dimo_media_id=NULL WHERE post_id=?').run(post.id);
@@ -529,20 +590,30 @@ export async function publishOfferPosts(db, dirs, { client, time = now(), signal
   return outcome;
 }
 
-// DIMO's view of the posts this key published: shown, hidden by an admin, expired or retracted.
-export async function refreshOfferPostStatuses(db, { client, signal } = {}) {
+// DIMO's view of the posts of this key's owner: shown, hidden by a manager (or shown again), expired, retracted. Pages
+// follow next_cursor with the same updated_since; the next mark is the server_time of the first page.
+export async function refreshOfferPostStatuses(db, { client, signal, pageLimit = 500, maxPages = 50 } = {}) {
   if (!hasTable(db, 'offer_posts')) return { updated: 0 };
   const since = setting(db, 'dimo_offer_posts_cursor', null);
-  const data = await client.listOfferPosts({ updated_since: since }, { signal });
-  const items = Array.isArray(data?.items) ? data.items : [];
-  const time = now();
-  transaction(db, () => {
-    for (const item of items) {
-      if (!item?.external_id?.startsWith('zlpost:')) continue;
-      db.prepare(`UPDATE offer_posts SET dimo_state=?,hidden_reason=?,updated_at=? WHERE substr(post_key,1,24)=?`)
-        .run(item.state ?? null, item.hidden_reason ?? null, time, item.external_id.slice(7));
-    }
-    if (data?.server_time) setSetting(db, 'dimo_offer_posts_cursor', data.server_time);
-  });
-  return { updated: items.length };
+  let cursor = null;
+  let mark = null;
+  let updated = 0;
+  for (let page = 0; page < maxPages; page++) {
+    const data = await client.listOfferPosts({ updated_since: since, cursor, limit: pageLimit }, { signal });
+    mark ??= data?.server_time ?? null;
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const time = now();
+    transaction(db, () => {
+      for (const item of items) {
+        if (!/^zlpost:[0-9a-f]{24}$/u.test(item?.external_id ?? '')) continue;
+        updated += db.prepare(`UPDATE offer_posts SET dimo_state=?,hidden_reason=?,dimo_post_id=COALESCE(?,dimo_post_id),updated_at=?
+          WHERE substr(post_key,1,24)=?`).run(item.state ?? null, item.state === 'HIDDEN_BY_DIMO' ? item.hidden_reason ?? null : null,
+          item.post_id ?? null, time, item.external_id.slice(7)).changes;
+      }
+    });
+    cursor = data?.next_cursor ?? null;
+    if (!cursor) break;
+  }
+  if (mark) setSetting(db, 'dimo_offer_posts_cursor', mark);
+  return { updated };
 }

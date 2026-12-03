@@ -55,6 +55,10 @@ export function offerBlockText(reason) {
 const syncStopLabels = {
   PAUSED: 'Đang tạm dừng tự đăng.',
   SCOPE_MISSING: 'Khóa API DIMO chưa có quyền offers:publish, nên chưa đăng bài nào.',
+  SCOPE_DENIED: 'DIMO báo khóa API thiếu quyền (SCOPE_DENIED). Kết nối lại bằng khóa có quyền "Đăng bài ưu đãi nguyên văn".',
+  SCAN_UNAVAILABLE: 'DIMO chưa quét virus được tệp; lượt sau sẽ gửi tiếp.',
+  STORAGE_FULL: 'Kho tệp của DIMO đã đầy; lượt sau sẽ gửi tiếp.',
+  STORAGE_ERROR: 'Kho tệp của DIMO đang lỗi; lượt sau sẽ gửi tiếp.',
   DIMO_NOT_CONNECTED: 'Chưa kết nối khóa API DIMO.',
   RATE_LIMITED: 'DIMO yêu cầu chờ; lượt sau sẽ gửi tiếp.',
   DIMO_NETWORK_ERROR: 'Không kết nối được DIMO; lượt sau sẽ gửi tiếp.',
@@ -78,7 +82,8 @@ function partsMarkup(post) {
   const media = post.parts.filter(part => part.kind !== 'text');
   if (!media.length) return '';
   const items = media.map(part => {
-    const note = part.status === 'missing' ? 'chưa tải về' : part.status === 'not_allowed' ? 'không gửi lên (định dạng/kích thước)' : '';
+    const note = part.status === 'missing' ? 'chưa tải về' : part.status === 'not_allowed' ? 'không gửi lên (định dạng/kích thước)'
+      : part.status === 'rejected' ? 'DIMO không nhận (virus, macro hoặc định dạng)' : '';
     if (part.kind === 'image' && part.status === 'ok') {
       return '<figure class="offer-media"><img alt="Ảnh ' + escape(part.seq) + ' của bài" data-offer-part="' + escape(post.id) + ':' +
         escape(part.seq) + '" width="160" height="120"></figure>';
@@ -107,17 +112,19 @@ function actionsMarkup(post) {
 }
 
 function postMarkup(post, nowMs) {
-  const [label, tone] = offerStateLabels[post.state] ?? ['Chưa rõ', 'info'];
+  const hidden = post.dimo_state === 'HIDDEN_BY_DIMO';
+  const [label, tone] = hidden && post.state !== 'retracted' ? ['DIMO đã ẩn', 'warning'] : offerStateLabels[post.state] ?? ['Chưa rõ', 'info'];
   const source = (post.conversation === 'contact' ? 'Liên hệ · ' : 'Nhóm · ') + (post.publish_setting?.label || post.group_name);
   const notes = [];
-  if (post.state === 'ready' && post.publish_after) {
+  if (post.state === 'ready' && post.publish_after && !hidden) {
     const wait = Math.ceil((Date.parse(post.publish_after) - nowMs) / 60_000);
     notes.push(wait > 0 ? 'Tự đăng sau khoảng ' + wait + ' phút (' + at(post.publish_after) + ').' : 'Đến lượt đăng ở lần đồng bộ tới.');
   }
   if (post.state === 'blocked' && post.block_reason) notes.push(offerBlockText(post.block_reason));
   if (post.state === 'incomplete') notes.push('Còn ' + post.missing_parts + ' ảnh/tệp chưa tải; tự đăng phần đã có sau 6 giờ.');
   if (['retracted', 'retracting'].includes(post.state) && post.retract_reason) notes.push(retractLabels[post.retract_reason] ?? post.retract_reason);
-  if (post.dimo_state === 'HIDDEN_BY_DIMO') notes.push('DIMO đã ẩn bài' + (post.hidden_reason ? ': ' + post.hidden_reason : '') + '. Công cụ không đăng lại.');
+  if (hidden) notes.push('DIMO đã ẩn bài' + (post.hidden_reason ? ': ' + post.hidden_reason : '') +
+    '. Công cụ không gửi bài này cho tới khi quản lý DIMO bấm "Hiện lại".');
   if (post.error_code && post.state !== 'blocked') notes.push('Lần gửi gần nhất lỗi: ' + (post.message || post.error_code));
   if (post.published_version && post.version > post.published_version) notes.push('Đối tác đã sửa tin; bản ' + post.version + ' chờ cập nhật lên DIMO.');
   const meta = [

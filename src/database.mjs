@@ -476,8 +476,9 @@ const migrations = [
     mime TEXT,
     name TEXT,
     bytes INTEGER,
-    status TEXT NOT NULL CHECK(status IN ('ok','missing','not_allowed')),
+    status TEXT NOT NULL CHECK(status IN ('ok','missing','not_allowed','rejected')),
     dimo_media_id TEXT,
+    dimo_media_kind TEXT,
     PRIMARY KEY(post_id, seq)
   );
   CREATE INDEX offer_post_parts_message ON offer_post_parts(message_id);

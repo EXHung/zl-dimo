@@ -3,6 +3,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 export const DEFAULT_DIMO_BASE_URL = 'https://chat.dimotravel.vn/api/integrations/v1';
 export const MAX_PUSH_PAYLOAD_BYTES = 4 * 1024 * 1024;
 export const MAX_CONTRACT_BYTES = 25 * 1024 * 1024;
+// DIMO scans PDF, DOCX, PPTX and HEIC for viruses before it answers (about 30 s on D5, up to 180 s): wait at least 200 s.
+export const OFFER_MEDIA_TIMEOUT_MS = 210_000;
 
 export class DimoApiError extends Error {
   constructor(code, { status = 0, dimoMessage = null, detail = null, retryAfter = null } = {}) {
@@ -41,6 +43,7 @@ export function createDimoClient({
   maxAttempts = 3,
   retryDelayMs = 500,
   sleep = (ms, signal) => delay(ms, undefined, { signal }),
+  makeTimeout = ms => AbortSignal.timeout(ms),
 } = {}) {
   const root = normalizeDimoBaseUrl(baseUrl);
   if (!apiKey || typeof apiKey !== 'string') throw new Error('DIMO_KEY_REQUIRED');
@@ -48,7 +51,7 @@ export function createDimoClient({
   // form: a FormData body (the photo upload). photo: retry only a network failure (up to 3 more times, waiting longer
   // each time) and 429 after exactly the Retry-After seconds; every answer DIMO gives is final, 5xx included.
   async function request(method, path, { body = undefined, binary = false, signal = undefined, query = null, form = null,
-    photo = false } = {}) {
+    photo = false, timeout = null } = {}) {
     let url = root + path;
     if (query) {
       const params = new URLSearchParams();
@@ -75,7 +78,8 @@ export function createDimoClient({
     const attempts = photo ? 4 : maxAttempts;
     let rateLimited = 0;
     for (let attempt = 1; attempt <= attempts; attempt++) {
-      const timeoutSignal = AbortSignal.timeout(photo ? Math.max(timeoutMs, 120_000) : timeoutMs);
+      const waitMs = Math.max(timeoutMs, photo ? 120_000 : 0, timeout ?? 0);
+      const timeoutSignal = makeTimeout(waitMs);
       const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
       try {
         const response = await fetchImpl(url, { method, headers, body: payload, signal: combinedSignal });
@@ -127,7 +131,7 @@ export function createDimoClient({
         const isTimeout = error?.name === 'TimeoutError';
         const wrapped = new DimoApiError(isTimeout ? 'DIMO_TIMEOUT' : 'DIMO_NETWORK_ERROR', {
           dimoMessage: isTimeout
-            ? 'Kết nối tới DIMO quá thời gian chờ (20 giây). Hãy thử lại sau.'
+            ? 'Kết nối tới DIMO quá thời gian chờ (' + Math.round(Math.max(timeoutMs, photo ? 120_000 : 0, timeout ?? 0) / 1000) + ' giây). Hãy thử lại sau.'
             : 'Không kết nối được tới máy chủ DIMO. Kiểm tra mạng rồi thử lại.',
         });
         if (attempt < attempts) {
@@ -184,13 +188,13 @@ export function createDimoClient({
       form.append('file', new Blob([bytes], { type: mime || 'application/octet-stream' }), filename);
       form.append('sha256', sha256);
       form.append('filename', filename);
-      return request('POST', '/offer-posts/media', { ...options, form, photo: true });
+      return request('POST', '/offer-posts/media', { ...options, form, photo: true, timeout: OFFER_MEDIA_TIMEOUT_MS });
     },
     putOfferPost: (externalId, body, options) =>
       request('PUT', '/offer-posts/' + encodeURIComponent(externalId), { ...options, body, photo: true }),
     deleteOfferPost: (externalId, reason, options) =>
       request('DELETE', '/offer-posts/' + encodeURIComponent(externalId), { ...options, query: { reason }, photo: true }),
-    listOfferPosts: ({ updated_since = null } = {}, options) =>
-      request('GET', '/offer-posts', { ...options, query: { updated_since } }),
+    listOfferPosts: ({ updated_since = null, cursor = null, limit = null } = {}, options) =>
+      request('GET', '/offer-posts', { ...options, query: { updated_since, cursor, limit } }),
   };
 }
