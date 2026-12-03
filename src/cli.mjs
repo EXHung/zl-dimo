@@ -28,7 +28,11 @@ import { buildReport, renderReport, writeReport } from './reporting.mjs';
 import { codeStamp, json, localDate, nativeCommand, parse, paths, project } from './runtime.mjs';
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
-import { connectDimo, disconnectDimo, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
+import { connectDimo, dimoClient, disconnectDimo, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
+import { createDriveClient, driveSignIn, driveTokenProvider } from './gdrive.mjs';
+import { createImageWorker } from './photo-images.mjs';
+import { codexRoomClassifier } from './room-photo-ai.mjs';
+import { editRoomPhotoPlan, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
 
 const textOption = {type: 'string'};
 const flagOption = {type: 'boolean'};
@@ -44,6 +48,7 @@ const { positionals: [command = 'help', action], values: options } = parseArgs({
     currency: textOption, version: textOption, status: textOption, archived: flagOption, 'include-expired': flagOption,
     languages: textOption, save: flagOption, hours: textOption, days: textOption, mode: textOption,
     url: textOption, key: textOption, 'dry-run': flagOption, help: flagOption,
+    hotel: textOption, ids: textOption, room: textOption, note: textOption, skip: flagOption,
   },
 });
 
@@ -82,6 +87,10 @@ const help = `DIMO Zalo Intelligence
   report [--from YYYY-MM-DD --through YYYY-MM-DD --group ID --property NAME --location NAME --format md|json|csv --save]
   ocr --id ID [--languages vie+eng]
   dimo status|connect|disconnect|push|pending [--live] [--url URL] [--dry-run] [--confirmed]
+  drive login|status|logout   (Google Drive chỉ đọc; login cần DIMO_GDRIVE_CLIENT_ID và DIMO_GDRIVE_CLIENT_SECRET)
+  photos album --property ID --url DRIVE_FOLDER_URL | photos list --property ID
+  photos scan|classify|refresh --property ID [--hotel DIMO_HOTEL_ID] | photos send --property ID [--ids 1,2] --confirmed
+  photos plan --id PHOTO_ID --room "TÊN HẠNG PHÒNG DIMO" [--note LÝ_DO] | photos plan --id PHOTO_ID --skip
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
   mcp
 Tùy chọn chung: --live, --data-dir ABSOLUTE_PATH. Mặc định dùng kho synthetic riêng.
@@ -566,6 +575,43 @@ async function run() {
         } else if (action === 'pending') {
           out(await fetchDimoPending(db, secretStore));
         } else throw new Error('UNKNOWN_DIMO_COMMAND');
+        break;
+      }
+      case 'drive': {
+        const store = createDimoSecretStore(dirs, { purpose: 'gdrive' });
+        if (action === 'login') {
+          const login = await driveSignIn({ clientId: process.env.DIMO_GDRIVE_CLIENT_ID, clientSecret: process.env.DIMO_GDRIVE_CLIENT_SECRET,
+            onUrl: () => process.stderr.write('Mở trang đăng nhập Google (quyền chỉ đọc Drive) trong trình duyệt mặc định…\n') });
+          await store.save(login);
+          out({ connected: true, scope: 'drive.readonly' });
+        } else if (action === 'status') {
+          out({ connected: await store.has(), env_token: Boolean(process.env.DIMO_GDRIVE_ACCESS_TOKEN) });
+        } else if (action === 'logout') {
+          await store.remove();
+          out({ connected: false });
+        } else throw new Error('UNKNOWN_DRIVE_COMMAND');
+        break;
+      }
+      case 'photos': {
+        const secretStore = createDimoSecretStore(dirs);
+        if (action === 'album') {
+          out(setPropertyAlbum(db, { id: requireId('property'), gdrive_album_url: options.url ? String(options.url) : null, confirmed: true }));
+        } else if (action === 'list') {
+          out(roomPhotoState(db, requireId('property'), { scopes: setting(db, 'dimo_connection', null)?.scopes ?? [] }));
+        } else if (action === 'plan') {
+          out(editRoomPhotoPlan(db, { id: requireId('id'), room_name: options.skip ? null : String(options.room ?? ''),
+            ...(options.note !== undefined ? { note: String(options.note) } : {}) }));
+        } else if (['scan', 'classify', 'send', 'refresh'].includes(action)) {
+          if (action === 'send') confirmed();
+          const ids = options.ids ? String(options.ids).split(',').map(value => idSchema.parse(Number(value))) : null;
+          out(await runRoomPhotoTask(db, dirs, { task: action, propertyId: requireId('property'), ids,
+            hotelId: options.hotel ? z.string().min(1).max(100).parse(String(options.hotel)) : null,
+            makeDrive: async () => createDriveClient({ token: driveTokenProvider({ secretStore: createDimoSecretStore(dirs, { purpose: 'gdrive' }) }) }),
+            makeImages: () => createImageWorker(),
+            makeClient: () => dimoClient(db, secretStore),
+            makeClassifier: () => codexRoomClassifier(db),
+            onProgress: info => process.stderr.write(info.stage + ' ' + info.done + '/' + info.total + '\n') }));
+        } else throw new Error('UNKNOWN_PHOTOS_COMMAND');
         break;
       }
       case 'backup': out({ backup: await createBackup(db, dirs) }); break;

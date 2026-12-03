@@ -74,6 +74,7 @@ function hydrate(row) {
     google_maps_url: row.google_maps_url ?? null,
     maps_status: row.maps_status ?? null,
     maps_evidence: (() => { try { return row.maps_evidence ? parse(row.maps_evidence) : null; } catch { return null; } })(),
+    gdrive_album_url: row.gdrive_album_url ?? null,
     evidence,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -322,6 +323,15 @@ export function mergeProperties(db, sourceId, targetId) {
         }
       }
     }
+    if (hasTable(db, 'room_photos')) {
+      // Photos of the same Drive file stay once, on the profile that is kept.
+      db.prepare(`DELETE FROM room_photos WHERE property_id=? AND file_id IN (SELECT file_id FROM room_photos WHERE property_id=?)`)
+        .run(sourceId, targetId);
+      db.prepare('UPDATE room_photos SET property_id=? WHERE property_id=?').run(targetId, sourceId);
+    }
+    if (hasColumn(db, 'properties', 'gdrive_album_url') && !target.gdrive_album_url && source.gdrive_album_url) {
+      db.prepare('UPDATE properties SET gdrive_album_url=? WHERE id=?').run(source.gdrive_album_url, targetId);
+    }
     db.prepare('DELETE FROM properties WHERE id=?').run(sourceId);
     db.prepare(`UPDATE properties SET property_key=?,province_city=?,address=?,phone=?,email=?,
       star_rating=?,website_url=?,evidence=?,updated_at=? WHERE id=?`).run(
@@ -367,7 +377,8 @@ export function listProperties(db, { term = '', offset = 0, limit = 50 } = {}) {
     : [];
   const contractMap = new Map(contractCounts.map(row => [row.property_id, row.confirmed]));
   const dimoMap = hasResults
-    ? new Map(db.prepare("SELECT ref,result,dimo_id,message,updated_at FROM dimo_item_results WHERE kind='hotel'").all().map(row => [row.ref, row]))
+    ? new Map(db.prepare(`SELECT ref,result,dimo_id,message,updated_at${hasColumn(db, 'dimo_item_results', 'album_result')
+      ? ',maps_result,album_result,album_pending_id,warnings' : ''} FROM dimo_item_results WHERE kind='hotel'`).all().map(row => [row.ref, row]))
     : new Map();
   return {
     rows: page.map(row => {

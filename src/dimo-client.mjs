@@ -40,11 +40,15 @@ export function createDimoClient({
   timeoutMs = 20_000,
   maxAttempts = 3,
   retryDelayMs = 500,
+  sleep = (ms, signal) => delay(ms, undefined, { signal }),
 } = {}) {
   const root = normalizeDimoBaseUrl(baseUrl);
   if (!apiKey || typeof apiKey !== 'string') throw new Error('DIMO_KEY_REQUIRED');
 
-  async function request(method, path, { body = undefined, binary = false, signal = undefined, query = null } = {}) {
+  // form: a FormData body (the photo upload). photo: retry only a network failure (up to 3 more times, waiting longer
+  // each time) and 429 after exactly the Retry-After seconds; every answer DIMO gives is final, 5xx included.
+  async function request(method, path, { body = undefined, binary = false, signal = undefined, query = null, form = null,
+    photo = false } = {}) {
     let url = root + path;
     if (query) {
       const params = new URLSearchParams();
@@ -56,7 +60,8 @@ export function createDimoClient({
     }
     const headers = { Authorization: 'DimoKey ' + apiKey };
     let payload;
-    if (body !== undefined) {
+    if (form) payload = form;
+    else if (body !== undefined) {
       if (binary) {
         headers['Content-Type'] = 'application/octet-stream';
         payload = body;
@@ -67,8 +72,10 @@ export function createDimoClient({
     }
 
     let lastError;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const attempts = photo ? 4 : maxAttempts;
+    let rateLimited = 0;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const timeoutSignal = AbortSignal.timeout(photo ? Math.max(timeoutMs, 120_000) : timeoutMs);
       const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
       try {
         const response = await fetchImpl(url, { method, headers, body: payload, signal: combinedSignal });
@@ -92,6 +99,15 @@ export function createDimoClient({
           dimoMessage = 'Dữ liệu gửi lên DIMO chưa đúng định dạng kỹ thuật.';
         }
         const error = new DimoApiError(code, { status: response.status, dimoMessage, detail, retryAfter });
+        if (photo) {
+          if (response.status === 429 && rateLimited < 5) {
+            rateLimited++;
+            attempt--;
+            await sleep((retryAfter ?? 1) * 1000, signal);
+            continue;
+          }
+          throw error;
+        }
 
         // Retry 429 and transient 5xx (never retry 4xx, never retry 503 INTEGRATIONS_DISABLED).
         const retryable = response.status === 429 ||
@@ -101,7 +117,7 @@ export function createDimoClient({
           const waitMs = response.status === 429 && retryAfter
             ? Math.min(retryAfter * 1000, retryDelayMs * 10)
             : retryDelayMs * (2 ** (attempt - 1));
-          await delay(waitMs, undefined, { signal });
+          await sleep(waitMs, signal);
           continue;
         }
         throw error;
@@ -114,9 +130,9 @@ export function createDimoClient({
             ? 'Kết nối tới DIMO quá thời gian chờ (20 giây). Hãy thử lại sau.'
             : 'Không kết nối được tới máy chủ DIMO. Kiểm tra mạng rồi thử lại.',
         });
-        if (attempt < maxAttempts) {
+        if (attempt < attempts) {
           lastError = wrapped;
-          await delay(retryDelayMs * (2 ** (attempt - 1)), undefined, { signal });
+          await sleep(retryDelayMs * (2 ** (attempt - 1)), signal);
           continue;
         }
         throw wrapped;
@@ -150,5 +166,16 @@ export function createDimoClient({
       request('PUT', '/sync/contracts/' + encodeURIComponent(uploadId), { ...options, body: bytes, binary: true }),
     listPromotions: ({ updated_since = null, namespace = null } = {}, options) =>
       request('GET', '/promotions', { ...options, query: { updated_since, namespace } }),
+    // Contract v3: the room types a photo may go to, with free slots and the photos this key already sent.
+    getHotelRooms: (hotelId, options) => request('GET', '/hotels/' + encodeURIComponent(hotelId) + '/rooms', options),
+    // One photo per request, multipart with file, room_name, ref, source_sha256, source_url and note only.
+    uploadRoomPhoto: (hotelId, fields, options) => {
+      const form = new FormData();
+      form.append('file', new Blob([fields.bytes], { type: fields.mime }), fields.filename);
+      for (const key of ['room_name', 'ref', 'source_sha256', 'source_url', 'note']) {
+        if (fields[key] !== undefined && fields[key] !== null && fields[key] !== '') form.append(key, String(fields[key]));
+      }
+      return request('POST', '/hotels/' + encodeURIComponent(hotelId) + '/room-photos', { ...options, form, photo: true });
+    },
   };
 }

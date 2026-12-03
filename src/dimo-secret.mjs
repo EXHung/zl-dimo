@@ -22,9 +22,19 @@ export function defaultSecretDirectory(platform = process.platform, env = proces
   return join(homedir(), 'Library', 'Application Support', 'DIMO Zalo Intelligence', '.secrets');
 }
 
-export function secretFilePath(dirs, { secretDir = null, platform = process.platform, env = process.env } = {}) {
+// purpose 'dimo' is the DIMO API key; 'gdrive' is the read-only Google Drive sign-in (client id, secret and refresh
+// token as one JSON string). Each store keeps its own secrets.
+const purposes = {
+  dimo: { file: 'dimo-key-', service: keychainService, check: value => parseDimoApiKey(value)?.raw ?? null },
+  gdrive: { file: 'gdrive-token-', service: 'com.dimo.zalo-intelligence.gdrive', check: value => {
+    const text = String(value ?? '').trim();
+    try { return text.length <= 8192 && JSON.parse(text)?.refresh_token ? text : null; } catch { return null; }
+  } },
+};
+
+export function secretFilePath(dirs, { secretDir = null, platform = process.platform, env = process.env, purpose = 'dimo' } = {}) {
   const folder = secretDir ?? defaultSecretDirectory(platform, env);
-  return join(folder, 'dimo-key-' + sha256(dirs.root).slice(0, 24) + '.dpapi');
+  return join(folder, purposes[purpose].file + sha256(dirs.root).slice(0, 24) + '.dpapi');
 }
 
 export function keychainAccount(dirs) {
@@ -105,13 +115,18 @@ export function createDimoSecretStore(dirs, {
   secretDir = null,
   env = process.env,
   run = runWithStdin,
+  purpose = 'dimo',
 } = {}) {
-  const file = secretFilePath(dirs, { secretDir, platform, env });
+  const kind = purposes[purpose];
+  if (!kind) throw new Error('SECRET_PURPOSE_INVALID');
+  const file = secretFilePath(dirs, { secretDir, platform, env, purpose });
   const account = keychainAccount(dirs);
+  const service = kind.service;
 
   async function save(apiKey) {
-    const parsed = parseDimoApiKey(apiKey);
-    if (!parsed) throw new Error('DIMO_KEY_FORMAT_INVALID');
+    const raw = kind.check(apiKey);
+    if (!raw) throw new Error(purpose === 'dimo' ? 'DIMO_KEY_FORMAT_INVALID' : 'SECRET_FORMAT_INVALID');
+    const parsed = { raw, keyId: purpose === 'dimo' ? parseDimoApiKey(raw).keyId : null };
     if (platform === 'win32') {
       const result = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psEncryptScript], parsed.raw);
       const encrypted = result.stdout.trim();
@@ -120,7 +135,7 @@ export function createDimoSecretStore(dirs, {
       return { keyId: parsed.keyId };
     }
     if (platform === 'darwin') {
-      const line = ['add-generic-password', '-U', '-s', keychainQuote(keychainService),
+      const line = ['add-generic-password', '-U', '-s', keychainQuote(service),
         '-a', keychainQuote(account), '-w', keychainQuote(parsed.raw)].join(' ') + '\n';
       const result = await run('/usr/bin/security', ['-i'], line);
       if (result.code !== 0) throw new Error('SECRET_STORAGE_FAILED');
@@ -140,7 +155,7 @@ export function createDimoSecretStore(dirs, {
       return secret || null;
     }
     if (platform === 'darwin') {
-      const result = await run('/usr/bin/security', ['find-generic-password', '-s', keychainService, '-a', account, '-w'], '');
+      const result = await run('/usr/bin/security', ['find-generic-password', '-s', service, '-a', account, '-w'], '');
       if (result.code === 44) return null;
       if (result.code !== 0) throw new Error('SECRET_STORAGE_READ_FAILED');
       const secret = result.stdout.trim();
@@ -155,7 +170,7 @@ export function createDimoSecretStore(dirs, {
       return;
     }
     if (platform === 'darwin') {
-      const result = await run('/usr/bin/security', ['delete-generic-password', '-s', keychainService, '-a', account], '');
+      const result = await run('/usr/bin/security', ['delete-generic-password', '-s', service, '-a', account], '');
       if (result.code !== 0 && result.code !== 44) throw new Error('SECRET_STORAGE_FAILED');
       return;
     }
@@ -165,7 +180,7 @@ export function createDimoSecretStore(dirs, {
   async function has() {
     if (platform === 'win32') return existsSync(file);
     if (platform === 'darwin') {
-      const result = await run('/usr/bin/security', ['find-generic-password', '-s', keychainService, '-a', account], '');
+      const result = await run('/usr/bin/security', ['find-generic-password', '-s', service, '-a', account], '');
       return result.code === 0;
     }
     return false;

@@ -1,4 +1,5 @@
 // Pure UI markup helpers for DIMO sync, API key connection, pending confirmation queue and hotel contracts.
+import { albumIssueLabels, parseAlbumUrl } from './album-url.mjs';
 
 export const DIMO_ACTION_LABELS = {
   OVERWRITE: 'Ghi đè',
@@ -105,9 +106,10 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
   const counts = run.counts ?? {};
   const okParts = summarizeCounts(counts);
   const mapsItems = (Array.isArray(run.items) ? run.items : []).filter(item => item.kind === 'hotel' && item.maps_result);
+  const albumItems = (Array.isArray(run.items) ? run.items : []).filter(item => item.kind === 'hotel' && item.album_result);
   const pendingCount = (Number(counts.hotels_pending) || 0) + (Number(counts.promotions_pending) || 0) +
     (Number(counts.contracts_pending) || 0) + (Number(counts.rate_sheets_pending) || 0) +
-    mapsItems.filter(item => item.maps_result === 'PENDING').length;
+    mapsItems.filter(item => item.maps_result === 'PENDING').length + albumItems.filter(item => item.album_result === 'PENDING').length;
   const expiredIncoming = Number(counts.promotions_skipped_expired_incoming) || 0;
   const items = Array.isArray(run.items) ? run.items : [];
   const invalidItems = items.filter(item => item.result === 'INVALID');
@@ -128,6 +130,13 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
   if (mapsRejected.length) {
     lines.push('<p class="dimo-line err">✖ DIMO không nhận ' + escape(mapsRejected.length) +
       ' link Google Maps (không trỏ thẳng tới địa điểm hoặc thiếu nguồn hợp lệ); khách sạn vẫn được ghi</p>');
+  }
+  const albumSet = albumItems.filter(item => item.album_result === 'SET').length;
+  if (albumSet) lines.push('<p class="dimo-line ok">✔ ' + escape(albumSet) + ' link album ảnh Google Drive đã ghi</p>');
+  const albumRejected = albumItems.filter(item => item.album_result === 'NOT_DRIVE_FOLDER');
+  if (albumRejected.length) {
+    lines.push('<p class="dimo-line err">✖ DIMO không nhận ' + escape(albumRejected.length) +
+      ' link album (không phải thư mục Google Drive); khách sạn vẫn được ghi. Sửa link trong hồ sơ khách sạn.</p>');
   }
   if (expiredIncoming > 0) {
     lines.push('<p class="dimo-line muted">– ' + escape(expiredIncoming) + ' ưu đãi đã hết hạn, DIMO không ghi</p>');
@@ -183,7 +192,7 @@ export function dimoSyncPanelBody(status, lastPush, { pushing = false, progress 
     '<button type="button" class="button outline" id="dimo-refresh" data-dimo-action="refresh"' + (!connected || pushing ? ' disabled' : '') + '>Cập nhật trạng thái</button>' +
     (status?.pendingCount ? '<button type="button" class="button secondary" data-dimo-action="open-pending">Chờ xác nhận (' + escape(status.pendingCount) + ')</button>' : '') +
     '</div>';
-  const progressBox = pushing ? '<p class="notice info" role="status">' + escape(progressText) + '</p>' : '';
+  const progressBox = pushing ? '<p class="notice" role="status">' + escape(progressText) + '</p>' : '';
   const errorBox = error ? '<p class="notice error" role="alert">' + escape(error) + '</p>' : '';
   const summary = dimoPushResultMarkup(lastPush ?? status?.lastRun, promoTypeLabels);
   const configFold = '<details class="fold"' + (!connected ? ' open' : '') + '><summary>Cấu hình khóa kết nối DIMO</summary>' +
@@ -240,9 +249,10 @@ function hotelDiffTable(diff) {
 
 function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) {
   const actions = Array.isArray(item.actions) ? item.actions : [];
-  const batchAction = actions.includes('OVERWRITE') ? 'OVERWRITE' : actions.includes('REPLACE') ? 'REPLACE' : null;
+  const batchAction = item.kind === 'hotel_album' ? null : actions.includes('OVERWRITE') ? 'OVERWRITE' : actions.includes('REPLACE') ? 'REPLACE' : null;
   const title = item.kind === 'hotel' ? (item.incoming?.name ?? item.ref)
     : item.kind === 'hotel_maps' ? 'Link Google Maps · ' + (item.dimo?.name ?? item.incoming?.name ?? item.ref)
+    : item.kind === 'hotel_album' ? 'Album ảnh Google Drive · ' + (item.dimo?.name ?? item.incoming?.name ?? item.ref)
     : item.kind === 'contract' ? (item.incoming?.filename ?? item.ref)
     : item.kind === 'rate_sheet' ? (item.incoming?.title || (rateTypeName[item.incoming?.rate_type] ?? 'Bảng giá') + ' · ' + (item.incoming?.file?.filename ?? item.ref))
       : (item.incoming?.title || item.incoming?.supplier || item.ref);
@@ -289,6 +299,11 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
       '<tr class="different"><th>Google Maps</th><td>' + link(item.dimo?.google_maps_url) + '</td><td>' + link(inc.google_maps_url) + '</td></tr>' +
       '<tr><th>Nguồn</th><td>' + escape(source(item.dimo?.google_maps_source)) + '</td><td>' + escape(source(inc.google_maps_source)) + '</td></tr>' +
       '</tbody></table></div>';
+  } else if (item.kind === 'hotel_album') {
+    const link = value => value ? '<a href="' + escape(value) + '" target="_blank" rel="noopener noreferrer">Mở thư mục</a>' : '(trống)';
+    body += '<div class="table-scroll"><table class="compare-table"><thead><tr><th>Tiêu chí</th><th>Trên DIMO</th><th>Trong tool</th></tr></thead><tbody>' +
+      '<tr class="different"><th>Album Google Drive</th><td>' + link(item.dimo?.gdrive_album_url) + '</td><td>' +
+      link(item.incoming?.gdrive_album_url) + '</td></tr></tbody></table></div>';
   } else if (item.kind === 'rate_sheet') {
     const inc = item.incoming ?? {};
     body += '<dl class="facts"><div><dt>Loại giá</dt><dd>' + escape(rateTypeName[inc.rate_type] ?? inc.rate_type ?? '—') + '</dd></div>' +
@@ -333,7 +348,7 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
 export function dimoPendingPageMarkup(data, { tab = 'hotel', selectedIds = new Set(), hotelSearch = new Map(), promoTypeLabels = {} } = {}) {
   const all = Array.isArray(data?.items) ? data.items : [];
   const byKind = {
-    hotel: all.filter(item => item.kind === 'hotel' || item.kind === 'hotel_maps'),
+    hotel: all.filter(item => item.kind === 'hotel' || item.kind === 'hotel_maps' || item.kind === 'hotel_album'),
     promotion: all.filter(item => item.kind === 'promotion'),
     contract: all.filter(item => item.kind === 'contract'),
     rate_sheet: all.filter(item => item.kind === 'rate_sheet'),
@@ -351,7 +366,7 @@ export function dimoPendingPageMarkup(data, { tab = 'hotel', selectedIds = new S
       (data.message ? ' (' + escape(data.message) + ')' : '') + '</p>'
     : '';
 
-  const batchable = currentItems.filter(item => Array.isArray(item.actions) &&
+  const batchable = currentItems.filter(item => Array.isArray(item.actions) && item.kind !== 'hotel_album' &&
     (item.actions.includes('OVERWRITE') || item.actions.includes('REPLACE')));
   const selectedInTab = batchable.filter(item => selectedIds.has(item.pending_id));
   const batchBar = batchable.length
@@ -452,6 +467,148 @@ export function hotelMapsMarkup(property) {
   return '<div class="hotel-maps"><div class="contract-head"><strong>Google Maps</strong> ' + status + ' · ' + link + '</div>' +
     proof + issues + candidates + '<details class="fold"><summary>Sửa link địa điểm</summary>' + form + '</details></div>';
 }
+// The Drive album of a hotel: link, what DIMO answered on the last push, and the room photo panel (loaded on open).
+const albumResultLabels = {
+  SET: ['success', 'DIMO đã ghi link'], UNCHANGED: ['success', 'Trùng link trên DIMO'],
+  PENDING: ['warning', 'DIMO đang có thư mục khác — chờ bạn xác nhận'], NOT_DRIVE_FOLDER: ['error', 'DIMO không nhận: không phải thư mục Drive'],
+  OVERWRITTEN: ['success', 'Đã ghi đè link trên DIMO'], SKIPPED: ['info', 'Giữ link đang có trên DIMO'],
+};
+export function hotelAlbumMarkup(property) {
+  const result = albumResultLabels[property.dimo?.album_result];
+  const link = property.gdrive_album_url
+    ? '<a href="' + escape(property.gdrive_album_url) + '" target="_blank" rel="noopener noreferrer">Mở thư mục Drive</a>' : 'Chưa có link';
+  const form = '<form class="hotel-form" data-form="property-album" novalidate><input type="hidden" name="id" value="' + property.id + '">' +
+    '<label class="wide">Link album ảnh Google Drive<input name="gdrive_album_url" type="url" maxlength="4000" value="' +
+    escape(property.gdrive_album_url ?? '') + '" placeholder="https://drive.google.com/drive/folders/..." data-album-input></label>' +
+    '<p class="field-error" data-album-error role="alert" hidden></p>' +
+    '<div class="actions"><button type="submit" class="button outline">Lưu link album</button></div></form>';
+  return '<div class="hotel-album"><div class="contract-head"><strong>Album ảnh</strong> ' + (result ? badge(result[0], result[1]) : '') +
+    ' · ' + link + '</div>' +
+    '<details class="fold"><summary>Sửa link album</summary>' + form + '</details>' +
+    (property.gdrive_album_url ? '<details class="fold room-photos" data-room-photos="' + property.id + '"><summary>Ảnh hạng phòng</summary>' +
+      '<div class="room-photos-body"><p class="subtle">Đang tải…</p></div></details>' : '') + '</div>';
+}
+// Message for the album field, or null when the link is fine (or empty: no album).
+export function albumFieldError(value) {
+  if (!String(value ?? '').trim()) return null;
+  const issue = parseAlbumUrl(value).issue;
+  return issue ? albumIssueLabels[issue] : null;
+}
+
+const photoStatusLabels = {
+  PENDING: ['warning', 'Chờ DIMO duyệt'], APPROVED: ['success', 'Đã duyệt'], SHOWN: ['success', 'Đang hiện'], REJECTED: ['error', 'Bị từ chối'],
+};
+const localStatusLabels = {
+  listed: 'Chưa tải', too_large: 'Lớn hơn 40 MB, không tải', too_small: 'Cạnh ngắn dưới 400 px', download_failed: 'Tải về lỗi',
+  broken: 'Ảnh hỏng hoặc sai định dạng', cannot_convert: 'Không chuyển được sang JPEG (HEIC cần sips hoặc ffmpeg)',
+};
+const photoErrors = {
+  SCOPE_DENIED: 'Khóa thiếu quyền photos:write', ROOM_NOT_FOUND: 'Hạng phòng không có trên DIMO; cần xếp lại',
+  PHOTO_IN_OTHER_ROOM: 'Ảnh đã nằm ở hạng phòng khác trên DIMO; xem lại rồi tự quyết', PENDING_FULL: 'Hàng chờ của hạng phòng đã đầy',
+  PHOTO_REJECTED_BEFORE: 'DIMO đã từ chối ảnh này trước đây; không gửi lại', INVALID_IMAGE: 'DIMO báo ảnh hỏng hoặc sai định dạng',
+  FILE_TOO_LARGE: 'Tệp quá lớn', STORAGE_FULL: 'Kho ảnh DIMO đầy', STORAGE_ERROR: 'DIMO lỗi lưu ảnh',
+  HOTEL_NOT_FOUND: 'DIMO không tìm thấy khách sạn', PHOTO_CACHE_MISSING: 'Tệp đã tải không còn; đọc lại thư mục Drive',
+};
+const taskNames = { scan: 'Đọc thư mục Drive', classify: 'AI xếp ảnh', send: 'Gửi ảnh', refresh: 'Cập nhật trạng thái' };
+export const roomPhotoErrors = {
+  ALBUM_URL_MISSING: 'Hồ sơ chưa có link album.', DRIVE_NOT_CONNECTED: 'Chưa kết nối Google Drive. Chạy "drive login" trên máy này (quyền chỉ đọc).',
+  DRIVE_SIGNIN_EXPIRED: 'Phiên Google Drive đã hết hạn; chạy lại "drive login".', DRIVE_AUTH_FAILED: 'Google Drive từ chối đăng nhập.',
+  DRIVE_NOT_FOUND: 'Không thấy thư mục Drive, hoặc tài khoản không có quyền xem.', DRIVE_ACCESS_DENIED: 'Tài khoản Google không có quyền xem thư mục này.',
+  DRIVE_RATE_LIMITED: 'Google Drive báo vượt giới hạn; thử lại sau ít phút.', HOTEL_NOT_PUSHED: 'Khách sạn chưa có mã trên DIMO. Đẩy hồ sơ khách sạn lên DIMO trước.',
+  PHOTOS_SCOPE_MISSING: 'Khóa DIMO thiếu quyền photos:write. Tạo khóa mới có quyền "Đẩy ảnh hạng phòng (chờ duyệt)" rồi kết nối lại.',
+  DIMO_ROOMS_EMPTY: 'DIMO chưa có hạng phòng nào cho khách sạn này.', CODEX_NOT_FOUND: 'Chưa tìm thấy Codex trên máy.',
+  ROOM_PHOTO_AI_FAILED: 'Codex chưa xếp được ảnh (lỗi hoặc hết hạn mức). Thử lại sau.', ROOM_PHOTOS_BUSY: 'Đang có một việc ảnh khác chạy.',
+  DIMO_NOT_CONNECTED: 'Chưa kết nối DIMO.',
+};
+
+function photoCells(photo) {
+  return '<td class="photo-thumb"><img data-thumb-id="' + escape(photo.id) + '" alt="" width="120" height="80"></td>' +
+    '<td><strong>' + escape(photo.name) + '</strong>' + (photo.folder_path ? '<br><span class="subtle">' + escape(photo.folder_path) + '</span>' : '') +
+    (photo.width ? '<br><span class="subtle">' + escape(photo.width + '×' + photo.height) + (photo.converted ? ' · gửi bản JPEG' : '') + '</span>' : '') + '</td>';
+}
+const percent = value => value == null ? '—' : Math.round(Number(value) * 100) + '%';
+function roomSelect(photo, rooms, selected, { empty }) {
+  return '<select data-photo-room="' + escape(photo.id) + '" aria-label="Hạng phòng cho ' + escape(photo.name) + '">' +
+    '<option value="">' + escape(empty) + '</option>' +
+    rooms.map(room => '<option value="' + escape(room.room_name) + '"' + (room.room_name === selected ? ' selected' : '') + '>' +
+      escape(room.room_name) + '</option>').join('') + '</select>';
+}
+
+// Preview of an album: proposals (with room, confidence and reason the operator may change), KHONG_XEP, sent photos.
+export function roomPhotosMarkup(state) {
+  if (!state?.available) return '<p class="subtle">Kho này chưa có bảng ảnh hạng phòng.</p>';
+  const rooms = state.rooms?.rooms ?? [];
+  const photos = state.photos ?? [];
+  const task = state.task;
+  const running = Boolean(task?.running) || Boolean(state.busyElsewhere);
+  const sent = photos.filter(photo => photo.photo_id || photo.result || photo.status);
+  const chosen = photos.filter(photo => !sent.includes(photo) && photo.local_status === 'ready' && ['proposed', 'chosen'].includes(photo.plan_state));
+  const others = photos.filter(photo => !sent.includes(photo) && !chosen.includes(photo) && photo.local_status === 'ready');
+  const notReady = photos.filter(photo => photo.local_status !== 'ready' && !sent.includes(photo));
+  const notices = [];
+  if (!state.hotel_id) notices.push('<p class="notice warning">' + escape(roomPhotoErrors.HOTEL_NOT_PUSHED) + '</p>');
+  if (state.can_send === false) notices.push('<p class="notice warning">' + escape(roomPhotoErrors.PHOTOS_SCOPE_MISSING) + ' Nút Gửi ảnh đang tắt.</p>');
+  if (task?.running) {
+    const progress = task.progress;
+    notices.push('<p class="notice" role="status">' + escape(taskNames[task.task]) + '…' +
+      (progress?.total ? ' ' + escape(progress.done) + '/' + escape(progress.total) : '') + '</p>');
+  } else if (task?.error) {
+    notices.push('<p class="notice error" role="alert">' + escape(taskNames[task.task]) + ': ' +
+      escape(task.message || roomPhotoErrors[task.error] || task.error) + '</p>');
+  } else if (task?.result?.message) {
+    notices.push('<p class="notice warning" role="alert">' + escape(task.result.message) + '</p>');
+  } else if (task?.result) {
+    const r = task.result;
+    const summary = task.task === 'scan' ? 'Đã đọc ' + r.counts.listed + ' ảnh: tải mới ' + r.counts.downloaded + ', có sẵn ' + r.counts.cached +
+        (r.counts.too_large ? ', quá 40 MB ' + r.counts.too_large : '') + (r.counts.failed ? ', lỗi tải ' + r.counts.failed : '')
+      : task.task === 'classify' ? 'AI đã xếp ' + r.labelled + '/' + r.asked + ' ảnh; đề xuất gửi ' + r.plan.proposed + ' ảnh.'
+      : task.task === 'send' ? 'Đã gửi ' + r.sent.length + ' ảnh' + (r.failed.length ? ', lỗi ' + r.failed.length : '') + (r.skipped.length ? ', bỏ qua ' + r.skipped.length : '') + '.'
+      : 'Đã cập nhật trạng thái ' + r.sent + ' ảnh đã gửi.';
+    notices.push('<p class="notice success" role="status">' + escape(summary) + '</p>');
+  }
+  const disabled = cond => cond || running ? ' disabled' : '';
+  const sendable = chosen.length;
+  const buttons = '<div class="actions">' +
+    '<button type="button" class="button outline" data-photo-task="scan"' + disabled(!state.gdrive_album_url) + '>Đọc thư mục Drive</button>' +
+    '<button type="button" class="button outline" data-photo-task="classify"' + disabled(!state.hotel_id || !photos.length) + '>AI xếp ảnh</button>' +
+    '<button type="button" class="button" data-photo-task="send"' + disabled(!state.hotel_id || state.can_send === false || !sendable) + '>Gửi ' + sendable + ' ảnh</button>' +
+    '<button type="button" class="button outline" data-photo-task="refresh"' + disabled(!state.hotel_id || !sent.length) + '>Cập nhật trạng thái</button></div>';
+  const roomTable = rooms.length ? '<div class="table-scroll"><table class="compare-table"><thead><tr><th>Hạng phòng trên DIMO</th><th>Nguồn tên</th>' +
+    '<th>Đang hiện</th><th>Chờ duyệt</th><th>Còn gửi được</th></tr></thead><tbody>' + rooms.map(room => '<tr><th>' + escape(room.room_name) + '</th><td>' +
+    escape({ SALES_PAGE: 'Trang bán', CONTRACT_ROOM: 'Hợp đồng', ROOM_TYPE: 'Hạng phòng cũ' }[room.source] ?? room.source) + '</td><td>' +
+    escape(room.visible_count) + '</td><td>' + escape(room.pending_count) + '</td><td>' +
+    escape(Math.max(0, Math.min(Number(room.free_slots ?? 0), Number(room.pending_slots ?? room.free_slots ?? 0)))) + '</td></tr>').join('') +
+    '</tbody></table></div><p class="subtle">Lấy lúc ' + escape(at(state.rooms.fetched_at)) + '.</p>'
+    : '<p class="subtle">Chưa lấy danh sách hạng phòng từ DIMO (bấm "AI xếp ảnh").</p>';
+  const proposedTable = chosen.length ? '<h4>Sẽ gửi (' + chosen.length + ')</h4><div class="table-scroll"><table class="photo-table"><thead><tr>' +
+    '<th>Ảnh</th><th>Tệp</th><th>Hạng phòng</th><th>Độ tin cậy</th><th>Lý do (người duyệt DIMO đọc)</th></tr></thead><tbody>' +
+    chosen.map(photo => '<tr>' + photoCells(photo) + '<td>' + roomSelect(photo, rooms, photo.plan_room, { empty: 'Không gửi' }) +
+      (photo.plan_by === 'operator' ? '<br><span class="subtle">Bạn đã chọn</span>' : '') + '</td><td>' + escape(percent(photo.ai_confidence)) + '</td>' +
+      '<td><input data-photo-note="' + escape(photo.id) + '" maxlength="300" value="' + escape(photo.plan_note ?? '') + '" aria-label="Lý do cho ' +
+      escape(photo.name) + '"></td></tr>').join('') + '</tbody></table></div>' : '<p class="subtle">Chưa có ảnh nào được đề xuất gửi.</p>';
+  const otherTable = others.length ? '<details class="fold"><summary>Không xếp / không gửi (' + others.length + ')</summary><div class="table-scroll">' +
+    '<table class="photo-table"><thead><tr><th>Ảnh</th><th>Tệp</th><th>AI chọn</th><th>Độ tin cậy</th><th>Lý do</th><th>Thêm vào</th></tr></thead><tbody>' +
+    others.map(photo => '<tr>' + photoCells(photo) + '<td>' + escape(photo.ai_label ?? 'Chưa xếp') + '</td><td>' + escape(percent(photo.ai_confidence)) +
+      '</td><td>' + escape(photo.plan_reason || photo.ai_reason || photo.message || '—') + '</td><td>' +
+      roomSelect(photo, rooms, null, { empty: 'Chọn hạng phòng…' }) + '</td></tr>').join('') + '</tbody></table></div></details>' : '';
+  const sentTable = sent.length ? '<h4>Đã gửi (' + sent.length + ')</h4><div class="table-scroll"><table class="photo-table"><thead><tr>' +
+    '<th>Ảnh</th><th>Tệp</th><th>Hạng phòng</th><th>Kết quả</th><th>Mã ảnh DIMO</th><th>Ghi chú</th></tr></thead><tbody>' +
+    sent.map(photo => {
+      const label = photoStatusLabels[photo.status];
+      return '<tr>' + photoCells(photo) + '<td>' + escape(photo.sent_room ?? photo.plan_room) + '</td><td>' +
+        (label ? badge(label[0], label[1]) : '') + (photo.result && photo.result !== 'RECEIVED' ? ' ' + escape(photo.result) : '') + '</td><td>' +
+        escape(photo.photo_id ?? '—') + '</td><td>' + escape(photo.reject_reason || photoErrors[photo.error_code] || photo.message || '') + '</td></tr>';
+    }).join('') + '</tbody></table></div>' : '';
+  const failed = photos.filter(photo => !sent.includes(photo) && photo.error_code);
+  const failedList = failed.length ? '<div class="notice warning"><p>Ảnh chưa gửi được:</p><ul>' + failed.map(photo => '<li>' + escape(photo.name) + ': ' +
+    escape(photoErrors[photo.error_code] ?? photo.error_code) + (photo.message ? ' — ' + escape(photo.message) : '') + '</li>').join('') + '</ul></div>' : '';
+  const notReadyList = notReady.length ? '<details class="fold"><summary>Ảnh không dùng được (' + notReady.length + ')</summary><ul>' +
+    notReady.map(photo => '<li>' + escape((photo.folder_path ? photo.folder_path + ' / ' : '') + photo.name) + ': ' +
+      escape(localStatusLabels[photo.local_status] ?? photo.local_status) + '</li>').join('') + '</ul></details>' : '';
+  return notices.join('') + buttons + roomTable + failedList + proposedTable + otherTable + sentTable + notReadyList +
+    '<p class="subtle">Mọi ảnh vào hàng chờ của DIMO và chỉ hiện trên trang khách sạn sau khi quản lý DIMO bấm Duyệt.</p>';
+}
+
 const mapsIssueLabels = {
   maps_ambiguous: 'Nhiều cơ sở trùng tên', maps_not_found: 'Chưa tìm thấy địa điểm', maps_evidence_missing: 'Thiếu nguồn kiểm chứng',
   maps_short_link: 'Link rút gọn, không trỏ thẳng địa điểm', maps_url_not_place: 'Link không phải một địa điểm',

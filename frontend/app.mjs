@@ -1,7 +1,7 @@
 import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
-import { dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, hotelContractsMarkup, hotelMapsMarkup,
-  hotelRatesMarkup } from './dimo-ui.mjs';
+import { albumFieldError, dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, hotelAlbumMarkup,
+  hotelContractsMarkup, hotelMapsMarkup, hotelRatesMarkup, roomPhotoErrors, roomPhotosMarkup } from './dimo-ui.mjs';
 
 const byId = id => document.getElementById(id);
 const views = {
@@ -1613,7 +1613,7 @@ function hotelsPage(result) {
       chips([chip(item.promotion_count, 'ưu đãi'), item.contract_count ? chip(item.contract_count, 'hợp đồng') : '']) + '</div>' +
       meta +
       (evList ? '<details class="fold"><summary>Bằng chứng nguồn (' + item.evidence.length + ')</summary><ul>' + evList + '</ul></details>' : '') +
-      hotelMapsMarkup(item) + hotelRatesMarkup(item) +
+      hotelMapsMarkup(item) + hotelAlbumMarkup(item) + hotelRatesMarkup(item) +
       hotelContractsMarkup(item, result.contractCandidates ?? []) +
       '<details class="fold"><summary>Sửa thông tin hồ sơ</summary>' + editForm + '</details>' +
       '</article>';
@@ -1838,6 +1838,22 @@ content.addEventListener('submit', async event => {
     finally { if (event.submitter?.isConnected) event.submitter.disabled = false; }
     return;
   }
+  if (event.target.dataset.form === 'property-album') {
+    event.preventDefault();
+    const form = event.target;
+    const raw = Object.fromEntries(new FormData(form));
+    const problem = albumFieldError(raw.gdrive_album_url);
+    const errorLine = form.querySelector('[data-album-error]');
+    if (problem) { errorLine.textContent = problem; errorLine.hidden = false; return; }
+    if (event.submitter) event.submitter.disabled = true;
+    try {
+      await request('/api/properties/album', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ id: Number(raw.id), gdrive_album_url: raw.gdrive_album_url.trim() || null, confirmed: true }) });
+      if (form.isConnected) { await refresh(); announce('Đã lưu link album ảnh.', 'success'); }
+    } catch (error) { if (form.isConnected) announce(displayError(error), 'error'); }
+    finally { if (event.submitter?.isConnected) event.submitter.disabled = false; }
+    return;
+  }
   if (event.target.dataset.form === 'property-maps') {
     event.preventDefault();
     const form = event.target;
@@ -1917,7 +1933,7 @@ content.addEventListener('change', ({ target }) => {
     return;
   }
   if (target.hasAttribute('data-pending-select-all')) {
-    const items = (dimoState.pending?.items ?? []).filter(item => item.kind === dimoState.pendingTab &&
+    const items = (dimoState.pending?.items ?? []).filter(item => item.kind === dimoState.pendingTab && item.kind !== 'hotel_album' &&
       Array.isArray(item.actions) && (item.actions.includes('OVERWRITE') || item.actions.includes('REPLACE')));
     for (const item of items) {
       if (target.checked) dimoState.selectedPending.add(item.pending_id);
@@ -2937,3 +2953,65 @@ if (launchPreflight) void runPreflight();
 else show(state.view);
 void pollQuota();
 void pollWeather();
+
+// Room photos of a hotel (the "Ảnh hạng phòng" fold of a hotel card): loaded when opened, followed while a task runs.
+const photoPanels = new Map();
+async function loadRoomPhotos(details) {
+  const propertyId = Number(details.dataset.roomPhotos);
+  const target = details.querySelector('.room-photos-body');
+  try {
+    const data = await (await request('/api/room-photos?propertyId=' + propertyId)).json();
+    if (!details.isConnected) return;
+    target.innerHTML = roomPhotosMarkup(data);
+    for (const img of target.querySelectorAll('img[data-thumb-id]')) {
+      void request('/api/room-photos/thumb?id=' + img.dataset.thumbId).then(response => response.json())
+        .then(({ src }) => { if (img.isConnected && /^data:image\/jpeg;base64,/u.test(src)) img.src = src; }).catch(() => {});
+    }
+    clearTimeout(photoPanels.get(propertyId));
+    if (data.task?.running || data.busyElsewhere) photoPanels.set(propertyId, setTimeout(() => { if (details.open) void loadRoomPhotos(details); }, 2000));
+  } catch (error) {
+    if (details.isConnected) target.innerHTML = '<p class="notice error" role="alert">' + escapeText(displayError(error)) + '</p>';
+  }
+}
+const escapeText = value => String(value ?? '').replace(/[&<>"']/gu, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+content.addEventListener('toggle', event => {
+  const details = event.target;
+  if (details instanceof HTMLDetailsElement && details.dataset.roomPhotos && details.open) void loadRoomPhotos(details);
+}, true);
+content.addEventListener('input', ({ target }) => {
+  if (!target.hasAttribute?.('data-album-input')) return;
+  const line = target.closest('form')?.querySelector('[data-album-error]');
+  if (!line) return;
+  const problem = albumFieldError(target.value);
+  line.textContent = problem ?? '';
+  line.hidden = !problem;
+});
+content.addEventListener('click', async event => {
+  const button = event.target.closest?.('[data-photo-task]');
+  if (!button) return;
+  const details = button.closest('[data-room-photos]');
+  const task = button.dataset.photoTask;
+  button.disabled = true;
+  try {
+    await request('/api/room-photos/run', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ propertyId: Number(details.dataset.roomPhotos), task, confirmed: true }) });
+  } catch (error) {
+    announce(error?.dimoMessage || roomPhotoErrors[error?.message] || displayError(error), 'error');
+  }
+  if (details.isConnected) void loadRoomPhotos(details);
+});
+content.addEventListener('change', async ({ target }) => {
+  const id = target.dataset?.photoRoom ?? target.dataset?.photoNote;
+  if (!id) return;
+  const details = target.closest('[data-room-photos]');
+  const row = target.closest('tr');
+  const room = target.dataset.photoRoom !== undefined ? target.value : row?.querySelector('[data-photo-room]')?.value ?? '';
+  const note = row?.querySelector('[data-photo-note]')?.value;
+  try {
+    await request('/api/room-photos/plan', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: Number(id), room_name: room || null, ...(note !== undefined ? { note } : {}) }) });
+  } catch (error) {
+    announce(roomPhotoErrors[error?.message] || displayError(error), 'error');
+  }
+  if (details?.isConnected) void loadRoomPhotos(details);
+});

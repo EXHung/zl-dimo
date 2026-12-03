@@ -958,3 +958,9 @@ dialog form { justify-content: end; }
 .rate-lines td.num { white-space:nowrap; text-align:end; }
 .rate-lines tr.needs-review td { background:color-mix(in srgb, var(--bg-primary) 88%, #f0b429); }
 .rate-issues { margin:0; padding-inline-start:var(--space-lg); }
+.hotel-album { padding:var(--space-sm) var(--space-md); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); background:var(--bg-primary); display:grid; gap:var(--space-xs); margin-block:var(--space-xs); }
+.field-error { color:var(--text-error, #9b1c1c); font-size:.875rem; margin:0; }
+.photo-table { min-width:720px; }
+.photo-table td { vertical-align:top; }
+.photo-table input { width:100%; min-width:220px; }
+.photo-thumb img { display:block; width:120px; height:80px; object-fit:cover; border-radius:var(--radius-sm); background:var(--bg-secondary, #eee); }

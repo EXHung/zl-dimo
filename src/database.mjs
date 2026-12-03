@@ -364,6 +364,65 @@ const migrations = [
   ALTER TABLE dimo_item_results_v2 RENAME TO dimo_item_results;
   CREATE INDEX dimo_item_results_external ON dimo_item_results(external_id);
   `,
+  // 11: the Google Drive album of a hotel and its photos sorted into DIMO room types (contract v3). One row per Drive
+  // file of the album: what was read from Drive, what the image check and the AI found, the operator's choice and
+  // what DIMO answered. Downloaded files live in the store's photo cache, outside Git and the backup.
+  `
+  ALTER TABLE properties ADD COLUMN gdrive_album_url TEXT;
+  ALTER TABLE dimo_item_results ADD COLUMN album_result TEXT;
+  ALTER TABLE dimo_item_results ADD COLUMN album_pending_id TEXT;
+  CREATE TABLE room_photos (
+    id INTEGER PRIMARY KEY,
+    property_id INTEGER NOT NULL REFERENCES properties(id),
+    folder_id TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    folder_path TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER,
+    md5 TEXT,
+    modified_at TEXT,
+    local_status TEXT NOT NULL DEFAULT 'listed'
+      CHECK(local_status IN ('listed','ready','too_large','too_small','download_failed','broken','cannot_convert','gone')),
+    original_sha256 TEXT,
+    width INTEGER,
+    height INTEGER,
+    format TEXT,
+    phash TEXT,
+    sharpness REAL,
+    brightness REAL,
+    send_sha256 TEXT,
+    send_mime TEXT,
+    send_size INTEGER,
+    converted INTEGER NOT NULL DEFAULT 0,
+    ai_label TEXT,
+    ai_confidence REAL,
+    ai_reason TEXT,
+    ai_scene TEXT,
+    ai_poor INTEGER,
+    ai_engine TEXT,
+    ai_at TEXT,
+    plan_state TEXT CHECK(plan_state IN ('proposed','excluded','chosen')),
+    plan_by TEXT CHECK(plan_by IN ('auto','operator')),
+    plan_room TEXT,
+    plan_note TEXT,
+    plan_reason TEXT,
+    result TEXT,
+    status TEXT,
+    photo_id TEXT,
+    sent_room TEXT,
+    sent_sha256 TEXT,
+    error_code TEXT,
+    message TEXT,
+    reject_reason TEXT,
+    sent_at TEXT,
+    checked_at TEXT,
+    listed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(property_id, file_id)
+  );
+  CREATE INDEX room_photos_property ON room_photos(property_id, local_status);
+  `,
 ];
 
 export function openStore(dirs) {

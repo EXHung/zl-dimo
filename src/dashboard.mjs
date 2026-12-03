@@ -32,7 +32,11 @@ import { confirmPropertyLocation } from './property-maps.mjs';
 import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, rejectPropertyContract } from './property-contracts.mjs';
 import { createDimoClient, DimoApiError } from './dimo-client.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
-import { connectDimo, decideDimoPending, decideDimoPendingBatch, disconnectDimo, fetchDimoPending,
+import { createDriveClient, driveTokenProvider } from './gdrive.mjs';
+import { createImageWorker } from './photo-images.mjs';
+import { codexRoomClassifier } from './room-photo-ai.mjs';
+import { editRoomPhotoPlan, photoThumb, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
+import { connectDimo, decideDimoPending, decideDimoPendingBatch, dimoClient, disconnectDimo, fetchDimoPending,
   getDimoConnection, promotionDimoStatuses, pushToDimo, refreshDimoPromotions, resumeDimoRun,
   retryContractUpload, searchDimoHotels } from './dimo-sync.mjs';
 
@@ -41,6 +45,7 @@ const publicFiles = new Map([
   ['/dashboard.css', ['dashboard.css', 'text/css; charset=utf-8']],
   ['/app.mjs', ['app.mjs', 'application/javascript; charset=utf-8']],
   ['/dimo-ui.mjs', ['dimo-ui.mjs', 'application/javascript; charset=utf-8']],
+  ['/album-url.mjs', ['album-url.mjs', 'application/javascript; charset=utf-8']],
   ['/tour.mjs', ['tour.mjs', 'application/javascript; charset=utf-8']],
   ['/tours.mjs', ['tours.mjs', 'application/javascript; charset=utf-8']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
@@ -184,7 +189,8 @@ function data(db, dirs, params) {
 export async function startDashboard(dirs, { port = 0, listCodexModels = scanCodexModels, preflightCheck = checkPreflightStep,
   gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
   visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null,
-  sharedChrome = null, zaloScanOptions = {}, dimoSecretStore = null, dimoClientFactory = createDimoClient } = {}) {
+  sharedChrome = null, zaloScanOptions = {}, dimoSecretStore = null, dimoClientFactory = createDimoClient,
+  driveFactory = null, imageWorkerFactory = null, roomClassifierFactory = null } = {}) {
   const build = codeStamp();
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
@@ -196,6 +202,18 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   let activeDimoDryRun = false;
   let dimoPushProgress = null;
   let dimoStartupSynced = false;
+  // Room photos: one task at a time (read the Drive album, AI sorting, sending, statuses), followed by the dashboard.
+  let photoTask = null;
+  const photoFactories = {
+    makeDrive: async () => driveFactory ? driveFactory() : createDriveClient({
+      token: driveTokenProvider({ secretStore: createDimoSecretStore(dirs, { purpose: 'gdrive' }) }) }),
+    makeImages: () => imageWorkerFactory ? imageWorkerFactory() : createImageWorker(),
+    makeClient: () => dimoClient(db, secretStore, { clientFactory: dimoClientFactory }),
+    makeClassifier: () => roomClassifierFactory ? roomClassifierFactory() : codexRoomClassifier(db),
+  };
+  const photoTaskView = () => photoTask && { task: photoTask.task, propertyId: photoTask.propertyId, progress: photoTask.progress,
+    running: !photoTask.finishedAt, result: photoTask.result ?? null, error: photoTask.error ?? null, message: photoTask.message ?? null,
+    finishedAt: photoTask.finishedAt ?? null };
   const workBrowser = injectedWorkBrowser ?? createWorkBrowser(dirs, { sharedChrome });
   const gmailScanner = createGmailScanManager(db, dirs, workBrowser, gmailScanRunner ? { runner: gmailScanRunner } : {});
   const browserStatus = () => workBrowser.status?.() ?? { interactiveOpen: false, activeBackground: 0, queuedBackground: 0 };
@@ -217,7 +235,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   let analysisTask = null;
   // With the shared Chrome (macOS), this process also runs the Zalo scan; it starts once the server listens.
   let zaloScans = null;
-  const busy = () => !!visionTask || !!analysisTask || !!activeDimoPush || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
+  const busy = () => !!visionTask || !!analysisTask || !!activeDimoPush || !!(photoTask && !photoTask.finishedAt) || !!gmailScanner.status()?.busy || (!!zaloScans && scanInProgress(db));
   const startAnalysis = () => {
     analysisTask ??= runAnalysisJob(db, dirs, { ...(analysisRunner ? { runAnalyze: analysisRunner } : {}), signal: visionAbort.signal })
       .catch(() => {}).finally(() => { analysisTask = null; });
@@ -332,6 +350,43 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (request.method === 'POST' && url.pathname === '/api/properties/maps') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         return send(200, JSON.stringify(confirmPropertyLocation(db, await body(request, 16384))));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/properties/album') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        return send(200, JSON.stringify(setPropertyAlbum(db, await body(request, 16384))));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/room-photos') {
+        const propertyId = idSchema.parse(Number(url.searchParams.get('propertyId')));
+        const scopes = setting(db, 'dimo_connection', null)?.scopes ?? [];
+        const task = photoTaskView();
+        return send(200, JSON.stringify({ ...roomPhotoState(db, propertyId, { scopes }),
+          task: task && task.propertyId === propertyId ? task : null, busyElsewhere: Boolean(task?.running && task.propertyId !== propertyId) }));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/room-photos/thumb') {
+        const bytes = photoThumb(dirs, db, idSchema.parse(Number(url.searchParams.get('id'))));
+        return bytes ? send(200, JSON.stringify({ src: 'data:image/jpeg;base64,' + bytes.toString('base64') })) : fail(404, 'NOT_FOUND');
+      }
+      if (request.method === 'POST' && url.pathname === '/api/room-photos/plan') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        return send(200, JSON.stringify(editRoomPhotoPlan(db, await body(request, 4096))));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/room-photos/run') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({ propertyId: idSchema, task: z.enum(['scan', 'classify', 'send', 'refresh']),
+          ids: z.array(idSchema).min(1).max(500).optional(), confirmed: z.literal(true) }).parse(await body(request, 16384));
+        if (photoTask && !photoTask.finishedAt) return fail(409, 'ROOM_PHOTOS_BUSY');
+        const current = { task: input.task, propertyId: input.propertyId, progress: null, startedAt: Date.now() };
+        photoTask = current;
+        runRoomPhotoTask(db, dirs, { ...photoFactories, task: input.task, propertyId: input.propertyId, ids: input.ids ?? null,
+          signal: visionAbort.signal, onProgress: info => { current.progress = info; } })
+          .then(result => { current.result = result; })
+          .catch(error => {
+            current.error = error instanceof DimoApiError || /^[A-Z][A-Z0-9_]{2,70}$/u.test(error?.code ?? error?.message ?? '')
+              ? (error.code ?? error.message) : 'ROOM_PHOTOS_FAILED';
+            current.message = error?.dimoMessage ?? null;
+          })
+          .finally(() => { current.finishedAt = new Date().toISOString(); });
+        return send(202, JSON.stringify(photoTaskView()));
       }
       if (request.method === 'POST' && url.pathname === '/api/rate-sheets/verify') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');

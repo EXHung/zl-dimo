@@ -8,6 +8,7 @@ import { contractRef, validateContractFile } from './property-contracts.mjs';
 import { mapsForSync, placeUrlIssue } from './property-maps.mjs';
 import { rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
 import { json, now, parse } from './runtime.mjs';
+import { ALBUM_URL_MAX, albumUrlIssue, parseAlbumUrl } from '../frontend/album-url.mjs';
 
 const MAX_HOTELS_PER_BATCH = 300;
 const MAX_PROMOTIONS_PER_BATCH = 1000;
@@ -44,6 +45,8 @@ const hotelInSchema = z.strictObject({
     official_url: z.string().max(1000).optional(),
     checked_at: z.string().max(40).optional(),
   }).optional(),
+  // The Google Drive folder of the hotel's photos (contract v3); left out when the profile has none.
+  gdrive_album_url: z.string().max(ALBUM_URL_MAX).refine(value => !albumUrlIssue(value), 'Google Drive folder link required').optional(),
   evidence: z.array(z.record(z.string(), z.any())).max(20).optional(),
 });
 
@@ -206,7 +209,7 @@ export function extractPromotionId(refOrExternalId) {
   return match ? Number(match[1]) : null;
 }
 
-function getClient(db, secretStore, { clientFactory = createDimoClient, baseUrlOverride = null, apiKeyOverride = null } = {}) {
+export function dimoClient(db, secretStore, { clientFactory = createDimoClient, baseUrlOverride = null, apiKeyOverride = null } = {}) {
   const meta = setting(db, 'dimo_connection', null);
   const baseUrl = normalizeDimoBaseUrl(baseUrlOverride ?? meta?.base_url ?? DEFAULT_DIMO_BASE_URL);
   return (async () => {
@@ -346,6 +349,7 @@ export function collectPushData(db, dirs) {
       website_url: row.website_url?.slice(0, 500),
       star_rating: row.star_rating ?? undefined,
       ...(mapsForSync(row) ?? {}),
+      ...(row.gdrive_album_url && parseAlbumUrl(row.gdrive_album_url).url ? { gdrive_album_url: parseAlbumUrl(row.gdrive_album_url).url } : {}),
       ...(evidence.length ? { evidence } : {}),
     });
     propById.set(row.id, { row, ref, hotel });
@@ -650,6 +654,8 @@ export function saveItemResults(db, items) {
   const mapsColumns = hasColumn(db, 'dimo_item_results', 'maps_result');
   const saveMaps = mapsColumns ? db.prepare(`UPDATE dimo_item_results SET maps_result=?,maps_pending_id=?,
     warnings=COALESCE(?,warnings),updated_at=? WHERE ref=? AND kind='hotel'`) : null;
+  const saveAlbum = hasColumn(db, 'dimo_item_results', 'album_result')
+    ? db.prepare("UPDATE dimo_item_results SET album_result=?,album_pending_id=?,updated_at=? WHERE ref=? AND kind='hotel'") : null;
   const upsert = db.prepare(`INSERT INTO dimo_item_results
     (ref,kind,external_id,result,dimo_id,pending_id,upload_id,promo_type,type_note,scan_status,error_code,message,updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -674,6 +680,11 @@ export function saveItemResults(db, items) {
         saveMaps?.run(item.result, item.result === 'PENDING' ? item.pending_id ?? null : null, null, time, item.ref);
         continue;
       }
+      if (item.kind === 'hotel_album') {
+        // OVERWRITTEN or SKIPPED for the Drive album of a hotel already pushed.
+        saveAlbum?.run(item.result, item.result === 'PENDING' ? item.pending_id ?? null : null, time, item.ref);
+        continue;
+      }
       if (!['hotel', 'promotion', 'contract', 'rate_sheet'].includes(item.kind)) continue;
       const extId = item.kind === 'promotion' || item.kind === 'rate_sheet' ? extractExternalId(item.ref) : null;
       upsert.run(
@@ -685,6 +696,9 @@ export function saveItemResults(db, items) {
       if (saveMaps && item.kind === 'hotel' && (item.maps_result || item.warnings?.length)) {
         saveMaps.run(item.maps_result ?? null, item.maps_pending_id ?? null,
           Array.isArray(item.warnings) && item.warnings.length ? json(item.warnings) : null, time, item.ref);
+      }
+      if (saveAlbum && item.kind === 'hotel' && item.album_result) {
+        saveAlbum.run(item.album_result, item.album_pending_id ?? null, time, item.ref);
       }
     }
   });
@@ -749,7 +763,7 @@ export async function pushToDimo(db, dirs, secretStore, {
   onProgress = null,
   signal = undefined,
 } = {}) {
-  const client = await getClient(db, secretStore, { clientFactory });
+  const client = await dimoClient(db, secretStore, { clientFactory });
   const namespace = dimoNamespace(db);
   const clientRunId = randomUUID();
   const startedAt = now();
@@ -905,7 +919,7 @@ export async function retryContractUpload(db, dirs, secretStore, ref, { clientFa
   if (!row) throw new Error('CONTRACT_FILE_MISSING');
   const check = validateContractFile(dirs, row);
   if (!check.ok) throw new DimoApiError(check.code, { status: 422, dimoMessage: check.message });
-  const client = await getClient(db, secretStore, { clientFactory });
+  const client = await dimoClient(db, secretStore, { clientFactory });
   const reply = await client.uploadContract(saved.upload_id, check.bytes, { signal });
   const resultItem = reply?.result ?? uploadedDefault(ref, saved.kind);
   saveItemResults(db, [resultItem]);
@@ -921,7 +935,7 @@ export async function retryContractUpload(db, dirs, secretStore, ref, { clientFa
 export async function resumeDimoRun(db, secretStore, runId = null, { clientFactory = createDimoClient, signal = undefined } = {}) {
   const targetRunId = runId ?? setting(db, 'dimo_active_run_id', null);
   if (!targetRunId) return null;
-  const client = await getClient(db, secretStore, { clientFactory });
+  const client = await dimoClient(db, secretStore, { clientFactory });
   const result = await client.getRun(targetRunId, { signal });
   saveItemResults(db, result.items ?? []);
   recordRun(db, {
@@ -941,7 +955,7 @@ export async function resumeDimoRun(db, secretStore, runId = null, { clientFacto
 
 export async function fetchDimoPending(db, secretStore, { clientFactory = createDimoClient, signal = undefined } = {}) {
   try {
-    const client = await getClient(db, secretStore, { clientFactory });
+    const client = await dimoClient(db, secretStore, { clientFactory });
     const data = await client.getPending({ signal });
     const items = ownPending(db, Array.isArray(data?.items) ? data.items : []);
     replacePendingCache(db, items);
@@ -961,7 +975,7 @@ export async function searchDimoHotels(db, secretStore, { search = '', province 
   clientFactory = createDimoClient,
   signal = undefined,
 } = {}) {
-  const client = await getClient(db, secretStore, { clientFactory });
+  const client = await dimoClient(db, secretStore, { clientFactory });
   return client.searchHotels({ search, province, page, per_page }, { signal });
 }
 
@@ -969,7 +983,7 @@ export async function decideDimoPending(db, dirs, secretStore, pendingId, payloa
   clientFactory = createDimoClient,
   signal = undefined,
 } = {}) {
-  const client = await getClient(db, secretStore, { clientFactory });
+  const client = await dimoClient(db, secretStore, { clientFactory });
   try {
     const response = await client.decidePending(pendingId, payload, { signal });
     const results = Array.isArray(response?.results) ? response.results : [];
@@ -1020,7 +1034,7 @@ export async function decideDimoPendingBatch(db, dirs, secretStore, decisions, {
   signal = undefined,
 } = {}) {
   if (!Array.isArray(decisions) || !decisions.length || decisions.length > 100) throw new Error('INVALID_ARGUMENTS');
-  const client = await getClient(db, secretStore, { clientFactory });
+  const client = await dimoClient(db, secretStore, { clientFactory });
   const response = await client.decidePendingBatch(decisions, { signal });
   const items = Array.isArray(response?.items) ? response.items : [];
   for (const entry of items) {
@@ -1053,7 +1067,7 @@ export async function decideDimoPendingBatch(db, dirs, secretStore, decisions, {
 
 export async function refreshDimoPromotions(db, secretStore, { clientFactory = createDimoClient, signal = undefined } = {}) {
   if (!hasTable(db, 'dimo_item_results')) return { updated: 0 };
-  const client = await getClient(db, secretStore, { clientFactory });
+  const client = await dimoClient(db, secretStore, { clientFactory });
   const namespace = dimoNamespace(db);
   const updatedSince = setting(db, 'dimo_promotions_cursor', null);
   const data = await client.listPromotions({ updated_since: updatedSince, namespace }, { signal });
