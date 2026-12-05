@@ -2,7 +2,7 @@
 // DIMO's "Hotel contract CSV v3" format, strictly validated against src/dimo-v3-validate.mjs.
 
 import { listProperties, getProperty, hasTable, propertyRef } from './properties.mjs';
-import { listRateSheets } from './rate-sheets.mjs';
+import { isPackageOrServiceLine, listRateSheets } from './rate-sheets.mjs';
 import { queryPromotions } from './extraction.mjs';
 import { fold, localDate, parse, sha256 } from './runtime.mjs';
 import {
@@ -1030,6 +1030,20 @@ function buildHotelRecords(db, property, options = {}) {
     let sheetHasHolidayPeriod = false;
     for (const line of sheet.lines ?? []) {
       const pageRef = Number.isInteger(line.page) && line.page > 0 ? `p${line.page}` : 'p1';
+      // A combo or add-on line is not a room price: no ROOM_RATE, only a note for the reviewer.
+      if (isPackageOrServiceLine(line) || (line.issues ?? []).includes('package_not_room_rate')) {
+        reviewDrafts.push({
+          kind: 'SCOPE',
+          severity: 'WARNING',
+          related_records: [sourceEntry.recordId],
+          subject: `Gói combo / dịch vụ kèm không xuất thành giá phòng (${line.room})`,
+          description_vi: `Dòng "${line.room}" là gói combo hoặc dịch vụ kèm, không phải giá một hạng phòng, nên không được xuất thành dòng giá phòng. Các dòng giá phòng khác của cùng nguồn vẫn được xuất bình thường.`,
+          source_values: line.excerpt,
+          source_ref: sourceEntry.recordId,
+          page_ref: pageRef,
+        });
+        continue;
+      }
       const lineCurrency = (line.currency ?? sheet.currency ?? '').toUpperCase();
       if (lineCurrency && lineCurrency !== 'VND') {
         reviewDrafts.push({

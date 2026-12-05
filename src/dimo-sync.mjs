@@ -7,7 +7,7 @@ import { backfillProperties, hasColumn, hasTable, propertyRef } from './properti
 import { contractRef, validateContractFile } from './property-contracts.mjs';
 import { listHotelsNeedingNewPrices } from './dimo-price-labels.mjs';
 import { mapsForSync, placeUrlIssue } from './property-maps.mjs';
-import { isPackageOrServiceSheet, rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
+import { isPackageOrServiceLine, isPackageOrServiceSheet, rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
 import { json, now, parse } from './runtime.mjs';
 import { ALBUM_URL_MAX, albumUrlIssue, parseAlbumUrl } from '../frontend/album-url.mjs';
 
@@ -518,7 +518,16 @@ export function collectPushData(db, dirs) {
         continue;
       }
       const phone = propInfo.row.phone;
-      const lines = rawLines.map(line => {
+      // A combo or add-on line inside a room rate sheet is not a room price: it never goes to DIMO in lines.
+      const isPackage = line => isPackageOrServiceLine(line) || [].concat(parse(line.issues ?? '[]') ?? []).includes('package_not_room_rate');
+      const packageLines = rawLines.filter(isPackage);
+      if (packageLines.length) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PACKAGE_LINES_SKIPPED',
+          message: 'Bảng giá ' + row.property + ' (' + row.file_name + '): ' + packageLines.length +
+            ' dòng là gói combo / dịch vụ kèm nên không gửi vào bảng giá phòng DIMO (' +
+            packageLines.slice(0, 3).map(line => line.room).join(', ') + (packageLines.length > 3 ? ', …' : '') + ').' });
+      }
+      const lines = rawLines.filter(line => !isPackage(line)).map(line => {
         const conditions = parse(line.conditions ?? '{}');
         return cleanObject({
           room: line.room.slice(0, 250), guests: line.guests ?? undefined, occupancy: line.occupancy ?? undefined,

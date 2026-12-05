@@ -271,10 +271,13 @@ export function isPackageOrServiceLine(line) {
   const unit = fold(String(line?.unit ?? '')).trim();
   return packageRoomRe.test(room) || packageUnitRe.test(unit);
 }
+// A sheet is a combo sheet only when every line is a combo or add-on. The sheet's issue list gathers line issues,
+// so one combo line in a room rate sheet must not turn the whole sheet, and its real room prices, into a combo.
+const issueList = value => Array.isArray(value) ? value : typeof value === 'string' ? [].concat(parse(value) ?? []) : [];
+const isPackageLineWithIssues = line => isPackageOrServiceLine(line) || issueList(line?.issues).includes('package_not_room_rate');
 export function isPackageOrServiceSheet(sheet, lines = sheet?.lines ?? []) {
-  const issues = Array.isArray(sheet?.issues) ? sheet.issues : (typeof sheet?.issues === 'string' ? parse(sheet.issues) : []);
-  if (Array.isArray(issues) && issues.includes('package_not_room_rate')) return true;
-  return Array.isArray(lines) && lines.length > 0 && lines.every(isPackageOrServiceLine);
+  if (Array.isArray(lines) && lines.length > 0) return lines.every(isPackageLineWithIssues);
+  return issueList(sheet?.issues).includes('package_not_room_rate');
 }
 
 // The model's unit must say what the file says: a price per night needs the file to name nights, per person persons.

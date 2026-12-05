@@ -425,10 +425,11 @@ function isPackageLine(line) {
   const unit = foldVi(line?.unit).trim();
   return packageRoomRe.test(room) || packageUnitRe.test(unit);
 }
+// Only a sheet whose every line is a combo is a combo sheet; one combo line keeps the room table and the verify button.
 function isPackageSheet(sheet) {
-  if (Array.isArray(sheet?.issues) && sheet.issues.includes('package_not_room_rate')) return true;
   const lines = sheet?.lines ?? [];
-  return lines.length > 0 && lines.every(isPackageLine);
+  if (lines.length > 0) return lines.every(isPackageLine);
+  return Array.isArray(sheet?.issues) && sheet.issues.includes('package_not_room_rate');
 }
 const excludedGroupNoteRe = /(?:dat\s+doan|khach\s+doan|doan\s+tu|group|mice|booking\s*\/?\s*group)[^.;\n]{0,120}(?:bao\s+gia\s+rieng|lien\s+he|theo\s+yeu\s+cau|on\s+request|quoted\s+with\s+different|khong\s+ap\s+dung)/gu;
 function lineSegmentTag(line) {

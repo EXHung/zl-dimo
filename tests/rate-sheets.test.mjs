@@ -13,6 +13,8 @@ import { amountsIn, claimMailFiles, completeMailFile, isPackageOrServiceLine, li
   readMailFile, saveRateSheet, setMailAi, verifyRateSheet } from '../src/rate-sheets.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
 import { paths, sha256 } from '../src/runtime.mjs';
+import { exportHotelV3Csv } from '../src/dimo-v3-export.mjs';
+import { validateCsvText } from '../src/dimo-v3-validate.mjs';
 
 // A Word file is a zip of XML; stored (uncompressed) entries are enough for the reader and the import checks.
 function zip(entries) {
@@ -492,6 +494,55 @@ test('bundled combos and add-on services are flagged as package_not_room_rate, s
   const push = collectPushData(db, dirs);
   assert.equal(push.rateSheets.length, 0);
   assert.equal(push.localWarnings.find(w => w.kind === 'rate_sheet').code, 'RATE_SHEET_PACKAGE_NOT_ROOM');
+});
+
+test('a combo line inside a room rate sheet never reaches DIMO: not in pushed lines, not a CSV v3 room rate', async t => {
+  const { root, dirs, db } = store(t);
+  const doc = wordFile([
+    'BẢNG GIÁ KHÁCH SẠN SÔNG XANH 2027',
+    'Áp dụng từ 01/01/2027 đến 31/12/2027 · Đơn vị tính: VNĐ',
+  ], [
+    ['Hạng phòng', 'Giá'],
+    ['Deluxe Double', '1.500.000 VNĐ/phòng/đêm'],
+    ['Combo An (từ 5 khách/phòng)', '1.190.000 VNĐ/người lớn'],
+  ]);
+  mail(db, dirs, root, { key: 'mail-mixed', name: 'SongXanh-2027.docx', bytes: doc,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh' });
+  const [file] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, file.mail_file_id);
+  const saved = saveRateSheet(db, {
+    property: { name: 'Khách sạn Sông Xanh', province_city: 'Đà Nẵng' },
+    source: { mailFileId: file.mail_file_id },
+    rate_type: 'TA', title: 'Bảng giá 2027', currency: 'VND', stay_start: '2027-01-01', stay_end: '2027-12-31',
+    sheet_excerpts: ['BẢNG GIÁ KHÁCH SẠN SÔNG XANH 2027', 'Áp dụng từ 01/01/2027 đến 31/12/2027 · Đơn vị tính: VNĐ'],
+    lines: [
+      { room: 'Deluxe Double', guests: 2, price: 1500000, currency: 'VND', unit: 'phòng/đêm',
+        stay_start: '2027-01-01', stay_end: '2027-12-31', excerpt: 'Deluxe Double | 1.500.000 VNĐ/phòng/đêm' },
+      { room: 'Combo An (từ 5 khách/phòng)', guests: 1, price: 1190000, currency: 'VND', unit: 'khách/combo 2N1Đ',
+        stay_start: '2027-01-01', stay_end: '2027-12-31', excerpt: 'Combo An (từ 5 khách/phòng) | 1.190.000 VNĐ/người lớn' },
+    ],
+  });
+  assert.ok(saved.issues.includes('package_not_room_rate'));
+  // The sheet stays a room rate sheet: room table, combo line tagged, verify button available.
+  const html = hotelRatesMarkup({ rateSheets: listRateSheets(db) });
+  assert.match(html, /<th>Hạng phòng<\/th>/u);
+  assert.match(html, /Dịch vụ kèm · không phải hạng phòng/u);
+  assert.match(html, /data-rate-action="verify"/u);
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+
+  const push = collectPushData(db, dirs);
+  assert.equal(push.rateSheets.length, 1, JSON.stringify(push.localWarnings));
+  assert.deepEqual(push.rateSheets[0].lines.map(line => line.room), ['Deluxe Double']);
+  const warning = push.localWarnings.find(w => w.code === 'RATE_SHEET_PACKAGE_LINES_SKIPPED');
+  assert.match(warning.message, /1 dòng là gói combo \/ dịch vụ kèm[\s\S]*Combo An/u);
+
+  const exported = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'h_song_xanh_dn', expectedName: 'Khách sạn Sông Xanh' });
+  assert.equal(exported.ok, true, JSON.stringify(exported.validation.issues));
+  const records = validateCsvText(exported.csv).records;
+  const rates = records.filter(r => r.record_type === 'ROOM_RATE');
+  assert.ok(rates.length > 0);
+  assert.ok(rates.every(r => !/combo/iu.test(JSON.stringify(r.payload))), 'no ROOM_RATE for the combo line');
+  assert.ok(records.some(r => r.record_type === 'REVIEW_ITEM' && /Gói combo/u.test(r.payload.subject)));
 });
 
 test('hotelRatesMarkup merges split-season rows with identical price into one visual row and drops redundant season dates', () => {
