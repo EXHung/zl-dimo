@@ -565,7 +565,10 @@ test('Gmail data screens stay readable on desktop and mobile without machine cod
   const page = await browser.newPage({ viewport:{ width:1366, height:900 }, acceptDownloads:true });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
-  const machineText = /\b[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+\b|\b[a-z]+(?:_[a-z]+)+\b|antigravity/iu;
+  // Staff never see codes, field names, true/false/null, internal "#123" ids or bare HTTP status numbers.
+  const machineText = new RegExp([/\b[A-Z][A-Z0-9]+(?:_[A-Z0-9]+)+\b/u, /\b[a-z]+(?:_[a-z]+)+\b/u, /antigravity/u,
+    /\b(?:true|false|null|undefined|NaN)\b/u, /(?:Tin Zalo|Tệp|DIMO|Mã) #\d/u, /\b(?:HTTP|lỗi)\s*[45]\d\d\b/u]
+    .map(pattern => pattern.source).join('|'), 'iu');
   const visibleText = () => page.evaluate(() => document.body.innerText);
   const ready = () => page.locator('#content[aria-busy=false]').waitFor();
   await page.goto(dashboard.url);

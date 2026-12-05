@@ -337,7 +337,7 @@ const notices = {
   CONTRACT_FILE_NOT_AVAILABLE: 'Không tìm thấy tệp gốc trong kho để gắn hợp đồng.',
   CONTRACTS_NOT_AVAILABLE: 'Kho dữ liệu chưa nâng cấp bảng hợp đồng.',
 };
-const humanNotice = (code, fallback = 'Có sự cố tạm thời khi đồng bộ dữ liệu.') =>
+const humanNotice = (code, fallback = 'Có sự cố tạm thời. Hãy làm mới trang rồi thử lại; nếu vẫn lỗi, báo người quản lý.') =>
   notices[String(code ?? '').toUpperCase()] ?? fallback;
 // A sentence DIMO already wrote for people wins; a known code gets its notice; otherwise the HTTP status says what to do.
 const displayError = error => {
@@ -1272,8 +1272,8 @@ function ratePage({ sheets, comparisons, sources,mailRates=[],mailPolicies=[] })
       item.seasons.map(season=>'<li>' + escape(season.name + ' · ' + dateRange(season.from,season.through)) + '</li>').join('') + '</ul>' +
       table(['Hạng phòng',...seasons],rows) + (item.policies.length ? '<dl>' + item.policies.map(policy=>
         '<dt><strong>' + escape(policyNames[policy.category]) + '</strong></dt><dd>' + emphasize(policy.detail) + '</dd>').join('') + '</dl>' : '') +
-      (item.email ? mailEvidence(item.email) : '<p class="subtle">Tin Zalo #' + item.source.messageId +
-        (item.source.attachmentId ? ' · Tệp #' + item.source.attachmentId : '') + '</p>' +
+      (item.email ? mailEvidence(item.email) : '<p class="subtle">Nguồn: tin Zalo của ' + escape(item.supplier) + ' ngày ' +
+        escape(day(item.sourceDate)) + (item.source.attachmentId ? ', có tệp đính kèm' : '') + '</p>' +
         (item.source.attachmentId ? '<div class="actions"><button type="button" class="button outline" data-file-open data-file-kind="attachment" data-file-id="' +
           item.source.attachmentId + '">Mở tệp gốc</button></div>' : '')) + '</details></article>';
   }).join('');
@@ -1286,7 +1286,7 @@ function ratePage({ sheets, comparisons, sources,mailRates=[],mailPolicies=[] })
       [[item.provider,item.received],[item.source,item.baseline]].map(([name,quote])=>'<li><strong>' + escape(name) + '</strong> · ' +
         escape(money(quote.price,quote.currency) + '/' + quoteUnits[quote.unit] + ' · ' + quote.room + ' · ' + quote.occupancy + ' khách · ' +
           dateRange(quote.from,quote.through) + ' · ' + (quote.conditions ?? 'Chưa rõ điều kiện')) + '</li>').join('') +
-      '</ul><p>Tra nguồn ' + escape(at(item.readAt)) + ' · Tin Zalo #' + item.messageId + '</p><a href="' + escape(item.sourceUrl) +
+      '</ul><p>Tra nguồn ' + escape(at(item.readAt)) + ' · theo tin Zalo của ' + escape(item.provider) + '</p><a href="' + escape(item.sourceUrl) +
       '" target="_blank" rel="noreferrer">' + escape(item.tabName + ' · ' + item.range) + '</a></details></article>';
   }).join('');
   const registered = sources.map(source=>'<article class="entry"><div class="entry-top"><h3>' + escape(source.provider) +

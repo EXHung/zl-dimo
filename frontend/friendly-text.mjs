@@ -112,6 +112,30 @@ export function dateText(iso) {
   return match ? `${match[3]}/${match[2]}/${match[1]}` : '';
 }
 
+// 2026-12-05T03:04:00Z -> "05/12/2026 10:04" in Vietnam time; anything unreadable becomes an empty string.
+export function timeText(iso) {
+  const date = new Date(String(iso ?? ''));
+  if (!iso || Number.isNaN(date.getTime())) return '';
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(date).map(part => [part.type, part.value]));
+  return `${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute}`;
+}
+
+// Promotion states and how far a promotion has been checked, as stored by the extraction step.
+export const PROMOTION_STATUS_TEXT = Object.freeze({
+  active: 'Còn hiệu lực', expired: 'Hết hạn', cancelled: 'Đã hủy', stop_sell: 'Đóng bán', sold_out: 'Hết phòng', unknown: 'Chưa rõ',
+});
+export const VERIFICATION_TEXT = Object.freeze({
+  verified: 'Đã xác minh', unverified: 'Chưa xác minh', needs_review: 'Cần xác minh',
+});
+export function promotionStatusText(code) {
+  return PROMOTION_STATUS_TEXT[String(code ?? '').toLowerCase()] ?? (code ? 'Chưa rõ' : '');
+}
+export function verificationText(code) {
+  return VERIFICATION_TEXT[String(code ?? '').toLowerCase()] ?? (code ? 'Chưa rõ' : '');
+}
+
 // 3500000 -> "3.500.000 ₫"
 export function moneyText(amount) {
   const value = typeof amount === 'string' ? Number(amount) : amount;
