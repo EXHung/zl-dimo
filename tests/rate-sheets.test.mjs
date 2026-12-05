@@ -9,12 +9,14 @@ import { buildPushChunks, collectPushData, decideDimoPending, pushPayloadSchema,
 import { dimoPendingPageMarkup, dimoPushResultMarkup, hotelRatesMarkup } from '../frontend/dimo-ui.mjs';
 import { pendingCount } from '../src/manual-scans.mjs';
 import { mapsForSync, placeUrlIssue, savePropertyLocation, confirmPropertyLocation } from '../src/property-maps.mjs';
-import { amountsIn, claimMailFiles, completeMailFile, isPackageOrServiceLine, listRateSheets, mailAiAllowed, mailPendingCount,
+import { amountsIn, claimMailFiles, completeMailFile, listRateSheets, mailAiAllowed, mailPendingCount,
   readMailFile, saveRateSheet, setMailAi, verifyRateSheet } from '../src/rate-sheets.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
 import { paths, sha256 } from '../src/runtime.mjs';
 import { exportHotelV3Csv } from '../src/dimo-v3-export.mjs';
 import { validateCsvText } from '../src/dimo-v3-validate.mjs';
+import { rateLineKind } from '../frontend/rate-line-kind.mjs';
+import { detectPython, runVendorValidator } from './dimo-v3-python.mjs';
 
 // A Word file is a zip of XML; stored (uncompressed) entries are enough for the reader and the import checks.
 function zip(entries) {
@@ -445,13 +447,33 @@ test('a rate sheet attached in an approved Zalo group is saved with its group, m
 });
 
 test('bundled combos and add-on services are flagged as package_not_room_rate, separated in UI, and blocked from DIMO room push', async t => {
-  assert.equal(isPackageOrServiceLine({ room: 'Combo "An" (Phòng tập thể từ 5 khách/phòng, 2N1Đ)', unit: 'khách/combo 2N1Đ' }), true);
-  assert.equal(isPackageOrServiceLine({ room: 'Combo "Vui" (Phòng tập thể 12 khách/phòng, 2N1Đ)', unit: 'khách/combo 2N1Đ' }), true);
-  assert.equal(isPackageOrServiceLine({ room: 'Gói dịch vụ nghỉ dưỡng 2N1Đ', unit: 'khách/gói' }), true);
-  assert.equal(isPackageOrServiceLine({ room: 'Phụ thu Gala Dinner', unit: 'khách/suất' }), true);
-  assert.equal(isPackageOrServiceLine({ room: 'Deluxe Double', unit: 'phòng/đêm' }), false);
-  assert.equal(isPackageOrServiceLine({ room: 'DORM', unit: 'phòng/đêm' }), false);
-  assert.equal(isPackageOrServiceLine({ room: 'ROH (Superior/Deluxe >=10 phòng)', unit: 'phòng/đêm' }), false);
+  const kind = line => rateLineKind(line).kind;
+  const field = line => rateLineKind(line).field;
+  // Combos and packages: all-in bundle prices.
+  assert.equal(kind({ room: 'Combo "An" (Phòng tập thể từ 5 khách/phòng, 2N1Đ)', unit: 'khách/combo 2N1Đ' }), 'combo');
+  assert.equal(kind({ room: 'Combo "Vui" (Phòng tập thể 12 khách/phòng, 2N1Đ)', unit: 'khách/combo 2N1Đ' }), 'combo');
+  assert.equal(kind({ room: 'Gói dịch vụ nghỉ dưỡng 2N1Đ', unit: 'khách/gói' }), 'combo');
+  assert.equal(kind({ room: 'Package Honeymoon', unit: 'phòng' }), 'combo');
+  assert.equal(kind({ room: 'Vé cáp treo kèm phòng', unit: 'khách' }), 'combo');
+  // Surcharges and add-ons: contract data DIMO keeps, each to its conditions field.
+  assert.equal(field({ room: 'Giường phụ', unit: 'giường/đêm' }), 'extra_bed');
+  assert.equal(field({ room: 'Extra bed (gồm ăn sáng)', unit: 'giường/đêm' }), 'extra_bed');
+  assert.equal(field({ room: 'Người lớn thứ 3', unit: 'khách/đêm' }), 'extra_bed');
+  assert.equal(field({ room: 'Trẻ em 6-11 tuổi', unit: 'khách/đêm' }), 'children');
+  assert.equal(field({ room: 'Phụ thu Tết Nguyên Đán', unit: 'phòng/đêm' }), 'surcharge');
+  assert.equal(field({ room: 'Phụ thu Gala Dinner', unit: 'khách/suất' }), 'surcharge');
+  assert.equal(field({ room: 'Gala dinner bắt buộc 24/12', unit: 'khách' }), 'surcharge');
+  assert.equal(field({ room: 'Ăn sáng thêm', unit: 'suất' }), 'other');
+  assert.equal(field({ room: 'Đưa đón sân bay', unit: 'xe/lượt' }), 'other');
+  assert.equal(field({ room: 'Đậu xe ô tô', unit: 'xe/đêm' }), 'other');
+  // Real room prices that the old keywords could catch.
+  for (const line of [
+    { room: 'Deluxe Double', unit: 'phòng/đêm' }, { room: 'DORM', unit: 'phòng/đêm' },
+    { room: 'ROH (Superior/Deluxe >=10 phòng)', unit: 'phòng/đêm' }, { room: 'Deluxe kèm bữa sáng', unit: 'phòng/đêm' },
+    { room: 'Nghỉ dưỡng Villa Hồ Bơi', unit: 'căn/đêm' }, { room: 'Superior', unit: 'suất' }, { room: 'Bungalow', unit: 'lượt' },
+    { room: 'Standard', unit: 'phòng/đêm/bữa sáng' }, { room: 'Suite Gia Đình (gồm ăn sáng)', unit: 'phòng/đêm' },
+    { room: 'Phòng Gói Gọn Twin', unit: 'phòng/đêm' }, { room: 'Deluxe Trẻ Em Ở Chung', unit: 'phòng/đêm' },
+  ]) assert.equal(kind(line), 'room', line.room + ' | ' + line.unit);
 
   const { root, dirs, db } = store(t);
   const comboDoc = wordFile([
@@ -496,7 +518,7 @@ test('bundled combos and add-on services are flagged as package_not_room_rate, s
   assert.equal(push.localWarnings.find(w => w.kind === 'rate_sheet').code, 'RATE_SHEET_PACKAGE_NOT_ROOM');
 });
 
-test('a combo line inside a room rate sheet never reaches DIMO: not in pushed lines, not a CSV v3 room rate', async t => {
+test('Deluxe, extra bed and combo: DIMO gets the Deluxe rate with the extra bed in its conditions and a CSV v3 CHARGE, never the combo', async t => {
   const { root, dirs, db } = store(t);
   const doc = wordFile([
     'BẢNG GIÁ KHÁCH SẠN SÔNG XANH 2027',
@@ -504,6 +526,7 @@ test('a combo line inside a room rate sheet never reaches DIMO: not in pushed li
   ], [
     ['Hạng phòng', 'Giá'],
     ['Deluxe Double', '1.500.000 VNĐ/phòng/đêm'],
+    ['Giường phụ (gồm ăn sáng)', '450.000 VNĐ/giường/đêm'],
     ['Combo An (từ 5 khách/phòng)', '1.190.000 VNĐ/người lớn'],
   ]);
   mail(db, dirs, root, { key: 'mail-mixed', name: 'SongXanh-2027.docx', bytes: doc,
@@ -518,31 +541,58 @@ test('a combo line inside a room rate sheet never reaches DIMO: not in pushed li
     lines: [
       { room: 'Deluxe Double', guests: 2, price: 1500000, currency: 'VND', unit: 'phòng/đêm',
         stay_start: '2027-01-01', stay_end: '2027-12-31', excerpt: 'Deluxe Double | 1.500.000 VNĐ/phòng/đêm' },
+      { room: 'Giường phụ (gồm ăn sáng)', price: 450000, currency: 'VND', unit: 'giường/đêm',
+        stay_start: '2027-01-01', stay_end: '2027-12-31', excerpt: 'Giường phụ (gồm ăn sáng) | 450.000 VNĐ/giường/đêm' },
       { room: 'Combo An (từ 5 khách/phòng)', guests: 1, price: 1190000, currency: 'VND', unit: 'khách/combo 2N1Đ',
         stay_start: '2027-01-01', stay_end: '2027-12-31', excerpt: 'Combo An (từ 5 khách/phòng) | 1.190.000 VNĐ/người lớn' },
     ],
   });
   assert.ok(saved.issues.includes('package_not_room_rate'));
-  // The sheet stays a room rate sheet: room table, combo line tagged, verify button available.
+  assert.ok(saved.issues.includes('surcharge_not_room_rate'));
+  // The sheet stays a room rate sheet: room table, combo and surcharge rows tagged, verify button available.
   const html = hotelRatesMarkup({ rateSheets: listRateSheets(db) });
   assert.match(html, /<th>Hạng phòng<\/th>/u);
-  assert.match(html, /Dịch vụ kèm · không phải hạng phòng/u);
+  assert.match(html, /Gói combo · không phải hạng phòng/u);
+  assert.match(html, /Phụ thu \/ dịch vụ kèm/u);
   assert.match(html, /data-rate-action="verify"/u);
   verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
 
   const push = collectPushData(db, dirs);
   assert.equal(push.rateSheets.length, 1, JSON.stringify(push.localWarnings));
   assert.deepEqual(push.rateSheets[0].lines.map(line => line.room), ['Deluxe Double']);
+  assert.equal(push.rateSheets[0].lines[0].conditions.extra_bed, 'Giường phụ (gồm ăn sáng): 450.000 ₫/giường/đêm');
+  const [chunk] = buildPushChunks({ client_run_id: 'r1', namespace: 'ns', dry_run: true, hotels: push.hotels, promotions: [],
+    contracts: [], rate_sheets: push.rateSheets });
+  assert.equal(pushPayloadSchema.parse(chunk).rate_sheets[0].lines[0].conditions.extra_bed, 'Giường phụ (gồm ăn sáng): 450.000 ₫/giường/đêm');
   const warning = push.localWarnings.find(w => w.code === 'RATE_SHEET_PACKAGE_LINES_SKIPPED');
-  assert.match(warning.message, /1 dòng là gói combo \/ dịch vụ kèm[\s\S]*Combo An/u);
+  assert.match(warning.message, /1 dòng là gói combo[\s\S]*Combo An/u);
+  assert.doesNotMatch(warning.message, /Giường phụ/u);
 
   const exported = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'h_song_xanh_dn', expectedName: 'Khách sạn Sông Xanh' });
   assert.equal(exported.ok, true, JSON.stringify(exported.validation.issues));
   const records = validateCsvText(exported.csv).records;
   const rates = records.filter(r => r.record_type === 'ROOM_RATE');
-  assert.ok(rates.length > 0);
-  assert.ok(rates.every(r => !/combo/iu.test(JSON.stringify(r.payload))), 'no ROOM_RATE for the combo line');
-  assert.ok(records.some(r => r.record_type === 'REVIEW_ITEM' && /Gói combo/u.test(r.payload.subject)));
+  assert.deepEqual(rates.map(r => r.payload.amount), ['1500000']);
+  assert.ok(rates.every(r => !/combo|giường phụ/iu.test(JSON.stringify(r.payload))), 'no ROOM_RATE for the combo or extra bed');
+  const charges = records.filter(r => r.record_type === 'CHARGE');
+  assert.equal(charges.length, 1);
+  assert.equal(charges[0].payload.charge_type, 'EXTRA_BED');
+  assert.equal(charges[0].payload.amount, '450000');
+  assert.equal(charges[0].payload.charge_unit, 'PER_BED_PER_NIGHT');
+  assert.equal(charges[0].payload.effective_state, 'CANDIDATE');
+  assert.equal(charges[0].payload.source_excerpt, 'Giường phụ (gồm ăn sáng) | 450.000 VNĐ/giường/đêm');
+  // The combo is a REVIEW_ITEM of kind SCOPE: subject and description_vi say it was left out.
+  const comboReview = records.find(r => r.record_type === 'REVIEW_ITEM' && /Gói combo/u.test(r.payload.subject));
+  assert.equal(comboReview.payload.kind, 'SCOPE');
+  assert.match(comboReview.payload.description_vi, /Combo An[\s\S]*không được xuất thành dòng giá phòng/u);
+  // DIMO's own validator (vendor/dimo/hotel_contract_v3.py) accepts the file.
+  const python = detectPython();
+  if (!python) t.diagnostic('Python 3 not installed: DIMO validator not run');
+  else {
+    const [checked] = runVendorValidator(python, [{ name: 'deluxe-extra-bed-combo', csv: exported.csv }]);
+    assert.deepEqual(checked.issues, []);
+    assert.equal(checked.records, records.length);
+  }
 });
 
 test('hotelRatesMarkup merges split-season rows with identical price into one visual row and drops redundant season dates', () => {

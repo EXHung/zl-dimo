@@ -2,7 +2,8 @@
 // DIMO's "Hotel contract CSV v3" format, strictly validated against src/dimo-v3-validate.mjs.
 
 import { listProperties, getProperty, hasTable, propertyRef } from './properties.mjs';
-import { isPackageOrServiceLine, listRateSheets } from './rate-sheets.mjs';
+import { listRateSheets } from './rate-sheets.mjs';
+import { rateLineKind } from '../frontend/rate-line-kind.mjs';
 import { queryPromotions } from './extraction.mjs';
 import { fold, localDate, parse, sha256 } from './runtime.mjs';
 import {
@@ -351,6 +352,26 @@ function detectChargeUnit(clause, chargeType, hasPercent) {
   if (/(?:\/\s*chuyen|\/\s*luot|per\s+trip)/u.test(f)) return 'PER_TRIP';
   if (/(?:\/\s*booking|per\s+booking|moi\s+booking)/u.test(f)) return 'PER_BOOKING';
   return 'UNSPECIFIED';
+}
+
+// The CHARGE type of a surcharge row, from its name first, then from its source text.
+function chargeTypeForLine(line, lineKind) {
+  const byName = detectSurchargeType(line.room);
+  if (byName !== 'OTHER_SERVICE') return byName;
+  if (lineKind.field === 'extra_bed') return 'EXTRA_PERSON';
+  if (lineKind.field === 'children') return 'CHILD_CHARGE';
+  return detectSurchargeType(line.excerpt);
+}
+
+// The source row as written when it carries the price; otherwise "name: price đ/unit" built from the row.
+function chargeClauseForLine(line) {
+  const excerpt = cleanText(line.excerpt, 2000);
+  const money = excerpt ? extractMoneyFromClause(excerpt) : null;
+  const named = excerpt && fold(excerpt).includes(fold(line.room).slice(0, 12));
+  if (money?.amount && Number(money.amount) === Number(line.price) && named) return excerpt;
+  const price = Number(line.price).toLocaleString('vi-VN').replace(/,/gu, '.');
+  const unit = String(line.unit ?? '').replace(/^\s*(?:vn[dđ]|đ|₫)\s*\/\s*/iu, '').trim();
+  return cleanText(`${line.room}: ${price} đ${unit ? '/' + unit : ''}${excerpt ? ' (nguồn: ' + excerpt + ')' : ''}`, 2000);
 }
 
 function detectSurchargeType(clause) {
@@ -797,7 +818,8 @@ function buildHotelRecords(db, property, options = {}) {
   const seenChargeKeys = new Set();
   const seenPolicyKeys = new Set();
 
-  const extractChargesAndPoliciesFromConditions = ({ conditions, sourceEntry, sourceSlug, version, periodGroup, segment, excerptFallback, pageRef }) => {
+  // chargeLines: surcharge rows of a rate sheet, each one CHARGE of its own type, its source text kept whole.
+  const extractChargesAndPoliciesFromConditions = ({ conditions, sourceEntry, sourceSlug, version, periodGroup, segment, excerptFallback, pageRef, chargeLines = [] }) => {
     if (!conditions || typeof conditions !== 'object') return;
     const excluded = sourceEntry.payload.inclusion !== 'IMPORTABLE';
     let chargeIdx = 0;
@@ -914,6 +936,7 @@ function buildHotelRecords(db, property, options = {}) {
       });
     };
 
+    for (const { type, text } of chargeLines) addCharge(type, text);
     if (conditions.extra_bed) {
       for (const clause of String(conditions.extra_bed).split(/[;\n]+/u).map(s => s.trim()).filter(Boolean)) {
         if (extractMoneyFromClause(clause)) addCharge('EXTRA_BED', clause);
@@ -1030,17 +1053,39 @@ function buildHotelRecords(db, property, options = {}) {
     let sheetHasHolidayPeriod = false;
     for (const line of sheet.lines ?? []) {
       const pageRef = Number.isInteger(line.page) && line.page > 0 ? `p${line.page}` : 'p1';
-      // A combo or add-on line is not a room price: no ROOM_RATE, only a note for the reviewer.
-      if (isPackageOrServiceLine(line) || (line.issues ?? []).includes('package_not_room_rate')) {
+      const lineKind = rateLineKind(line);
+      // A combo is an all-in bundle price, not a nightly room price, and DIMO has no place for it yet:
+      // no ROOM_RATE, only a REVIEW_ITEM (kind SCOPE) telling the reviewer it was left out.
+      if (lineKind.kind === 'combo') {
         reviewDrafts.push({
           kind: 'SCOPE',
           severity: 'WARNING',
           related_records: [sourceEntry.recordId],
-          subject: `Gói combo / dịch vụ kèm không xuất thành giá phòng (${line.room})`,
-          description_vi: `Dòng "${line.room}" là gói combo hoặc dịch vụ kèm, không phải giá một hạng phòng, nên không được xuất thành dòng giá phòng. Các dòng giá phòng khác của cùng nguồn vẫn được xuất bình thường.`,
+          subject: `Gói combo không xuất thành giá phòng (${line.room})`,
+          description_vi: `Dòng "${line.room}" là giá trọn gói combo, không phải giá một hạng phòng theo đêm, nên không được xuất thành dòng giá phòng. Các dòng giá phòng khác của cùng nguồn vẫn được xuất bình thường.`,
           source_values: line.excerpt,
           source_ref: sourceEntry.recordId,
           page_ref: pageRef,
+        });
+        continue;
+      }
+      // A surcharge or add-on (extra bed, children, meals, holiday surcharge, transfer…) is a CHARGE of its own type.
+      const surchargeCurrency = (line.currency ?? sheet.currency ?? 'VND').toUpperCase();
+      if (lineKind.kind === 'surcharge' && surchargeCurrency === 'VND') {
+        const chargePeriod = ensurePeriod({
+          kind: line.day_type === 'holiday' ? 'HOLIDAY' : 'SEASON',
+          start: line.stay_start ?? sheet.stay_start ?? null,
+          end: line.stay_end ?? sheet.stay_end ?? null,
+          label: line.season || null,
+          sourceRef: sourceEntry.recordId,
+          pageRef,
+          excerpt: line.excerpt,
+          sourceTexts: [line.days, sheet.title, ...(sheet.evidence ?? [])],
+        });
+        extractChargesAndPoliciesFromConditions({
+          conditions: {}, sourceEntry, sourceSlug: sheetSlug, version: sheet.version, periodGroup: chargePeriod,
+          segment: sheetSegment, excerptFallback: line.excerpt, pageRef,
+          chargeLines: [{ type: chargeTypeForLine(line, lineKind), text: chargeClauseForLine(line) }],
         });
         continue;
       }

@@ -4,6 +4,7 @@
 // a row whose quote is not in the file is refused, and a row whose price, unit, currency or dates the file does not
 // state, that the model flagged, or that another file contradicts, keeps the whole sheet in "Cần duyệt" and out of sync.
 import { readFileSync } from 'node:fs';
+import { rateLineKind } from '../frontend/rate-line-kind.mjs';
 import { extname } from 'node:path';
 import { z } from 'zod';
 import { attachmentText, blobPath, messageById, setting, setSetting, transaction } from './database.mjs';
@@ -263,23 +264,6 @@ const currencyStated = (code, text) => {
   return value.includes(code.toLowerCase());
 };
 
-// Distinguish actual hotel room types from bundled combos / add-on services (e.g. "Combo An", "Combo Vui", "khách/combo 2N1Đ").
-const packageRoomRe = /^(?:combo\b|goi\s+(?:dich\s+vu|combo|trai\s+nghiem|suc\s+khoe|wellness|nghi\s+duong|uu\s+dai|tron\s+goi|\d+\s*n\s*\d+\s*d)\b|package\b|phu\s+thu\b|dich\s+vu\s+(?:kem|di\s+kem|bo\s+sung)\b|extra\s*bed\b|giuong\s+phu\b|gala\s+dinner\b|tiec\s+gala\b|ve\s+(?:vao\s+cua|tham\s+quan|cap\s+treo|thuyen|vinwonders|safari)\b|bua\s+(?:an|trua|toi|sang)\b)/u;
-const packageUnitRe = /\b(?:combo|goi|package|dich\s+vu|ve|bua|suat|luot)\b|\d+\s*n\s*\d+\s*d\b/u;
-export function isPackageOrServiceLine(line) {
-  const room = fold(String(line?.room ?? '')).trim();
-  const unit = fold(String(line?.unit ?? '')).trim();
-  return packageRoomRe.test(room) || packageUnitRe.test(unit);
-}
-// A sheet is a combo sheet only when every line is a combo or add-on. The sheet's issue list gathers line issues,
-// so one combo line in a room rate sheet must not turn the whole sheet, and its real room prices, into a combo.
-const issueList = value => Array.isArray(value) ? value : typeof value === 'string' ? [].concat(parse(value) ?? []) : [];
-const isPackageLineWithIssues = line => isPackageOrServiceLine(line) || issueList(line?.issues).includes('package_not_room_rate');
-export function isPackageOrServiceSheet(sheet, lines = sheet?.lines ?? []) {
-  if (Array.isArray(lines) && lines.length > 0) return lines.every(isPackageLineWithIssues);
-  return issueList(sheet?.issues).includes('package_not_room_rate');
-}
-
 // The model's unit must say what the file says: a price per night needs the file to name nights, per person persons.
 function unitIssue(unit, evidence) {
   if (!unit) return 'unit_missing';
@@ -362,7 +346,9 @@ export function checkRateSheet(db, input, { vision = true } = {}) {
     else if (!currencyStated(lineCurrency, line.excerpt + '\n' + sheetText)) issues.push('currency_not_stated');
     const unit = unitIssue(line.unit, line.excerpt + '\n' + sheetText);
     if (unit) issues.push(unit);
-    if (isPackageOrServiceLine(line)) issues.push('package_not_room_rate');
+    const kind = rateLineKind(line).kind;
+    if (kind === 'combo') issues.push('package_not_room_rate');
+    else if (kind === 'surcharge') issues.push('surcharge_not_room_rate');
     const stayStart = line.stay_start ?? value.stay_start ?? null;
     const stayEnd = line.stay_end ?? value.stay_end ?? null;
     // "Từ 01/01/2027" with no end is a usable price from its start date (DIMO's open period); only a missing start is a gap.

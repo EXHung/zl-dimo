@@ -7,7 +7,9 @@ import { backfillProperties, hasColumn, hasTable, propertyRef } from './properti
 import { contractRef, validateContractFile } from './property-contracts.mjs';
 import { listHotelsNeedingNewPrices } from './dimo-price-labels.mjs';
 import { mapsForSync, placeUrlIssue } from './property-maps.mjs';
-import { isPackageOrServiceLine, isPackageOrServiceSheet, rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
+import { rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
+import { hasNoRoomLines, rateLineKind } from '../frontend/rate-line-kind.mjs';
+import { dateText, moneyText } from '../frontend/friendly-text.mjs';
 import { json, now, parse } from './runtime.mjs';
 import { ALBUM_URL_MAX, albumUrlIssue, parseAlbumUrl } from '../frontend/album-url.mjs';
 
@@ -316,6 +318,26 @@ function deriveStayBounds(promo, rates) {
   };
 }
 
+// "Giường phụ: 450.000 ₫/giường/đêm (gồm ăn sáng) · 01/01/2027 – 31/12/2027" for one surcharge row of a rate sheet.
+function surchargeSentence(line, sheet) {
+  const amount = String(line.currency ?? 'VND').toUpperCase() === 'VND' ? moneyText(line.price) : line.price + ' ' + line.currency;
+  const unit = String(line.unit ?? '').replace(/^\s*(?:vn[dđ]|đ|₫)\s*\/\s*/iu, '').trim();
+  const dates = (line.stay_start && line.stay_start !== sheet.stay_start) || (line.stay_end && line.stay_end !== sheet.stay_end)
+    ? ' · ' + [dateText(line.stay_start), dateText(line.stay_end)].filter(Boolean).join(' – ') : '';
+  return line.room.trim() + ': ' + amount + (unit ? '/' + unit : '') + (line.meal_plan ? ' (' + line.meal_plan + ')' : '') +
+    (line.days ? ' · ' + line.days : '') + dates;
+}
+
+// Adds surcharge sentences to a room row's conditions, each field kept within DIMO's 2000 characters.
+function withSurcharges(conditions, surchargeText) {
+  const out = { ...conditions };
+  for (const [field, sentences] of Object.entries(surchargeText)) {
+    const text = [out[field], ...sentences].filter(Boolean).join('; ');
+    out[field] = text.length > 2000 ? text.slice(0, 1999) + '…' : text;
+  }
+  return out;
+}
+
 export function collectPushData(db, dirs) {
   if (!hasTable(db, 'properties')) throw new Error('PROPERTIES_NOT_AVAILABLE');
   backfillProperties(db);
@@ -500,9 +522,9 @@ export function collectPushData(db, dirs) {
     for (const row of rows) {
       const ref = rateSheetRef(row);
       const rawLines = lineStmt.all(row.id);
-      if (isPackageOrServiceSheet(row, rawLines)) {
+      if (hasNoRoomLines(row, rawLines)) {
         localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PACKAGE_NOT_ROOM',
-          message: 'Tệp ' + row.property + ' (' + row.file_name + ') là gói combo / dịch vụ kèm, không phải bảng giá hạng phòng nên không gửi vào bảng giá phòng DIMO.' });
+          message: 'Tệp ' + row.property + ' (' + row.file_name + ') chỉ có gói combo / phụ thu, không có giá hạng phòng nên không gửi vào bảng giá phòng DIMO.' });
         continue;
       }
       if (row.verification === 'needs_review') {
@@ -518,17 +540,23 @@ export function collectPushData(db, dirs) {
         continue;
       }
       const phone = propInfo.row.phone;
-      // A combo or add-on line inside a room rate sheet is not a room price: it never goes to DIMO in lines.
-      const isPackage = line => isPackageOrServiceLine(line) || [].concat(parse(line.issues ?? '[]') ?? []).includes('package_not_room_rate');
-      const packageLines = rawLines.filter(isPackage);
-      if (packageLines.length) {
+      // Combos are not room prices and DIMO has no place for them: left out, with a warning naming them.
+      // Surcharges and add-ons are contract data: written as text into the conditions of the room rows.
+      const kinds = new Map(rawLines.map(line => [line, rateLineKind(line)]));
+      const comboLines = rawLines.filter(line => kinds.get(line).kind === 'combo');
+      if (comboLines.length) {
         localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PACKAGE_LINES_SKIPPED',
-          message: 'Bảng giá ' + row.property + ' (' + row.file_name + '): ' + packageLines.length +
-            ' dòng là gói combo / dịch vụ kèm nên không gửi vào bảng giá phòng DIMO (' +
-            packageLines.slice(0, 3).map(line => line.room).join(', ') + (packageLines.length > 3 ? ', …' : '') + ').' });
+          message: 'Bảng giá ' + row.property + ' (' + row.file_name + '): ' + comboLines.length +
+            ' dòng là gói combo nên không gửi vào bảng giá phòng DIMO (' +
+            comboLines.slice(0, 3).map(line => line.room).join(', ') + (comboLines.length > 3 ? ', …' : '') + ').' });
       }
-      const lines = rawLines.filter(line => !isPackage(line)).map(line => {
-        const conditions = parse(line.conditions ?? '{}');
+      const surchargeText = {};
+      for (const line of rawLines.filter(item => kinds.get(item).kind === 'surcharge')) {
+        const field = kinds.get(line).field;
+        (surchargeText[field] ??= []).push(surchargeSentence(line, row));
+      }
+      const lines = rawLines.filter(line => kinds.get(line).kind === 'room').map(line => {
+        const conditions = withSurcharges(parse(line.conditions ?? '{}'), surchargeText);
         return cleanObject({
           room: line.room.slice(0, 250), guests: line.guests ?? undefined, occupancy: line.occupancy ?? undefined,
           meal_plan: line.meal_plan ?? undefined, price: line.price, currency: line.currency, unit: line.unit,

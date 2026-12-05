@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
 import { openStore } from '../src/database.mjs';
 import { skipAutoTours } from './tour-helper.mjs';
+import { detectPython, runVendorValidator } from './dimo-v3-python.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
 import { claimMailFiles, listRateSheets, readMailFile, saveRateSheet, setMailAi } from '../src/rate-sheets.mjs';
@@ -23,45 +24,8 @@ import {
 } from '../src/dimo-v3-export.mjs';
 
 const VENDOR_PY = join(project, 'vendor', 'dimo', 'hotel_contract_v3.py');
+const runPythonParity = (python, cases) => runVendorValidator(python, cases);
 const SAMPLE_CSV = join(project, 'tests', 'fixtures', 'sample_hotel_contract_v3.csv');
-
-function detectPython() {
-  for (const cmd of ['python3', 'python', 'py']) {
-    const args = cmd === 'py' ? ['-3', '--version'] : ['--version'];
-    try {
-      const out = execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-      if (/Python 3\./i.test(out)) return { cmd, baseArgs: cmd === 'py' ? ['-3', '-B'] : ['-B'] };
-    } catch {}
-  }
-  return null;
-}
-
-function runPythonParity(python, cases) {
-  const script = `
-import csv, io, importlib.util, json, sys
-spec = importlib.util.spec_from_file_location("v3", sys.argv[1])
-mod = importlib.util.module_from_spec(spec)
-sys.modules["v3"] = mod
-spec.loader.exec_module(mod)
-payload = json.loads(sys.stdin.read())
-out = []
-for item in payload:
-    rows = list(csv.reader(io.StringIO(item["csv"])))
-    recs, issues = mod.parse_rows(rows)
-    out.append({
-        "name": item["name"],
-        "records": len(recs),
-        "issues": [{"row_number": i.row_number, "record_id": i.record_id, "message": i.message} for i in issues],
-    })
-sys.stdout.write(json.dumps(out, ensure_ascii=False))
-`;
-  const stdout = execFileSync(python.cmd, [...python.baseArgs, '-c', script, VENDOR_PY], {
-    input: JSON.stringify(cases),
-    encoding: 'utf8',
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  return JSON.parse(stdout);
-}
 
 // Helper to build minimal valid stored .docx bytes for synthetic rate sheets
 function zip(entries) {

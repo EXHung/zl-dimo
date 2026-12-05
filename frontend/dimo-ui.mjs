@@ -1,6 +1,7 @@
 // Pure UI markup helpers for DIMO sync, API key connection, pending confirmation queue and hotel contracts.
 import { albumIssueLabels, parseAlbumUrl } from './album-url.mjs';
 import { looksLikeCode, statusText } from './friendly-text.mjs';
+import { hasNoRoomLines, rateLineKind } from './rate-line-kind.mjs';
 
 export const DIMO_ACTION_LABELS = {
   OVERWRITE: 'Ghi đè',
@@ -408,7 +409,8 @@ export const rateIssueLabels = {
   image_text_not_confirmed: 'Chữ trong ảnh chưa đọc chắc chắn',
   property_not_in_source: 'Tên khách sạn không có trong nguồn',
   changed_after_verification: 'Đã đổi sau khi xác nhận',
-  package_not_room_rate: 'Gói combo / dịch vụ kèm — không phải hạng phòng',
+  package_not_room_rate: 'Gói combo — không phải giá phòng, không gửi DIMO',
+  surcharge_not_room_rate: 'Phụ thu / dịch vụ kèm — gửi DIMO trong điều kiện của các hạng phòng',
 };
 const issueText = issue => issue.startsWith('ai: ') ? 'AI ghi chú: ' + issue.slice(4) : rateIssueLabels[issue] ?? 'Cần kiểm tra lại dòng này';
 const rateMoney = value => value === null || value === undefined ? '—' : Number(value).toLocaleString('vi-VN');
@@ -416,20 +418,6 @@ const sheetStatus = sheet => sheet.verification === 'verified' ? badge('success'
   : sheet.verification === 'unverified' ? badge('info', 'Đã đối chiếu tệp') : badge('warning', 'Cần duyệt');
 function foldVi(value) {
   return String(value ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('đ', 'd');
-}
-const packageRoomRe = /^(?:combo\b|goi\s+(?:dich\s+vu|combo|trai\s+nghiem|suc\s+khoe|wellness|nghi\s+duong|uu\s+dai|tron\s+goi|\d+\s*n\s*\d+\s*d)\b|package\b|phu\s+thu\b|dich\s+vu\s+(?:kem|di\s+kem|bo\s+sung)\b|extra\s*bed\b|giuong\s+phu\b|gala\s+dinner\b|tiec\s+gala\b|ve\s+(?:vao\s+cua|tham\s+quan|cap\s+treo|thuyen|vinwonders|safari)\b|bua\s+(?:an|trua|toi|sang)\b)/u;
-const packageUnitRe = /\b(?:combo|goi|package|dich\s+vu|ve|bua|suat|luot)\b|\d+\s*n\s*\d+\s*d\b/u;
-function isPackageLine(line) {
-  if (Array.isArray(line?.issues) && line.issues.includes('package_not_room_rate')) return true;
-  const room = foldVi(line?.room).trim();
-  const unit = foldVi(line?.unit).trim();
-  return packageRoomRe.test(room) || packageUnitRe.test(unit);
-}
-// Only a sheet whose every line is a combo is a combo sheet; one combo line keeps the room table and the verify button.
-function isPackageSheet(sheet) {
-  const lines = sheet?.lines ?? [];
-  if (lines.length > 0) return lines.every(isPackageLine);
-  return Array.isArray(sheet?.issues) && sheet.issues.includes('package_not_room_rate');
 }
 const excludedGroupNoteRe = /(?:dat\s+doan|khach\s+doan|doan\s+tu|group|mice|booking\s*\/?\s*group)[^.;\n]{0,120}(?:bao\s+gia\s+rieng|lien\s+he|theo\s+yeu\s+cau|on\s+request|quoted\s+with\s+different|khong\s+ap\s+dung)/gu;
 function lineSegmentTag(line) {
@@ -453,7 +441,7 @@ function sheetScopeBadge(sheet) {
   const gitCount = lines.filter(l => Boolean(lineSegmentTag(l))).length;
   const hasFit = /\b(?:fit|khach\s+le)\b/u.test(f);
   const hasGit = /\b(?:git|roh|run\s+of\s+house|khach\s+doan|doan\s+khach|gia\s+doan|doan\s+tap\s+the|khu\s+tap\s+the)\b/u.test(f);
-  if (isPackageSheet(sheet)) {
+  if (hasNoRoomLines(sheet)) {
     const groupSuffix = (gitCount > 0 || (hasGit && !hasFit)) ? ' · Đoàn tập thể (GIT)' : '';
     return badge('warning', 'Gói combo / dịch vụ kèm' + groupSuffix + ' · không phải hạng phòng');
   }
@@ -527,12 +515,14 @@ export function hotelRatesMarkup(property) {
   const sheets = property.rateSheets ?? [];
   if (!sheets.length) return '';
   const body = sheets.map(sheet => {
-    const pkgSheet = isPackageSheet(sheet);
+    const pkgSheet = hasNoRoomLines(sheet);
     const issues = sheet.issues?.length
       ? '<ul class="notice warning rate-issues">' + sheet.issues.map(issue => '<li>' + escape(issueText(issue)) + '</li>').join('') + '</ul>' : '';
     const rows = groupRateLinesForDisplay(sheet.lines ?? []).map(({ line, season, periods, excerpts }) => {
       const segTag = lineSegmentTag(line);
-      const pkgTag = !pkgSheet && isPackageLine(line) ? badge('warning', 'Dịch vụ kèm · không phải hạng phòng') : '';
+      const lineKind = rateLineKind(line).kind;
+      const pkgTag = pkgSheet ? '' : lineKind === 'combo' ? badge('warning', 'Gói combo · không phải hạng phòng')
+        : lineKind === 'surcharge' ? badge('info', 'Phụ thu / dịch vụ kèm') : '';
       const lineNote = line.conditions?.other ? '<br><small class="subtle">' + escape(line.conditions.other) + '</small>' : '';
       const periodLines = periods.map(p => escape(range(p.start, p.end))).join('<br>');
       const daysPart = line.days ? ' · ' + escape(line.days) : '';
