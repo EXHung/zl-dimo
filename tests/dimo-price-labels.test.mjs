@@ -166,3 +166,30 @@ test('an older DIMO without price_status turns the list off with one notice and 
   const { client: empty } = await fakeDimo(t, { items: [] });
   assert.equal(await priceLabelsSupported(empty), null, 'no hotel to tell from');
 });
+
+test('the list follows price_status only and shows price_label and price_detail exactly as DIMO words them, even after DIMO rewords them', async t => {
+  const reworded = [
+    // Same status, new wording after DIMO's fix: shown verbatim, still UNKNOWN.
+    { hotel_id: '11', name: 'KS Nhãn Mới', province_city: 'Huế', ...label('UNKNOWN', { price_label: 'Chưa rõ hạn giá', price_detail: 'Có giá đã duyệt nhưng thiếu ngày.' }) },
+    // Wording that reads like another status never moves a hotel: status wins over text.
+    { hotel_id: '12', name: 'KS Chữ Lệch Hết', province_city: 'Huế', ...label('EXPIRED', { price_label: 'Còn giá', price_detail: 'Câu tùy DIMO.' }) },
+    { hotel_id: '13', name: 'KS Chữ Lệch Còn', province_city: 'Huế', ...label('CURRENT', { price_label: 'Hết giá', next_year_ready: true }) },
+    // Only pending prices, DIMO's new answer: NO_DATA with pending_new_price=true is left out.
+    { hotel_id: '14', name: 'KS Chờ Duyệt', province_city: 'Huế', ...label('NO_DATA', { price_label: 'Chưa có giá',
+      price_detail: 'Chưa có giá đã duyệt; có giá đang chờ duyệt.', pending_new_price: true }) },
+  ];
+  const { client } = await fakeDimo(t, { items: reworded });
+  const result = await listHotelsNeedingNewPrices(client);
+  assert.deepEqual(result.items.map(item => item.hotel_id), ['12', '11'], 'EXPIRED first, then UNKNOWN; CURRENT and pending hotels left out');
+  assert.equal(result.awaiting_approval, 1);
+  const unknown = result.items.find(item => item.hotel_id === '11');
+  assert.equal(unknown.price_label, 'Chưa rõ hạn giá');
+  assert.equal(unknown.price_detail, 'Có giá đã duyệt nhưng thiếu ngày.');
+  assert.deepEqual(result.counts, { CURRENT: 0, EXPIRING: 0, OPEN: 0, OPEN_STALE: 0, FUTURE_ONLY: 0, EXPIRED: 1, UNKNOWN: 1, NO_DATA: 0 });
+
+  const html = priceLabelsMarkup(result);
+  assert.match(html, /Chưa rõ hạn giá/u);
+  assert.match(html, /Có giá đã duyệt nhưng thiếu ngày\./u);
+  assert.match(html, /data-price-hotel="12"[\s\S]*?badge error">Còn giá</u, 'EXPIRED keeps its colour while showing DIMO\'s own words');
+  assert.doesNotMatch(html, /Thiếu ngày hiệu lực|KS Chữ Lệch Còn|KS Chờ Duyệt/u);
+});
