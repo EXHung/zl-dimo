@@ -899,23 +899,33 @@ export function dimoV3ResultMarkup(result) {
     : '';
   const rateNote = '<p class="subtle">Giá phòng sẵn sàng duyệt: <strong>' + (s.candidateRates ?? 0) + '</strong> · Giá phòng bị chặn: <strong>' + (s.blockedRates ?? 0) + '</strong></p>';
   const replacements = Array.isArray(result.replacements) ? result.replacements : [];
+  // Old rows to reject on DIMO, found the way the operator finds them there: room as written in the file, period, price.
+  // Record ids stay in the downloaded file only. Identical old rows are listed once with their count.
+  const lineText = line => [line?.room, line?.period, line?.price].filter(Boolean).join(' · ') || 'Chưa đủ thông tin';
+  const groupedReplacements = [];
+  for (const item of replacements) {
+    const key = JSON.stringify([item.hotel_name, lineText(item.old_line), lineText(item.new_line)]);
+    const found = groupedReplacements.find(group => group.key === key);
+    if (found) found.count++;
+    else groupedReplacements.push({ key, item, count: 1 });
+  }
+  const rejectSteps = 'Mở khách sạn trên DIMO → tab Hợp đồng → mục Giá phòng (hoặc mục phụ thu) → tìm dòng cũ ở trên → ' +
+    'bấm nút cuối dòng (dòng đã duyệt có nút "Thu hồi duyệt", dòng chưa duyệt có nút "Duyệt / từ chối" hoặc "Từ chối") → ' +
+    'chọn Từ chối → ghi lý do, ví dụ "Đã có bảng giá mới thay thế" → Lưu quyết định.';
   const replacementsBox = replacements.length
     ? '<div class="dimo-v3-replacements">' +
         '<p class="notice warning"><strong>Dòng cũ cần từ chối trên DIMO (' + replacements.length + ')</strong><br>' +
-        'CSV v3 không tự thay thế dòng đã duyệt trước đó. Sau khi áp dụng tệp mới và duyệt dòng mới, hãy mở từng mã cũ bên dưới trên DIMO và bấm <strong>Từ chối</strong>.' +
-        (result.replacementsFilename ? '<br>Tệp danh sách kèm theo: <code>' + escape(result.replacementsFilename) + '</code>' : '') +
-        '</p>' +
+        'Tệp mới không tự thay dòng đã duyệt trước đó. Sau khi nhập tệp mới và duyệt dòng mới, hãy từ chối từng dòng cũ bên dưới.<br>' +
+        escape(rejectSteps) +
+        (result.replacementsFilename ? '<br><small>Tệp đối chiếu kèm theo: ' + escape(result.replacementsFilename) + '</small>' : '') + '</p>' +
         '<div class="table-scroll"><table class="compare-table dimo-v3-replace-table">' +
-          '<thead><tr><th>Loại</th><th>Hạng phòng</th><th>Giai đoạn</th><th>Loại ngày</th><th>Giá / nội dung cũ → mới</th><th>Mã cũ cần từ chối</th><th>Mã mới thay thế</th></tr></thead>' +
+          '<thead><tr><th>Khách sạn</th><th>Dòng cũ cần từ chối</th><th>Dòng mới thay nó</th></tr></thead>' +
           '<tbody>' +
-            replacements.map(item => '<tr>' +
-              '<td>' + escape(item.record_type_label || v3TypeLabels[item.record_type] || 'Bản ghi') + '</td>' +
-              '<td>' + escape(item.room || '—') + '</td>' +
-              '<td>' + escape(item.period || '—') + '</td>' +
-              '<td>' + escape(item.day_type || '—') + '</td>' +
-              '<td><strong>' + escape((item.old_value ?? '—') + ' → ' + (item.new_value ?? '—')) + '</strong></td>' +
-              '<td><code>' + escape(item.old_record_id) + '</code></td>' +
-              '<td><code>' + escape(item.new_record_id) + '</code></td>' +
+            groupedReplacements.map(({ item, count }) => '<tr>' +
+              '<td>' + escape(item.hotel_name || '—') + '</td>' +
+              '<td><strong>' + escape(lineText(item.old_line)) + '</strong>' +
+                (count > 1 ? '<br><small>Từ chối ' + count + ' dòng giống nhau (từ chối dòng nào trước cũng được).</small>' : '') + '</td>' +
+              '<td>' + escape(lineText(item.new_line)) + '</td>' +
             '</tr>').join('') +
           '</tbody></table></div></div>'
     : '';

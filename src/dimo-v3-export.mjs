@@ -4,6 +4,7 @@
 import { listProperties, getProperty, hasTable, propertyRef } from './properties.mjs';
 import { listRateSheets } from './rate-sheets.mjs';
 import { rateLineKind } from '../frontend/rate-line-kind.mjs';
+import { dateText, daysText, moneyText, statusText } from '../frontend/friendly-text.mjs';
 import { queryPromotions } from './extraction.mjs';
 import { fold, localDate, parse, sha256 } from './runtime.mjs';
 import {
@@ -1762,6 +1763,7 @@ export function buildReplacementList(previousInput, currentInput) {
 
   const hotelNames = new Map();
   const roomNames = new Map();
+  const originalRoomNames = new Map();
   const periodMap = new Map();
   const collectMeta = list => {
     for (const r of list) {
@@ -1769,6 +1771,7 @@ export function buildReplacementList(previousInput, currentInput) {
         hotelNames.set(r.hotel_ref, r.payload.expected_name);
       } else if (r.record_type === 'ROOM_CATEGORY') {
         roomNames.set(`${r.hotel_ref}\u0000${r.record_id}`, r.payload?.normalized_name || r.payload?.original_name || r.record_id);
+        originalRoomNames.set(`${r.hotel_ref}\u0000${r.record_id}`, r.payload?.original_name || r.payload?.normalized_name || 'Hạng phòng chưa có tên');
       } else if (r.record_type === 'PERIOD' && r.payload?.group_code) {
         periodMap.set(`${r.hotel_ref}\u0000${r.payload.group_code}`, r.payload);
       }
@@ -1846,9 +1849,15 @@ export function buildReplacementList(previousInput, currentInput) {
     let oldValue = formatRecordValueVi(oldRec);
     let newValue = formatRecordValueVi(currRec);
     if (oldValue === newValue && oldRec.payload?.effective_state !== currRec.payload?.effective_state) {
-      oldValue = `${oldValue} (${oldRec.payload?.effective_state ?? ''})`;
-      newValue = `${newValue} (${currRec.payload?.effective_state ?? ''})`;
+      oldValue = `${oldValue} (${statusText(oldRec.payload?.effective_state)})`;
+      newValue = `${newValue} (${statusText(currRec.payload?.effective_state)})`;
     }
+    // What the operator sees on DIMO's contract tab for each row: room as written in the file, period, price.
+    const screenLine = rec => ({
+      room: replacementRoomOnDimo(rec, originalRoomNames),
+      period: replacementPeriodOnDimo(rec, periodMap),
+      price: replacementPriceOnDimo(rec),
+    });
     return {
       record_type: currRec.record_type,
       record_type_label: REPLACEMENT_TYPE_LABELS_VI[currRec.record_type] ?? currRec.record_type,
@@ -1863,8 +1872,50 @@ export function buildReplacementList(previousInput, currentInput) {
       day_type: dow ? `${dayApp} (${dow})` : dayApp,
       old_value: oldValue,
       new_value: newValue,
+      old_line: screenLine(oldRec),
+      new_line: screenLine(currRec),
     };
   });
+}
+
+// Room as DIMO shows it: the original name in the file; charges name the rooms they apply to.
+function replacementRoomOnDimo(rec, originalRoomNames) {
+  const p = rec.payload ?? {};
+  const lookup = ref => originalRoomNames.get(`${rec.hotel_ref}\u0000${ref}`) ?? 'Hạng phòng chưa có tên';
+  if (rec.record_type === 'ROOM_RATE') return lookup(p.room_ref);
+  if (rec.record_type === 'CHARGE') {
+    const kind = REPLACEMENT_TYPE_LABELS_VI.CHARGE + (p.source_excerpt ? ' "' + cleanText(p.source_excerpt, 80) + '"' : '');
+    if (p.from_room_ref && p.to_room_ref) return `${kind} · ${lookup(p.from_room_ref)} → ${lookup(p.to_room_ref)}`;
+    const rooms = Array.isArray(p.applies_to_rooms) ? p.applies_to_rooms : [];
+    const names = rooms.filter(r => r !== 'ALL' && r !== 'UNSPECIFIED').map(lookup);
+    return `${kind} · ${names.length ? names.join(', ') : 'tất cả hạng phòng'}`;
+  }
+  return 'Toàn khách sạn';
+}
+
+// Period as DIMO shows it: the period name, with "dd/mm/yyyy – dd/mm/yyyy" when the dates are known, and the days it covers.
+function replacementPeriodOnDimo(rec, periodMap) {
+  const p = rec.payload ?? {};
+  const period = p.period_group ? periodMap.get(`${rec.hotel_ref}\u0000${p.period_group}`) : null;
+  const label = cleanText(period?.label, 200) || cleanText(period?.raw_text, 200) || 'Toàn bộ thời gian hiệu lực';
+  const start = dateText(period?.start_date);
+  const end = dateText(period?.end_date);
+  const dates = start && end ? `${start} – ${end}` : start ? `từ ${start}` : end ? `đến ${end}` : '';
+  const shown = dates && !(start && label.includes(start)) ? `${label} · ${dates}` : label;
+  const days = p.day_applicability && p.day_applicability !== 'ALL_DAYS'
+    ? statusText(p.day_applicability) + (p.days_of_week ? ' (' + daysText(p.days_of_week) + ')' : '') : '';
+  return [shown, days].filter(Boolean).join(' · ');
+}
+
+// Price as DIMO shows it: "1.500.000 ₫", with the wording in the file after "nguồn:".
+function replacementPriceOnDimo(rec) {
+  const p = rec.payload ?? {};
+  if (rec.record_type === 'POLICY') return cleanText(p.normalized_rule_vi, 240) || 'Chưa có nội dung';
+  const source = cleanText(p.raw_amount_text, 120);
+  const sourceNote = source ? ` (nguồn: ${source})` : '';
+  if (p.amount !== null && p.amount !== undefined && p.amount !== '') return moneyText(p.amount) + sourceNote;
+  if (p.percent !== null && p.percent !== undefined && p.percent !== '') return `${p.percent}%` + sourceNote;
+  return 'Chưa đọc được giá' + sourceNote;
 }
 
 export function replacementsFilenameFor(csvFilename) {

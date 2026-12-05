@@ -9,6 +9,7 @@ import { crc32 } from 'node:zlib';
 import { openStore } from '../src/database.mjs';
 import { skipAutoTours } from './tour-helper.mjs';
 import { detectPython, runVendorValidator } from './dimo-v3-python.mjs';
+import { looksLikeCode } from '../frontend/friendly-text.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
 import { claimMailFiles, listRateSheets, readMailFile, saveRateSheet, setMailAi } from '../src/rate-sheets.mjs';
@@ -888,9 +889,10 @@ test('dashboard "Xuất CSV v3 cho DIMO" lets operator pick hotels, shows valida
   const v2ResultText = await page.locator('#dimo-v3-result').innerText();
   assert.match(v2ResultText, /Dòng cũ cần từ chối trên DIMO \(1\)/u);
   assert.match(v2ResultText, /Deluxe Double/u);
-  assert.match(v2ResultText, /1\.850\.000 → 1\.950\.000/u);
-  assert.match(v2ResultText, /_v1_l1/u);
-  assert.match(v2ResultText, /_v2_l1/u);
+  // Old and new rows read as room · period · price; record ids only live in the downloaded file.
+  assert.match(v2ResultText, /Deluxe Double · Kỳ lưu trú 01\/01\/2027 – 30\/04\/2027 · 1\.850\.000 ₫ \(nguồn: 1\.850\.000\)/u);
+  assert.match(v2ResultText, /1\.950\.000 ₫ \(nguồn: 1\.950\.000\)/u);
+  assert.doesNotMatch(v2ResultText, /_v1_l1|_v2_l1/u);
   assert.equal(await page.locator('#dimo-v3-download-replacements').isVisible(), true);
 
   const [repDownload] = await Promise.all([
@@ -1183,7 +1185,7 @@ test('zl-dimo guard blocks export when BLOCKER REVIEW_ITEM targets shared record
   }
 });
 
-test('buildReplacementList detects versioned ROOM_RATE, CHARGE, and POLICY replacements accurately', () => {
+test('buildReplacementList detects versioned ROOM_RATE, CHARGE, and POLICY replacements accurately', async () => {
   const sampleText = readFileSync(SAMPLE_CSV, 'utf8');
   const prevRows = parseCsvText(sampleText);
   const currRows = prevRows.map(r => [...r]);
@@ -1242,6 +1244,27 @@ test('buildReplacementList detects versioned ROOM_RATE, CHARGE, and POLICY repla
   assert.match(md, /rate_dlx_low_wd/u);
   assert.match(md, /chg_child_v2/u);
   assert.match(md, /pol_cancel_v2/u);
+
+  // On screen each row reads the way DIMO's contract tab shows it: room as in the file, period with dates, price in ₫.
+  assert.deepEqual(rateRep.old_line, {
+    room: 'Deluxe Double',
+    period: 'Thấp điểm 2027 · 01/01/2027 – 30/06/2027 · ngày thường (CN, T2, T3, T4, T5)',
+    price: '1.850.000 ₫ (nguồn: 1.850.000)',
+  });
+  assert.equal(rateRep.new_line.price, '1.950.000 ₫ (nguồn: 1.950.000)');
+  assert.match(chgRep.old_line.price, /^250\.000 ₫/u);
+  const { dimoV3ResultMarkup } = await import('../frontend/dimo-ui.mjs');
+  const html = dimoV3ResultMarkup({ ok: true, filename: 'lanrung-v2.csv', replacementsFilename: 'lanrung-v2-thay-the.md',
+    validation: { issues: [], warnings: [] }, summary: { totalRows: 10, byType: {} },
+    replacements: [...list, { ...rateRep }] });
+  const text = html.replace(/<[^>]*>/gu, ' ').replace(/&quot;/gu, '"').replace(/&gt;/gu, '>').replace(/\s+/gu, ' ');
+  assert.doesNotMatch(text, /rate_dlx_low_wd|chg_child|pol_cancel|room_dlx|per_low|WEEKDAY|SUN,MON|CANDIDATE|BLOCKED/u);
+  assert.match(text, /Deluxe Double · Thấp điểm 2027 · 01\/01\/2027 – 30\/06\/2027 · ngày thường \(CN, T2, T3, T4, T5\) · 1\.850\.000 ₫ \(nguồn: 1\.850\.000\)/u);
+  assert.match(text, /1\.950\.000 ₫/u);
+  assert.match(text, /Từ chối 2 dòng giống nhau/u);
+  assert.match(text, /tab Hợp đồng → mục Giá phòng/u);
+  assert.match(text, /Đã có bảng giá mới thay thế/u);
+  assert.equal(looksLikeCode(text.replace('lanrung-v2-thay-the.md', '').replace('lanrung-v2.csv', '')), false, text);
 
   // Unchanged CSV produces empty replacement list
   assert.deepEqual(buildReplacementList(sampleText, sampleText), []);
