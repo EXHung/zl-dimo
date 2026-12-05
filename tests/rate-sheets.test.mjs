@@ -84,10 +84,18 @@ const sheetInput = mailFileId => ({
 
 test('amounts are read the way Vietnamese rate sheets write them', () => {
   for (const [text, value] of [['1.850.000', 1850000], ['1,850,000 VND', 1850000], ['950k', 950000], ['1tr25', 1250000],
-    ['1,2 triệu', 1200000], ['2.100.000đ', 2100000], ['USD 85', 85]]) {
+    ['1,2 triệu', 1200000], ['2.100.000đ', 2100000], ['USD 85', 85],
+    ['1. 920 .000', 1920000], ['1 . 9 2 0 . 0 0 0', 1920000],
+    ['1 Superior Dbl 3 21m2 5 5 0,000 4 8 0,000 6 4 0,000 5 7 0,000', 550000],
+    ['1 Superior Dbl 3 21m2 5 5 0,000 4 8 0,000 6 4 0,000 5 7 0,000', 480000],
+    ['1 Superior Dbl 3 21m2 5 5 0,000 4 8 0,000 6 4 0,000 5 7 0,000', 640000],
+    ['1 Superior Dbl 3 21m2 5 5 0,000 4 8 0,000 6 4 0,000 5 7 0,000', 570000]]) {
     assert.ok(amountsIn(text).has(value), text);
   }
   assert.equal(amountsIn('Deluxe 1.850.000').has(1580000), false);
+  // Do not merge a guest/room count column into the price next to it.
+  assert.equal(amountsIn('Deluxe 2 1.850.000').has(21850000), false);
+  assert.equal(amountsIn('Deluxe 2 550,000').has(2550000), false);
 });
 
 test('an email Word rate sheet is queued, read, saved row by row with its excerpt, deduplicated and closed', async t => {
@@ -240,7 +248,13 @@ test('only a direct Google Maps place checked against the official site is kept 
   const short = savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: 'https://maps.app.goo.gl/AbCdEf', evidence });
   assert.deepEqual(short.issues, ['maps_short_link']);
   // Matching name, address and province on both: the link is kept with its proof and synced as google_maps_url.
-  const matched = savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: place, evidence });
+  // Another branch at a different address still holds back a hotel with no profile address, but is ruled out once
+  // the partner's contract/profile pins the exact address.
+  const otherBranch = [{ name: 'Khách sạn Sông Xanh', address: '88 Bạch Đằng, Hải Châu, Đà Nẵng' }];
+  const blockedWithoutProfileAddress = savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: place, evidence, candidates: otherBranch });
+  assert.deepEqual([blockedWithoutProfileAddress.status, blockedWithoutProfileAddress.issues], ['needs_review', ['maps_other_branches']]);
+  db.prepare('UPDATE properties SET address=? WHERE id=?').run('12 Võ Nguyên Giáp, Phước Mỹ, Sơn Trà, Đà Nẵng', propertyId);
+  const matched = savePropertyLocation(db, { propertyId, status: 'matched', google_maps_url: place, evidence, candidates: otherBranch });
   assert.deepEqual([matched.status, matched.google_maps_url, matched.issues], ['matched', place, []]);
   const hotel = collectPushData(db, dirs).hotels[0];
   assert.equal(hotel.google_maps_url, place);
@@ -399,6 +413,12 @@ test('contract v2 replies: a rate sheet waits for its hotel, Maps outcomes are k
   const invalid = collectPushData(db, dirs);
   assert.equal(invalid.rateSheets.length, 0);
   assert.equal(invalid.localWarnings.find(item => item.kind === 'rate_sheet').code, 'RATE_SHEET_INVALID');
+
+  // An open-ended table ("Từ 01/01/2027", no end) is not sent through API v2: it stays local and goes to DIMO by CSV v3.
+  db.prepare('UPDATE rate_sheet_lines SET occupancy=NULL, stay_end=NULL').run();
+  const open = collectPushData(db, dirs);
+  assert.equal(open.rateSheets.length, 0);
+  assert.equal(open.localWarnings.find(item => item.kind === 'rate_sheet').code, 'RATE_SHEET_OPEN_PERIOD');
 });
 
 test('a rate sheet attached in an approved Zalo group is saved with its group, message and file as the source', async t => {

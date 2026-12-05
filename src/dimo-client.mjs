@@ -148,8 +148,12 @@ export function createDimoClient({
   return {
     baseUrl: root,
     getMe: options => request('GET', '/me', options),
-    searchHotels: ({ search = '', province = '', page = 1, per_page = 20 } = {}, options) =>
-      request('GET', '/hotels', { ...options, query: { search, province, page, per_page } }),
+    // price_status: comma-separated DIMO statuses; next_year_ready: true/false. Both are optional additive filters.
+    searchHotels: ({ search = '', province = '', page = 1, per_page = 20, price_status = null, next_year_ready = null } = {}, options) =>
+      request('GET', '/hotels', { ...options, query: {
+        search, province, page, per_page, price_status,
+        next_year_ready: typeof next_year_ready === 'boolean' ? String(next_year_ready) : null,
+      } }),
     pushSync: (payload, options) => {
       const size = Buffer.byteLength(JSON.stringify(payload), 'utf8');
       if (size > MAX_PUSH_PAYLOAD_BYTES) {

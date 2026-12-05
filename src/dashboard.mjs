@@ -3,12 +3,12 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { groups, loadAttachment, messageById, messages, changeGroup, setting, setSetting } from './database.mjs';
+import { blobPath, groups, loadAttachment, messageById, messages, changeGroup, setting, setSetting } from './database.mjs';
 import { aiAllowed, archiveExpiredPromotion, bounds, dateSchema, idSchema, promotionHistory, queryPromotions,
   restoreArchivedPromotion, reviewItems, verifyPromotion } from './extraction.mjs';
 import { buildReport, renderReport } from './reporting.mjs';
 import { identifier, systemStatus } from './collector.mjs';
-import { codeStamp, localDate } from './runtime.mjs';
+import { codeStamp, localDate, sha256 } from './runtime.mjs';
 import { latestWeeklyScan, weeklyLocalOffers } from './weekly-local-offers.mjs';
 import { rateDashboard, rateSources, saveRateSourceLink } from './rate-sources.mjs';
 import { enrollScanGroups, manualScanKind, requestManualScan, scanCandidates, scanFailures, scanInProgress, scanStatus } from './manual-scans.mjs';
@@ -30,7 +30,7 @@ import { getProperty, hasTable, listProperties, mergeProperties, propertyMergeSc
 import { listRateSheets, verifyRateSheet } from './rate-sheets.mjs';
 import { confirmPropertyLocation } from './property-maps.mjs';
 import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, rejectPropertyContract } from './property-contracts.mjs';
-import { createDimoClient, DimoApiError } from './dimo-client.mjs';
+import { createDimoClient, DimoApiError, MAX_CONTRACT_BYTES } from './dimo-client.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
 import { createDriveClient, DriveError, driveSignIn, driveTokenProvider } from './gdrive.mjs';
 import { createImageWorker } from './photo-images.mjs';
@@ -38,7 +38,7 @@ import { codexRoomClassifier } from './room-photo-ai.mjs';
 import { editRoomPhotoPlan, photoThumb, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
 import { connectDimo, decideDimoPending, decideDimoPendingBatch, dimoClient, disconnectDimo, fetchDimoPending,
   getDimoConnection, promotionDimoStatuses, pushToDimo, refreshDimoPromotions, resumeDimoRun,
-  retryContractUpload, searchDimoHotels } from './dimo-sync.mjs';
+  listDimoHotelsNeedingPrices, retryContractUpload, searchDimoHotels } from './dimo-sync.mjs';
 import { listOfferPosts, OFFER_SCOPE, offerPost, offerPostAction, offerPublishSetting, publishOfferPosts, refreshOfferPosts,
   refreshOfferPostStatuses, setOfferPublish, setOfferPublishingPaused } from './offer-posts.mjs';
 import { exportHotelsV3Csv, listV3ExportCandidates, makeHotelRef } from './dimo-v3-export.mjs';
@@ -62,6 +62,56 @@ const actionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('restore'), id: idSchema, confirmed: z.literal(true) }),
   z.strictObject({ action: z.enum(['pause','resume','remove']), id: identifier, confirmed: z.literal(true) }),
 ]);
+const sourceFileSchema = z.strictObject({
+  kind: z.enum(['rate_sheet', 'attachment', 'mail_file']),
+  id: idSchema,
+});
+const FILE_TICKET_TTL_MS = 120_000;
+const MAX_FILE_TICKETS = 64;
+const fileViewPattern = /^\/api\/file-view\/([0-9a-f]{64})(?:\/[^/]*)?$/u;
+
+// Inline preview is restricted to verified PDF and raster image magic bytes; everything else downloads as octet-stream.
+function detectSafeInlineMime(bytes) {
+  if (!bytes?.length) return null;
+  if (bytes.subarray(0, 1024).includes(Buffer.from('%PDF-'))) return 'application/pdf';
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) return 'image/png';
+  if (bytes.length >= 3 && bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) return 'image/jpeg';
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (bytes.length >= 6 && (bytes.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+    bytes.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif';
+  return null;
+}
+
+function readSourceFile(db, dirs, { kind, id }) {
+  if (kind === 'mail_file') {
+    const file = readSupplierMailFile(db, dirs, id);
+    return { name: file.name || ('tep-' + id), bytes: file.data };
+  }
+  let row = null;
+  if (kind === 'rate_sheet') {
+    if (!hasTable(db, 'rate_sheets')) throw new Error('FILE_NOT_FOUND');
+    row = db.prepare('SELECT file_name AS name, file_bytes AS bytes, file_sha256 AS sha256 FROM rate_sheets WHERE id=?').get(id);
+  } else {
+    row = db.prepare(`SELECT a.name, a.bytes, a.sha256 FROM attachments a
+      JOIN messages m ON m.id=a.message_id JOIN groups g ON g.id=m.group_id
+      WHERE a.id=? AND a.download_status='stored' AND g.state!='removed'`).get(id);
+  }
+  if (!row || !/^[0-9a-f]{64}$/u.test(row.sha256 ?? '') || !Number.isInteger(row.bytes) || row.bytes < 1 || row.bytes > MAX_CONTRACT_BYTES) {
+    throw new Error('FILE_NOT_FOUND');
+  }
+  const target = blobPath(dirs, row.sha256);
+  if (!existsSync(target)) throw new Error('FILE_NOT_FOUND');
+  const bytes = readFileSync(target);
+  if (bytes.length !== row.bytes || sha256(bytes) !== row.sha256) throw new Error('FILE_INTEGRITY_ERROR');
+  return { name: row.name || ('tep-' + id), bytes };
+}
+
+function encodeContentDisposition(disposition, filename) {
+  const safe = String(filename || 'file').replace(/[\x00-\x1f\x7f\\/]+/gu, '_').slice(0, 180) || 'file';
+  const encoded = encodeURIComponent(safe).replace(/['()*]/gu, char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
+  return `${disposition}; filename*=UTF-8''${encoded}`;
+}
 
 // Product tour progress lives in SQLite: the dashboard listens on a new port each launch, so browser storage
 // (scoped to that origin) would forget it. Keys are the tour ids defined in frontend/tours.mjs.
@@ -298,6 +348,18 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   };
   const token = randomBytes(32).toString('hex');
   const tokenBytes = Buffer.from(token);
+  let priceLabelsWarned = false;
+  const fileTickets = new Map();
+  const pruneFileTickets = (nowMs = Date.now()) => {
+    for (const [key, entry] of fileTickets) {
+      if (nowMs > entry.expiresAt) fileTickets.delete(key);
+    }
+    while (fileTickets.size >= MAX_FILE_TICKETS) {
+      const oldest = fileTickets.keys().next().value;
+      if (oldest === undefined) break;
+      fileTickets.delete(oldest);
+    }
+  };
   let origin;
   const server = createServer(async (request, response) => {
     const send = (status, value, type = 'application/json; charset=utf-8') => {
@@ -315,6 +377,33 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       if (url.origin !== origin) return fail(403, 'FORBIDDEN');
       const file = request.method === 'GET' && resource(url.pathname);
       if (file) return send(200, readFileSync(file[0]), file[1]);
+      // Short-lived, single-file view URL minted by POST /api/source-file/ticket so PDFs and images open directly
+      // in a new browser tab without ever placing the dashboard session token in a URL.
+      const fileViewMatch = (request.method === 'GET' || request.method === 'HEAD') ? fileViewPattern.exec(url.pathname) : null;
+      if (fileViewMatch) {
+        const entry = fileTickets.get(fileViewMatch[1]);
+        if (!entry || Date.now() > entry.expiresAt) {
+          fileTickets.delete(fileViewMatch[1]);
+          return fail(404, 'FILE_TICKET_EXPIRED');
+        }
+        const loaded = readSourceFile(db, dirs, entry);
+        const inlineMime = detectSafeInlineMime(loaded.bytes);
+        const csp = inlineMime === 'application/pdf'
+          ? "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+          : inlineMime
+            ? "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+            : "default-src 'none'; sandbox";
+        response.writeHead(200, {
+          'Content-Type': inlineMime ?? 'application/octet-stream',
+          'Content-Disposition': encodeContentDisposition(inlineMime ? 'inline' : 'attachment', loaded.name),
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'Content-Security-Policy': csp,
+        });
+        response.end(request.method === 'HEAD' ? undefined : loaded.bytes);
+        return;
+      }
       const received = Buffer.from(request.headers['x-dimo-session'] ?? '');
       if (received.length !== tokenBytes.length || !timingSafeEqual(received, tokenBytes) ||
         (request.headers.origin && request.headers.origin !== origin)) return fail(403, 'FORBIDDEN');
@@ -352,6 +441,22 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         response.setHeader('Content-Disposition',"attachment; filename*=UTF-8''"+encodeURIComponent(file.name).replace(/['()*]/gu,char=>
           '%'+char.charCodeAt(0).toString(16).toUpperCase()));
         return send(200,file.data,'application/octet-stream');
+      }
+      if (request.method === 'POST' && url.pathname === '/api/source-file/ticket') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = sourceFileSchema.parse(await body(request, 2048));
+        const loaded = readSourceFile(db, dirs, input);
+        const inlineMime = detectSafeInlineMime(loaded.bytes);
+        const nowMs = Date.now();
+        pruneFileTickets(nowMs);
+        const ticketKey = randomBytes(32).toString('hex');
+        fileTickets.set(ticketKey, { kind: input.kind, id: input.id, expiresAt: nowMs + FILE_TICKET_TTL_MS });
+        const safeName = loaded.name.replace(/[\x00-\x1f\x7f\\/]+/gu, '_').slice(0, 180) || 'file';
+        return send(200, JSON.stringify({
+          url: '/api/file-view/' + ticketKey + '/' + encodeURIComponent(safeName),
+          inline: Boolean(inlineMime),
+          name: loaded.name,
+        }));
       }
       if (request.method === 'GET' && url.pathname === '/api/data') {
         const view = url.searchParams.get('view');
@@ -635,6 +740,15 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         const page = z.coerce.number().int().min(1).max(1000).parse(url.searchParams.get('page') ?? 1);
         return send(200, JSON.stringify(await searchDimoHotels(db, secretStore, { search, province, page, per_page: 20 }, { clientFactory: dimoClientFactory })));
       }
+      if (request.method === 'GET' && url.pathname === '/api/dimo/price-labels') {
+        const province = z.string().max(120).parse(url.searchParams.get('province') ?? '');
+        const labels = await listDimoHotelsNeedingPrices(db, secretStore, { province }, { clientFactory: dimoClientFactory });
+        if (labels.supported === false && !priceLabelsWarned) {
+          priceLabelsWarned = true;
+          console.warn('[dimo] ' + labels.message + ' GET /hotels chưa trả price_status; tắt danh sách cần tìm giá.');
+        }
+        return send(200, JSON.stringify(labels));
+      }
       if (request.method === 'POST' && url.pathname === '/api/dimo/refresh') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
         z.strictObject({ confirmed: z.literal(true) }).parse(await body(request));
@@ -846,6 +960,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   return {
     url: origin + '/#session=' + token,
     close: () => new Promise((resolve, reject) => {
+      fileTickets.clear();
       driveAbort.abort();
       clearInterval(offerTimer);
       clearTimeout(offerFirst);

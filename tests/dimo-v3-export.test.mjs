@@ -10,8 +10,8 @@ import { openStore } from '../src/database.mjs';
 import { skipAutoTours } from './tour-helper.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
-import { claimMailFiles, readMailFile, saveRateSheet } from '../src/rate-sheets.mjs';
-import { propertyRef } from '../src/properties.mjs';
+import { claimMailFiles, listRateSheets, readMailFile, saveRateSheet, setMailAi } from '../src/rate-sheets.mjs';
+import { ensureProperty, propertyRef } from '../src/properties.mjs';
 import { paths, project } from '../src/runtime.mjs';
 import {
   HEADER, SCHEMA_VERSION, VENDOR_SPEC_SHA256, checkZlDimoWarnings, dumpsPayload, parseCsvText, parseRows,
@@ -1282,4 +1282,166 @@ test('buildReplacementList detects versioned ROOM_RATE, CHARGE, and POLICY repla
   // Unchanged CSV produces empty replacement list
   assert.deepEqual(buildReplacementList(sampleText, sampleText), []);
   assert.equal(formatReplacementsMarkdown([]), null);
+});
+
+test('v3 export and dashboard markup distinguish ROH/group (GIT) rates from travel agent (FIT) rates', async t => {
+  const { hotelRatesMarkup } = await import('../frontend/dimo-ui.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'dimo-v3-roh-'));
+  const dirs = paths('mock', root);
+  const db = openStore(dirs);
+  t.after(() => {
+    try { db.close(); } finally { rmSync(root, { recursive: true, force: true, maxRetries: 4 }); }
+  });
+
+  const prop = ensureProperty(db, { name: 'Khu nghỉ dưỡng Kênh Gà Mẫu', province_city: 'Ninh Bình' });
+  const ref = propertyRef(prop.property_key);
+  db.prepare(`INSERT INTO dimo_item_results(kind,ref,external_id,dimo_id,result,updated_at)
+    VALUES('hotel',?,?,?,'CREATED',?)`).run(ref, ref, '777', new Date().toISOString());
+
+  setMailAi(db, true);
+  const rawDoc = wordFile([
+    'KHU NGHỈ DƯỠNG KÊNH GÀ MẪU - HỢP ĐỒNG LỮ HÀNH 2027',
+    'Áp dụng 01/01/2027 - 31/12/2027. Đơn vị: VNĐ, giá phòng/đêm.',
+  ], [
+    ['Hạng phòng', 'Giá'],
+    ['Deluxe', '2.200.000'],
+    ['ROH (from 10 rooms)', '1.800.000'],
+  ]);
+  importDocx(db, dirs, root, {
+    key: 'mail-roh-1',
+    name: 'MNW-CONTRACT-2027.docx',
+    bytes: rawDoc,
+    body: 'Khu nghỉ dưỡng Kênh Gà Mẫu gửi hợp đồng lữ hành 2027.',
+  });
+  const [f1] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f1.mail_file_id);
+  const saved = saveRateSheet(db, {
+    source: { mailFileId: f1.mail_file_id },
+    property: { name: 'Khu nghỉ dưỡng Kênh Gà Mẫu', province_city: 'Ninh Bình' },
+    rate_type: 'CONTRACT',
+    title: 'Hợp đồng lữ hành 2027',
+    currency: 'VND',
+    stay_start: '2027-01-01',
+    stay_end: '2027-12-31',
+    conditions: {
+      other: 'Hợp đồng lữ hành 2027 tách riêng giá phòng khách lẻ (FIT <08 phòng; đặt đoàn báo giá riêng) và cột giá đoàn ROH (>=10 phòng).',
+    },
+    sheet_excerpts: ['Áp dụng 01/01/2027 - 31/12/2027. Đơn vị: VNĐ, giá phòng/đêm.'],
+    lines: [
+      {
+        room: 'Deluxe', price: 2200000, currency: 'VND', unit: 'phòng/đêm',
+        stay_start: '2027-01-01', stay_end: '2027-12-31',
+        conditions: { other: 'Giá hợp đồng lữ hành theo hạng phòng (FIT <08 phòng).' },
+        excerpt: 'Deluxe | 2.200.000',
+      },
+      {
+        room: 'ROH (Superior/Deluxe >=10 phòng)', price: 1800000, currency: 'VND', unit: 'phòng/đêm',
+        stay_start: '2027-01-01', stay_end: '2027-12-31',
+        conditions: { other: 'ROH — Giá đoàn tập thể (GIT) từ 10 phòng trở lên.' },
+        excerpt: 'ROH (from 10 rooms) | 1.800.000',
+      },
+    ],
+  });
+
+  const exp = exportHotelsV3Csv(db, { propertyIds: [prop.id] });
+  assert.equal(exp.ok, true);
+  const parsed = validateForZlDimoExport(exp.csv);
+  assert.equal(parsed.canExport, true);
+  const fitRate = parsed.records.find(r => r.record_type === 'ROOM_RATE' && r.payload.amount === '2200000');
+  const rohRate = parsed.records.find(r => r.record_type === 'ROOM_RATE' && r.payload.amount === '1800000');
+  assert.equal(fitRate.payload.booking_segment, 'FIT');
+  assert.equal(fitRate.payload.segment_rule, 'Khách lẻ (FIT) dưới 8 phòng');
+  assert.equal(rohRate.payload.booking_segment, 'GIT');
+  assert.equal(rohRate.payload.segment_rule, 'ROH đoàn từ 10 phòng trở lên');
+
+  // Verify dashboard markup visibly distinguishes mixed sheet, ROH line, and pure group-only sheet
+  const [sheet] = listRateSheets(db, { propertyId: prop.id });
+  const html = hotelRatesMarkup({ id: prop.id, rateSheets: [sheet] });
+  assert.match(html, /Giá lữ hành \+ 1 dòng ROH\/đoàn/u);
+  assert.match(html, /ROH · Đoàn tập thể/u);
+
+  const groupOnlyHtml = hotelRatesMarkup({
+    id: prop.id,
+    rateSheets: [{
+      ...sheet,
+      id: saved.id + 1,
+      title: 'Gói khu tập thể đại lý 2027',
+      file_name: 'MNW COMBO TẬP THỂ 2027.pdf',
+      conditions: { other: 'File giá ĐOÀN TẬP THỂ (GIT).' },
+      lines: [sheet.lines[1]],
+    }],
+  });
+  assert.match(groupOnlyHtml, /File giá ROH · Đoàn tập thể \(GIT\)/u);
+});
+
+test('open-ended "Từ 01/01/2027 · CN-T6" is written as END_UNSPECIFIED with an empty end_date, verbatim raw_text and WEEKDAY SUN–FRI', async t => {
+  const { root, dirs, db } = makeStore(t);
+  const bytes = wordFile([
+    'BẢNG GIÁ TA 2027 - KHÁCH SẠN SÓNG XANH (NỘI ĐỊA)',
+    'Áp dụng từ ngày 01/01/2027 trở đi.',
+    'Đơn vị tính: VNĐ, giá phòng/đêm, đã bao gồm ăn sáng, VAT và phí phục vụ.',
+  ], [
+    ['Hạng phòng', 'Ngày', 'Giá'],
+    ['Superior', 'CN-T6', '1.200.000'],
+    ['Superior', 'T7', '1.500.000'],
+  ]);
+  importDocx(db, dirs, root, { key: 'm-open', name: 'BangGia-SongXanh-2027.docx', bytes, body: 'Khách sạn Sóng Xanh' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+  const saved = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id },
+    property: { name: 'Khách sạn Sóng Xanh', province_city: 'Nha Trang' },
+    rate_type: 'TA', title: 'Bảng giá TA 2027 nội địa', currency: 'VND',
+    stay_start: '2027-01-01',
+    sheet_excerpts: ['Áp dụng từ ngày 01/01/2027 trở đi.', 'Đơn vị tính: VNĐ, giá phòng/đêm, đã bao gồm ăn sáng, VAT và phí phục vụ.'],
+    conditions: { inclusions: 'Đã bao gồm ăn sáng', taxes_fees: 'Đã bao gồm VAT và phí phục vụ' },
+    lines: [
+      { room: 'Superior', guests: 2, meal_plan: 'BB', price: 1200000, unit: 'phòng/đêm', stay_start: '2027-01-01', day_type: 'weekday', days: 'CN-T6', excerpt: 'Superior | CN-T6 | 1.200.000' },
+      { room: 'Superior', guests: 2, meal_plan: 'BB', price: 1500000, unit: 'phòng/đêm', stay_start: '2027-01-01', day_type: 'weekend', days: 'T7', excerpt: 'Superior | T7 | 1.500.000' },
+    ],
+  }, { engine: 'codex' });
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(saved.property_id);
+  linkHotel(db, prop.property_key, 'h_song_xanh');
+
+  const result = exportHotelV3Csv(db, saved.property_id);
+  assert.equal(result.ok, true, JSON.stringify(result.validation.issues));
+  assert.equal(result.validation.warnings.length, 0);
+  const records = validateCsvText(result.csv).records;
+  const periods = records.filter(r => r.record_type === 'PERIOD');
+  assert.ok(periods.length >= 1);
+  for (const period of periods) {
+    assert.equal(period.payload.date_status, 'END_UNSPECIFIED');
+    assert.equal(period.payload.start_date, '2027-01-01');
+    assert.equal(period.payload.end_date ?? null, null, 'never invents an end date');
+    assert.equal(period.payload.raw_text, 'Áp dụng từ ngày 01/01/2027 trở đi', 'raw_text is the source wording');
+  }
+  assert.doesNotMatch(result.csv, /2027-12-31|31\/12\/2027/u);
+  const rates = records.filter(r => r.record_type === 'ROOM_RATE');
+  assert.equal(rates.length, 2);
+  assert.ok(rates.every(r => r.payload.effective_state === 'CANDIDATE'), 'open period does not block rates: ' + JSON.stringify(rates.map(r => r.payload.blocked_reason)));
+  const weekday = rates.find(r => r.payload.amount === '1200000');
+  assert.equal(weekday.payload.day_applicability, 'WEEKDAY');
+  assert.equal(weekday.payload.days_of_week, 'SUN,MON,TUE,WED,THU,FRI');
+  const periodIds = new Set(periods.map(p => p.record_id));
+  assert.ok(!records.some(r => r.record_type === 'REVIEW_ITEM' && r.payload.related_records.some(id => periodIds.has(id))),
+    'no "missing date" review item for an open period');
+});
+
+test('zl-dimo guard flags an END_UNSPECIFIED period that carries an end_date or lacks its start_date', () => {
+  const sample = readFileSync(SAMPLE_CSV, 'utf8');
+  const rows = parseCsvText(sample);
+  const index = rows.findIndex((row, i) => i > 0 && row[1] === 'PERIOD');
+  assert.ok(index > 0, 'sample has a PERIOD row');
+  const guard = mutate => {
+    const copy = rows.map(row => [...row]);
+    const payload = JSON.parse(copy[index][5]);
+    mutate(payload);
+    copy[index][5] = dumpsPayload(payload);
+    const parsed = validateCsvText(serializeCsvRows(copy));
+    return checkZlDimoWarnings(parsed.records).filter(w => w.code === 'PERIOD_DATES_DO_NOT_MATCH_STATUS');
+  };
+  assert.equal(guard(p => { p.date_status = 'END_UNSPECIFIED'; p.start_date = '2027-01-01'; p.end_date = null; p.raw_text = 'Từ 01/01/2027'; }).length, 0);
+  assert.equal(guard(p => { p.date_status = 'END_UNSPECIFIED'; p.start_date = '2027-01-01'; p.end_date = '2027-12-31'; }).length, 1);
+  assert.equal(guard(p => { p.date_status = 'END_UNSPECIFIED'; p.start_date = null; p.end_date = null; }).length, 1);
+  assert.equal(guard(p => { p.date_status = 'START_UNSPECIFIED'; p.start_date = null; p.end_date = '2027-04-30'; }).length, 0);
 });

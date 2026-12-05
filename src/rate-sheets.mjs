@@ -210,21 +210,40 @@ export function completeMailFile(db, input, { engine = null } = {}) {
 
 const flat = text => String(text ?? '').normalize('NFC').replace(/\s+/gu, ' ').trim().toLowerCase();
 
-// Every amount a quote can mean: 1.250.000, 1,250,000, 1250000, 1.250k, 1250K, 1tr2, 1,2 triệu, 1.2tr.
+// Collapse PDF glyph-kerning spaces inside formatted numbers (e.g. "1. 920 .000", "5 5 0,000")
+// without merging a separate count column like "2 1.850.000" or "2 550,000".
+function normalizeSpacedNumbers(source) {
+  let out = source;
+  for (let i = 0; i < 3; i++) {
+    out = out.replace(/([.,])[ \t]*(\d)[ \t]*(\d)[ \t]*(\d)(?!\d)/gu, '$1$2$3$4');
+  }
+  out = out.replace(/(\d)[ \t]+([.,])(?=\d{3}(?!\d))/gu, '$1$2');
+  out = out.replace(/(?<!\d)(\d[ \t]+\d[ \t]+\d)([.,]\d{3}(?:[.,]\d{3})*)(?!\d)/gu,
+    (_, head, tail) => head.replace(/[ \t]+/gu, '') + tail);
+  out = out.replace(/(?<!\d)(\d[ \t]+\d)([.,]\d{3})(?![.,\d])/gu,
+    (_, head, tail) => head.replace(/[ \t]+/gu, '') + tail);
+  return out;
+}
+
+// Every amount a quote can mean: 1.250.000, 1,250,000, 1250000, 1. 920 .000, 5 5 0,000, 1.250k, 1250K, 1tr2, 1,2 triệu, 1.2tr.
 export function amountsIn(text) {
   const values = new Set();
-  const source = fold(String(text ?? '')).replace(/ /gu, ' ');
-  for (const match of source.matchAll(/(\d+)\s*tr\s*(\d{1,3})(?![\d.,])/gu)) {
-    values.add(Number(match[1]) * 1_000_000 + Number(match[2].padEnd(3, '0')) * 1000);
-  }
-  for (const match of source.matchAll(/(\d[\d.,]*\d|\d)(\s*(?:k|nghin|ngan|tr|trieu|m)\b)?/gu)) {
-    const raw = match[1];
-    const suffix = (match[2] ?? '').trim();
-    const digits = Number(raw.replace(/[.,]/gu, ''));
-    const decimal = Number(raw.replace(/[.,](?=\d{1,2}$)/u, '.').replace(/[.,](?=\d{3}(?:\D|$))/gu, ''));
-    const factor = ['k', 'nghin', 'ngan'].includes(suffix) ? 1000 : ['tr', 'trieu', 'm'].includes(suffix) ? 1_000_000 : 1;
-    for (const value of [digits, decimal, Number(raw.replace(',', '.'))]) {
-      if (Number.isFinite(value)) values.add(Math.round(value * factor));
+  const base = fold(String(text ?? '')).replace(/ /gu, ' ');
+  const normalized = normalizeSpacedNumbers(base);
+  const sources = normalized === base ? [base] : [base, normalized];
+  for (const source of sources) {
+    for (const match of source.matchAll(/(\d+)\s*tr\s*(\d{1,3})(?![\d.,])/gu)) {
+      values.add(Number(match[1]) * 1_000_000 + Number(match[2].padEnd(3, '0')) * 1000);
+    }
+    for (const match of source.matchAll(/(\d[\d.,]*\d|\d)(\s*(?:k|nghin|ngan|tr|trieu|m)\b)?/gu)) {
+      const raw = match[1];
+      const suffix = (match[2] ?? '').trim();
+      const digits = Number(raw.replace(/[.,]/gu, ''));
+      const decimal = Number(raw.replace(/[.,](?=\d{1,2}$)/u, '.').replace(/[.,](?=\d{3}(?:\D|$))/gu, ''));
+      const factor = ['k', 'nghin', 'ngan'].includes(suffix) ? 1000 : ['tr', 'trieu', 'm'].includes(suffix) ? 1_000_000 : 1;
+      for (const value of [digits, decimal, Number(raw.replace(',', '.'))]) {
+        if (Number.isFinite(value)) values.add(Math.round(value * factor));
+      }
     }
   }
   return values;
@@ -328,7 +347,8 @@ export function checkRateSheet(db, input, { vision = true } = {}) {
     if (unit) issues.push(unit);
     const stayStart = line.stay_start ?? value.stay_start ?? null;
     const stayEnd = line.stay_end ?? value.stay_end ?? null;
-    if (!stayStart || !stayEnd) issues.push('stay_period_missing');
+    // "Từ 01/01/2027" with no end is a usable price from its start date (DIMO's open period); only a missing start is a gap.
+    if (!stayStart) issues.push('stay_period_missing');
     for (const day of [stayStart, stayEnd, line.booking_start ?? value.booking_start, line.booking_end ?? value.booking_end]) {
       if (day && !mentionsDate(source.text, day) && !mentionsDate(source.context, day)) { issues.push('date_not_in_source'); break; }
     }

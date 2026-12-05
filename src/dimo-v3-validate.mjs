@@ -654,6 +654,24 @@ export function checkZlDimoWarnings(records) {
     }
     pool.set(r.record_id, r);
   }
+  // zl-dimo never invents a date the source does not give (stricter than the shared v3 schema, which only checks EXACT).
+  for (const r of records) {
+    if (r.record_type !== 'PERIOD') continue;
+    const p = r.payload ?? {};
+    const bad = p.date_status === 'END_UNSPECIFIED' ? !(p.start_date && !p.end_date)
+      : p.date_status === 'START_UNSPECIFIED' ? !(!p.start_date && p.end_date)
+        : (p.date_status === 'TBA' || p.date_status === 'CONFLICT') ? Boolean(p.start_date || p.end_date) : false;
+    if (!bad) continue;
+    warnings.push({
+      code: 'PERIOD_DATES_DO_NOT_MATCH_STATUS',
+      row_number: r.row_number,
+      record_id: r.record_id,
+      message: `${p.date_status} period '${r.record_id}' has dates that do not match its date_status`,
+      message_vi: p.date_status === 'END_UNSPECIFIED'
+        ? `Kỳ mở (${r.record_id}) phải có ngày bắt đầu và để trống ngày kết thúc. Không tự điền ngày nguồn không ghi.`
+        : `Kỳ ${r.record_id} (${p.date_status}) có ngày không khớp trạng thái ngày. Không tự điền ngày nguồn không ghi.`,
+    });
+  }
   for (const r of records) {
     if (r.record_type !== 'REVIEW_ITEM' || r.payload?.severity !== 'BLOCKER') continue;
     const pool = byHotel.get(r.hotel_ref);

@@ -5,6 +5,7 @@ import { createDimoClient, DEFAULT_DIMO_BASE_URL, DimoApiError, MAX_CONTRACT_BYT
 import { parseDimoApiKey } from './dimo-secret.mjs';
 import { backfillProperties, hasColumn, hasTable, propertyRef } from './properties.mjs';
 import { contractRef, validateContractFile } from './property-contracts.mjs';
+import { listHotelsNeedingNewPrices } from './dimo-price-labels.mjs';
 import { mapsForSync, placeUrlIssue } from './property-maps.mjs';
 import { rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
 import { json, now, parse } from './runtime.mjs';
@@ -540,6 +541,12 @@ export function collectPushData(db, dirs) {
           : { channel: 'zalo', group: src.group_name?.slice(0, 200), message_key: src.source_key?.slice(0, 200),
             at: (src.sent_at ?? src.collected_at)?.slice(0, 40), file_sha256: row.file_sha256 })),
       });
+      // API v2 needs both stay dates on every line; an open-ended table ("Từ 01/01/2027") goes to DIMO through CSV v3.
+      if (lines.some(line => line.stay_from && !line.stay_to)) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_OPEN_PERIOD',
+          message: 'Bảng giá ' + row.property + ' (' + row.file_name + ') có giá mở chưa ghi ngày kết thúc: giữ ở kho cục bộ, gửi DIMO qua CSV v3.' });
+        continue;
+      }
       const valid = rateSheetSchema.safeParse(sheet);
       if (!valid.success) {
         const issue = valid.error.issues[0];
@@ -977,6 +984,15 @@ export async function searchDimoHotels(db, secretStore, { search = '', province 
 } = {}) {
   const client = await dimoClient(db, secretStore, { clientFactory });
   return client.searchHotels({ search, province, page, per_page }, { signal });
+}
+
+// Hotels whose prices DIMO labels as missing next year or running out, minus those with new prices awaiting approval.
+export async function listDimoHotelsNeedingPrices(db, secretStore, { province = '' } = {}, {
+  clientFactory = createDimoClient,
+  signal = undefined,
+} = {}) {
+  const client = await dimoClient(db, secretStore, { clientFactory });
+  return listHotelsNeedingNewPrices(client, { db, province, signal });
 }
 
 export async function decideDimoPending(db, dirs, secretStore, pendingId, payload, {

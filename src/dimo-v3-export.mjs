@@ -156,14 +156,36 @@ function detectTaxAndService(...texts) {
   return { tax_status: tax, service_charge_status: service };
 }
 
+const EXCLUDED_SEGMENT_CLAUSE_RE = /(?:dat\s+doan|khach\s+doan|doan\s+tu|group|mice|booking\s*\/?\s*group)[^.;\n]{0,120}(?:bao\s+gia\s+rieng|lien\s+he|theo\s+yeu\s+cau|on\s+request|quoted\s+with\s+different|khong\s+ap\s+dung)/gu;
+
 function detectBookingSegment(...texts) {
-  const joined = fold(texts.filter(Boolean).join(' '));
-  const hasFit = /\b(?:fit|khach\s+le)\b/u.test(joined);
-  const hasGit = /\b(?:git|khach\s+doan|doan\s+khach)\b/u.test(joined);
+  const joined = fold(texts.filter(Boolean).join(' ; ')).replace(EXCLUDED_SEGMENT_CLAUSE_RE, ' ');
+  const hasFit = /\b(?:fit|khach\s+le|dat\s+phong\s+le)\b/u.test(joined);
+  const hasGit = /\b(?:git|roh|run\s+of\s+house|khach\s+doan|doan\s+khach|gia\s+doan|doan\s+tap\s+the|khu\s+tap\s+the|group\s+rate)\b/u.test(joined);
   if (hasFit && hasGit) return 'ALL';
   if (hasFit) return 'FIT';
   if (hasGit) return 'GIT';
   return 'UNSPECIFIED';
+}
+
+function detectSegmentRule(segment, ...texts) {
+  if (segment !== 'FIT' && segment !== 'GIT') return null;
+  const folded = fold(texts.filter(Boolean).join(' ; ')).replace(EXCLUDED_SEGMENT_CLAUSE_RE, ' ');
+  if (segment === 'GIT') {
+    const isRoh = /\b(?:roh|run\s+of\s+house)\b/u.test(folded);
+    const minRooms = /(?:tu\s+|>=?\s*|from\s+)(\d+)\s*(?:phong|rn|rooms?)/u.exec(folded);
+    if (minRooms) return (isRoh ? 'ROH đoàn từ ' : 'Khách đoàn (GIT) từ ') + Number(minRooms[1]) + ' phòng trở lên';
+    const rangeRooms = /(\d+)\s*(?:[-–]|den|to)\s*(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+    if (rangeRooms) return (isRoh ? 'ROH đoàn ' : 'Khách đoàn (GIT) ') + Number(rangeRooms[1]) + '–' + Number(rangeRooms[2]) + ' phòng';
+    const overRooms = /(?:tren|over)\s+(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+    if (overRooms) return (isRoh ? 'ROH đoàn trên ' : 'Khách đoàn (GIT) trên ') + Number(overRooms[1]) + ' phòng';
+    return isRoh ? 'ROH (đoàn tập thể)' : null;
+  }
+  const rangeFit = /(?:fit|khach\s+le)[^.;\n]{0,40}?(?:tu\s+|from\s+)?(\d+)\s*(?:[-–]|den|to)\s*(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+  if (rangeFit) return 'Khách lẻ (FIT) ' + Number(rangeFit[1]) + '–' + Number(rangeFit[2]) + ' phòng';
+  const underFit = /(?:fit|khach\s+le)[^.;\n]{0,40}?(?:<\s*|duoi\s+|under\s+)(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+  if (underFit) return 'Khách lẻ (FIT) dưới ' + Number(underFit[1]) + ' phòng';
+  return null;
 }
 
 function detectHolidayRule(dayType, ...texts) {
@@ -433,7 +455,24 @@ function formatDateVi(iso) {
   return `${d}/${m}/${y}`;
 }
 
-function periodDates(start, end) {
+// The source's own wording of an open-ended start ("Từ 01/01/2027", "Áp dụng từ ngày 1/1/2027 trở đi"), copied verbatim.
+// Only a phrase whose date is the same day as start is taken; otherwise the plain "Từ dd/mm/yyyy" form is written.
+const OPEN_START_RE = /(?:(?:áp dụng|ap dung|applicable|valid)\s+)?(?:kể từ|ke tu|từ|tu|from|since)\s+(?:ngày\s+|ngay\s+)?(\d{1,2})\s*[\/.-]\s*(\d{1,2})\s*[\/.-]\s*(\d{4})(?:\s+(?:trở đi|tro di|onwards?))?/giu;
+export function openStartRawText(start, ...texts) {
+  if (typeof start !== 'string' || !DATE_RE.test(start)) return null;
+  for (const value of texts) {
+    if (!value) continue;
+    for (const match of String(value).matchAll(OPEN_START_RE)) {
+      const iso = `${match[3]}-${match[2].padStart(2, '0')}-${match[1].padStart(2, '0')}`;
+      if (iso === start) return match[0].trim().replace(/\s+/gu, ' ').slice(0, 200);
+    }
+  }
+  return null;
+}
+
+// Never invents a date the source does not give: an open-ended period keeps end_date null (DIMO reads it as
+// "from start_date onwards"), and a period without a start stays START_UNSPECIFIED.
+function periodDates(start, end, sourceTexts = []) {
   const sOk = typeof start === 'string' && DATE_RE.test(start);
   const eOk = typeof end === 'string' && DATE_RE.test(end);
   if (sOk && eOk) {
@@ -457,7 +496,14 @@ function periodDates(start, end) {
     };
   }
   if (sOk) {
-    return { start_date: start, end_date: null, date_status: 'END_UNSPECIFIED', raw_text: `Từ ${formatDateVi(start)}`, note: 'Nguồn chưa ghi ngày kết thúc.', conflict: false };
+    return {
+      start_date: start,
+      end_date: null,
+      date_status: 'END_UNSPECIFIED',
+      raw_text: openStartRawText(start, ...sourceTexts) ?? `Từ ${formatDateVi(start)}`,
+      note: 'Nguồn chỉ ghi ngày bắt đầu; giá áp dụng từ ngày này trở đi.',
+      conflict: false,
+    };
   }
   if (eOk) {
     return { start_date: null, end_date: end, date_status: 'START_UNSPECIFIED', raw_text: `Đến ${formatDateVi(end)}`, note: 'Nguồn chưa ghi ngày bắt đầu.', conflict: false };
@@ -681,8 +727,8 @@ function buildHotelRecords(db, property, options = {}) {
   const periodEntries = new Map();
   const conflictedPeriodGroups = new Map();
   const reviewDrafts = [];
-  const ensurePeriod = ({ kind, start, end, label, sourceRef, pageRef, excerpt }) => {
-    const pd = periodDates(start, end);
+  const ensurePeriod = ({ kind, start, end, label, sourceRef, pageRef, excerpt, sourceTexts = [] }) => {
+    const pd = periodDates(start, end, [label, excerpt, ...sourceTexts]);
     const kindPrefix = kind === 'BOOKING_WINDOW' ? 'BOOK'
       : kind === 'HOLIDAY' ? 'HOL'
       : kind === 'PROMOTION_STAY' ? 'PROMO'
@@ -727,7 +773,8 @@ function buildHotelRecords(db, property, options = {}) {
         source_ref: sourceRef,
         page_ref: pageRef,
       });
-    } else if (pd.date_status !== 'EXACT') {
+    } else if (pd.date_status !== 'EXACT' && pd.date_status !== 'END_UNSPECIFIED') {
+      // An open-ended period ("Từ 01/01/2027") is a usable price from its start date: no review item for it.
       reviewDrafts.push({
         kind: 'MISSING',
         severity: 'WARNING',
@@ -952,6 +999,7 @@ function buildHotelRecords(db, property, options = {}) {
       sourceRef: sourceEntry.recordId,
       pageRef: 'p1',
       excerpt: sheet.evidence?.[0] ?? sheet.title ?? sheet.file_name,
+      sourceTexts: [sheet.title, ...(sheet.evidence ?? [])],
     });
 
     extractChargesAndPoliciesFromConditions({
@@ -1035,6 +1083,7 @@ function buildHotelRecords(db, property, options = {}) {
         sourceRef: sourceEntry.recordId,
         pageRef,
         excerpt: line.excerpt,
+        sourceTexts: [line.days, sheet.title, ...(sheet.evidence ?? [])],
       });
 
       const lineBookStart = line.booking_start ?? sheet.booking_start ?? null;
@@ -1090,9 +1139,14 @@ function buildHotelRecords(db, property, options = {}) {
       }
 
       const lineTax = detectTaxAndService(line.conditions?.taxes_fees, sheet.conditions?.taxes_fees, evidenceText);
-      const lineSegment = detectBookingSegment(line.conditions?.other, sheet.title, evidenceText) !== 'UNSPECIFIED'
-        ? detectBookingSegment(line.conditions?.other, sheet.title, evidenceText)
-        : sheetSegment;
+      const ownLineSegment = detectBookingSegment(line.room, line.occupancy, line.season, line.conditions?.other);
+      const lineSegment = ownLineSegment !== 'UNSPECIFIED' ? ownLineSegment : sheetSegment;
+      const segmentRule = detectSegmentRule(
+        lineSegment,
+        ...(ownLineSegment !== 'UNSPECIFIED'
+          ? [line.room, line.occupancy, line.season, line.conditions?.other]
+          : [line.conditions?.other, sheet.title, sheet.conditions?.other, evidenceText]),
+      );
       const rateKind = line.day_type === 'holiday' ? 'HOLIDAY_REPLACEMENT' : 'BASE_SEASONAL';
       const holidayRule = detectHolidayRule(line.day_type, line.conditions?.blackout, sheet.conditions?.blackout, evidenceText, line.excerpt);
       const occupancy = Number.isInteger(line.guests) && line.guests > 0
@@ -1132,7 +1186,7 @@ function buildHotelRecords(db, property, options = {}) {
         rate_kind: rateKind,
         market_scope: sourceEntry.payload.market_scope,
         booking_segment: lineSegment,
-        segment_rule: null,
+        segment_rule: segmentRule,
         booking_window_group: bookingWindowGroup,
         day_applicability: dayApplicability,
         days_of_week: daysOfWeek,

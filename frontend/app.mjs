@@ -2,6 +2,7 @@ import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
 import { offerPostsPageMarkup } from './offer-posts-ui.mjs';
 import { albumFieldError, dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, dimoV3HotelsMarkup, dimoV3ResultMarkup,
+  priceLabelsMarkup,
   driveConnectionMarkup, hotelAlbumMarkup, hotelContractsMarkup, hotelMapsMarkup, hotelRatesMarkup, roomPhotoErrors, roomPhotosMarkup } from './dimo-ui.mjs';
 
 const byId = id => document.getElementById(id);
@@ -289,6 +290,9 @@ const notices = {
   MAIL_SOURCE_NOT_AVAILABLE: 'Email này chưa lưu liên kết Gmail gốc.',
   MAIL_FILE_NOT_FOUND: 'Không tìm thấy tệp gốc trong kho DIMO.',
   MAIL_FILE_INTEGRITY_ERROR: 'Tệp gốc trong kho không khớp kiểm tra toàn vẹn.',
+  FILE_NOT_FOUND: 'Không tìm thấy tệp gốc trong kho DIMO.',
+  FILE_INTEGRITY_ERROR: 'Tệp gốc trong kho không khớp kiểm tra toàn vẹn.',
+  FILE_TICKET_EXPIRED: 'Liên kết xem tệp tạm đã hết hạn. Hãy bấm Mở tệp gốc lại.',
   MAIL_FILE_TYPE_MISMATCH: 'Tệp đính kèm không đúng định dạng đã khai báo.',
   MAIL_FILE_SIZE_MISMATCH: 'Kích thước tệp đính kèm không khớp.',
   ATTACHMENT_CARD_NOT_FOUND: 'Không tìm thấy tệp đính kèm trong thư.',
@@ -315,6 +319,7 @@ const notices = {
   DIMO_URL_INVALID: 'Địa chỉ máy chủ DIMO chưa hợp lệ.',
   DIMO_URL_HTTPS_REQUIRED: 'Địa chỉ DIMO phải dùng HTTPS.',
   DIMO_NOT_CONNECTED: 'Chưa kết nối khóa API DIMO trên máy này.',
+  INVALID_PRICE_STATUS: 'DIMO không nhận trạng thái giá đã chọn.',
   GROUP_READ_APPROVAL_REQUIRED: 'Nhóm này chưa được duyệt đọc nên chưa bật tự đăng được.',
   OFFER_POST_NOT_FOUND: 'Không tìm thấy bài ưu đãi này. Hãy làm mới rồi thử lại.',
   OFFER_POST_NOT_STOPPABLE: 'Bài này không còn ở trạng thái dừng được.',
@@ -338,6 +343,7 @@ const displayError = error => error?.dimoMessage || humanNotice(error?.message,
 
 const dimoState = {
   status: null,
+  priceLabels: null,
   lastPush: null,
   pushing: false,
   progress: null,
@@ -1260,7 +1266,9 @@ function ratePage({ sheets, comparisons, sources,mailRates=[],mailPolicies=[] })
       table(['Hạng phòng',...seasons],rows) + (item.policies.length ? '<dl>' + item.policies.map(policy=>
         '<dt><strong>' + escape(policyNames[policy.category]) + '</strong></dt><dd>' + emphasize(policy.detail) + '</dd>').join('') + '</dl>' : '') +
       (item.email ? mailEvidence(item.email) : '<p class="subtle">Tin Zalo #' + item.source.messageId +
-        (item.source.attachmentId ? ' · Ảnh #' + item.source.attachmentId : '') + '</p>') + '</details></article>';
+        (item.source.attachmentId ? ' · Tệp #' + item.source.attachmentId : '') + '</p>' +
+        (item.source.attachmentId ? '<div class="actions"><button type="button" class="button outline" data-file-open data-file-kind="attachment" data-file-id="' +
+          item.source.attachmentId + '">Mở tệp gốc</button></div>' : '')) + '</details></article>';
   }).join('');
   const compared = comparisons.map(item=>{
     const label=item.outcome==='incomparable' ? 'Chưa đủ điều kiện so sánh' : item.outcome==='equal' ? 'Hai giá bằng nhau' :
@@ -1667,6 +1675,10 @@ function pageMarkup(result) {
     }) + '</div>';
     return '<div class="stack">' + dailyNoticePanel(result.notice) +
       panel('Đồng bộ lên DIMO', dimoBody, 'major', 'dimo-sync') +
+      panel('Khách sạn cần tìm giá năm mới', '<div class="panel-body"><div class="actions">' +
+        button('Đọc nhãn hạn giá từ DIMO', 'dimo-price-labels', 'outline', 'id="dimo-price-labels-load"' +
+          (dimoState.priceLabels?.supported === false ? ' disabled' : '')) + '</div>' +
+        '<div id="dimo-price-labels">' + priceLabelsMarkup(dimoState.priceLabels) + '</div></div>', 'cyan', 'dimo-price-labels') +
       '<div id="drive-connection"></div>' +
       panel('Quét Zalo theo yêu cầu',controls,'major','zalo-scan') +
       analysisPanel(result) + visionPanel(result.vision) +
@@ -2291,6 +2303,46 @@ content.addEventListener('click', async event => {
     finally { if (decideBtn.isConnected) decideBtn.disabled = false; }
     return;
   }
+  const fileBtn = event.target.closest('[data-file-open]');
+  if (fileBtn) {
+    const kind = fileBtn.dataset.fileKind;
+    const id = Number(fileBtn.dataset.fileId);
+    const name = fileBtn.dataset.fileName || '';
+    const expectInline = !name || /\.(pdf|png|jpe?g|webp|gif)$/iu.test(name);
+    const popup = expectInline ? window.open('', '_blank') : null;
+    fileBtn.disabled = true;
+    try {
+      const ticket = await (await request('/api/source-file/ticket', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind, id }),
+      })).json();
+      if (ticket.inline) {
+        if (popup && !popup.closed) {
+          popup.opener = null;
+          popup.location.replace(ticket.url);
+        } else {
+          const link = document.createElement('a');
+          link.href = ticket.url;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.click();
+        }
+      } else {
+        if (popup && !popup.closed) popup.close();
+        const link = document.createElement('a');
+        link.href = ticket.url;
+        link.download = ticket.name || name || 'file';
+        link.click();
+        announce('Đã tải tệp ' + (ticket.name || name) + ' để mở đối chiếu.', 'info');
+      }
+    } catch (error) {
+      if (popup && !popup.closed) popup.close();
+      announce(displayError(error), 'error');
+    } finally {
+      if (fileBtn.isConnected) fileBtn.disabled = false;
+    }
+    return;
+  }
   const rateBtn = event.target.closest('[data-rate-action="verify"]');
   if (rateBtn) {
     rateBtn.disabled = true;
@@ -2414,6 +2466,21 @@ content.addEventListener('click', async event => {
       byId('confirm-button').className='button';
       dialog.returnValue='';
       dialog.showModal();
+    }
+    return;
+  }
+  if(action==='dimo-price-labels') {
+    const box=byId('dimo-price-labels');
+    control.disabled=true;
+    if(box) box.innerHTML=priceLabelsMarkup(null,{loading:true});
+    try {
+      dimoState.priceLabels=await (await request('/api/dimo/price-labels')).json();
+      if(box) box.innerHTML=priceLabelsMarkup(dimoState.priceLabels);
+    } catch(error) {
+      if(box) box.innerHTML=priceLabelsMarkup(null,{error:displayError(error)});
+    } finally {
+      // Stays off for this session once DIMO is known not to support labels.
+      if(control.isConnected) control.disabled=dimoState.priceLabels?.supported===false;
     }
     return;
   }
