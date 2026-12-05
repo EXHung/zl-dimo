@@ -1,3 +1,4 @@
+import { httpErrorText, looksLikeCode } from './friendly-text.mjs';
 import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
 import { offerPostsPageMarkup } from './offer-posts-ui.mjs';
@@ -338,8 +339,14 @@ const notices = {
 };
 const humanNotice = (code, fallback = 'Có sự cố tạm thời khi đồng bộ dữ liệu.') =>
   notices[String(code ?? '').toUpperCase()] ?? fallback;
-const displayError = error => error?.dimoMessage || humanNotice(error?.message,
-  'Không tải được dữ liệu hoặc không thể áp dụng thao tác. Hãy làm mới rồi thử lại.');
+// A sentence DIMO already wrote for people wins; a known code gets its notice; otherwise the HTTP status says what to do.
+const displayError = error => {
+  if (error?.dimoMessage && !looksLikeCode(error.dimoMessage)) return error.dimoMessage;
+  const known = notices[String(error?.message ?? '').toUpperCase()];
+  if (known) return known;
+  return Number(error?.status) >= 400 ? httpErrorText(error.status)
+    : 'Không tải được dữ liệu hoặc không thể áp dụng thao tác. Hãy làm mới rồi thử lại.';
+};
 
 const dimoState = {
   status: null,

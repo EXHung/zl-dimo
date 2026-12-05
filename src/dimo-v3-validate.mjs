@@ -1,6 +1,8 @@
 // Exact JavaScript mirror of vendor/dimo/hotel_contract_v3.py (parse_rows + validate_payload + check_graph).
 // Every field name, closed enum, type rule, cross-field rule and graph rule matches the vendored Python spec.
 
+import { fieldText, recordTypeText, statusText } from '../frontend/friendly-text.mjs';
+
 export const VENDOR_SPEC_SHA256 = 'e88da036569fa45a62f2d111623b59a3b26278135e87ba0a1c823d6ada27dd9b';
 export const SCHEMA_VERSION = '3.0.0';
 export const HEADER = Object.freeze(['schema_version', 'record_type', 'record_id', 'hotel_ref', 'operation', 'payload_json']);
@@ -468,74 +470,79 @@ export function validatePayload(recordType, payload) {
   return errors;
 }
 
+// The message people read for each check: plain Vietnamese with column names, never field names, codes or JSON.
+// The English message stays on the issue for logs and tests.
 export function translateIssueVi(message) {
-  if (!message) return 'Dữ liệu chưa đúng đặc tả CSV v3.';
-  if (message.startsWith('header must be exactly:')) return 'Dòng tiêu đề CSV không khớp chuẩn v3 (phải đúng 6 cột theo đặc tả).';
-  if (message.startsWith('more than ')) return `Tệp vượt quá giới hạn tối đa ${MAX_ROWS} dòng dữ liệu.`;
-  if (message === 'wrong column count') return 'Số cột trên dòng không đúng 6 cột.';
-  if (message.startsWith('schema_version must be')) return `Phiên bản lược đồ phải đúng "${SCHEMA_VERSION}".`;
-  if (message === 'unknown record_type') return 'Loại bản ghi không thuộc danh mục v3 hợp lệ.';
-  if (message === 'bad record_id') return 'Mã bản ghi không hợp lệ (chỉ gồm chữ, số, dấu gạch dưới, dấu chấm, dấu gạch nối, tối đa 80 ký tự).';
-  if (message === 'bad hotel_ref') return 'Mã tham chiếu khách sạn không hợp lệ (tối đa 32 ký tự chữ, số, gạch dưới hoặc gạch nối).';
-  if (message.includes('not allowed for')) return 'Thao tác của dòng không khớp loại bản ghi (HOTEL_LINK dùng LINK, HOTEL_CORRECTION dùng UPDATE, còn lại dùng CREATE).';
-  if (message === 'payload too long') return `Nội dung JSON vượt quá giới hạn ${MAX_PAYLOAD_CHARS} ký tự.`;
-  if (message.includes('floats are not allowed')) return 'Không được dùng số thực trong JSON; mọi số tiền hoặc số thập phân phải ghi dạng chuỗi.';
-  if (message.startsWith('payload_json invalid:')) return 'Nội dung JSON không hợp lệ hoặc sai cú pháp.';
-  if (message === 'duplicate record_id for hotel') return 'Trùng mã bản ghi trong cùng một khách sạn.';
-  if (message === 'payload must be a JSON object') return 'Nội dung dòng phải là đối tượng JSON.';
-  if (message.startsWith('unknown fields:')) return 'Có trường thừa không thuộc đặc tả v3: ' + message.slice('unknown fields:'.length).trim() + '.';
-  if (message.includes(' missing (use null')) return 'Thiếu trường bắt buộc trong JSON (phải có mặt, để null nếu nguồn không nêu): ' + message.split(' ')[0] + '.';
-  if (message.endsWith(' is required')) return 'Thiếu giá trị bắt buộc cho trường ' + message.slice(0, -' is required'.length) + '.';
-  if (message.endsWith(' must be a non-empty string or null')) return 'Trường ' + message.split(' ')[0] + ' phải là chuỗi có nội dung hoặc null.';
-  if (message.endsWith(' too long or has control characters')) return 'Trường ' + message.split(' ')[0] + ' quá dài hoặc chứa ký tự điều khiển không hợp lệ.';
-  if (message.endsWith(' must be a non-negative integer')) return 'Trường ' + message.split(' ')[0] + ' phải là số nguyên không âm.';
-  if (message.endsWith(' must be a decimal string')) return 'Trường ' + message.split(' ')[0] + ' phải là chuỗi số thập phân/số nguyên.';
-  if (message.endsWith(' is not a decimal') || message.endsWith(' is not a valid non-negative amount')) return 'Giá trị số tiền/số thập phân ở trường ' + message.split(' ')[0] + ' không hợp lệ (không âm, tối đa 2 chữ số sau dấu chấm).';
-  if (message.endsWith(' must be YYYY-MM-DD') || message.endsWith(' is not a real date')) return 'Ngày ở trường ' + message.split(' ')[0] + ' không đúng định dạng YYYY-MM-DD hoặc không có thật trên lịch.';
-  if (message.endsWith(' must be true/false')) return 'Trường ' + message.split(' ')[0] + ' phải là true hoặc false.';
-  if (message.endsWith(' must be a list of strings')) return 'Trường ' + message.split(' ')[0] + ' phải là danh sách chuỗi không rỗng.';
-  if (message.includes(' must be one of ')) {
-    const [field, rest] = message.split(' must be one of ');
-    return `Giá trị của trường ${field} không nằm trong danh sách cho phép (${rest}).`;
+  const m = String(message ?? '');
+  const field = fieldText(m.split(' ')[0]);
+  if (!m) return 'Tệp chưa đúng mẫu CSV của DIMO.';
+  if (m.startsWith('header must be exactly:')) return 'Dòng tiêu đề không đúng mẫu: tệp phải có đúng 6 cột theo mẫu CSV của DIMO.';
+  if (m.startsWith('more than ')) return `Tệp có quá ${MAX_ROWS} dòng. Hãy chia thành nhiều tệp nhỏ hơn.`;
+  if (m === 'wrong column count') return 'Dòng này không có đúng 6 cột.';
+  if (m.startsWith('schema_version must be')) return 'Phiên bản tệp không đúng mẫu hiện tại. Hãy xuất lại tệp từ công cụ.';
+  if (m === 'unknown record_type') return 'Loại bản ghi không có trong mẫu.';
+  if (m === 'bad record_id') return 'Mã bản ghi chỉ được gồm chữ, số, dấu chấm, gạch dưới, gạch nối và dài tối đa 80 ký tự.';
+  if (m === 'bad hotel_ref') return 'Mã khách sạn trong tệp chỉ được gồm chữ, số, gạch dưới, gạch nối và dài tối đa 32 ký tự.';
+  if (m.includes('not allowed for')) return 'Thao tác ghi trên dòng không hợp với loại bản ghi. Hãy xuất lại tệp từ công cụ.';
+  if (m === 'payload too long') return 'Nội dung của dòng quá dài.';
+  if (m.includes('floats are not allowed')) return 'Số tiền và số lẻ phải ghi dạng chữ số trong dấu ngoặc kép, không ghi số thập phân trần.';
+  if (m.startsWith('payload_json invalid:') || m === 'payload must be a JSON object') return 'Nội dung của dòng bị hỏng, không đọc được. Hãy xuất lại tệp từ công cụ.';
+  if (m === 'duplicate record_id for hotel') return 'Mã bản ghi bị trùng trong cùng một khách sạn.';
+  if (m.startsWith('unknown fields:')) {
+    const names = m.slice('unknown fields:'.length).split(',').map(name => fieldText(name.trim().replace(/^['"]|['"]$/gu, ''))).join(', ');
+    return 'Có ô không thuộc mẫu (' + names + '). Hãy xuất lại tệp từ công cụ.';
   }
-  if (message.endsWith(' must be a lowercase sha256')) return 'Mã băm SHA-256 ở trường ' + message.split(' ')[0] + ' phải gồm đúng 64 ký tự hex chữ thường.';
-  if (message === 'BLOCKED rate needs blocked_reason') return 'Dòng giá bị chặn (BLOCKED) bắt buộc phải ghi lý do chặn.';
-  if (message.startsWith('a CANDIDATE rate needs an amount')) return 'Dòng giá sẵn sàng duyệt (CANDIDATE) phải có số tiền; nếu không đọc được giá phải chuyển sang BLOCKED.';
-  if (message === 'a CANDIDATE rate amount must be positive') return 'Số tiền của dòng giá CANDIDATE phải lớn hơn 0.';
-  if (message === 'foreign-market rates cannot be CANDIDATE') return 'Giá dành cho thị trường nước ngoài không được để CANDIDATE (phải để BLOCKED).';
-  if (message.startsWith('WEEKDAY/WEEKEND needs days_of_week')) return 'Giá đầu tuần/cuối tuần (WEEKDAY/WEEKEND) bắt buộc phải ghi rõ danh sách thứ áp dụng đúng như nguồn.';
-  if (message === 'BLOCKED charge needs blocked_reason') return 'Phụ thu bị chặn (BLOCKED) bắt buộc phải ghi lý do chặn.';
-  if (message === 'a CANDIDATE charge needs amount or percent') return 'Phụ thu CANDIDATE phải có số tiền hoặc phần trăm.';
-  if (message === 'ROOM_UPGRADE needs from/to room when CANDIDATE') return 'Phụ thu nâng hạng phòng CANDIDATE cần ghi rõ hạng phòng gốc và hạng phòng nâng lên.';
-  if (message === 'age_min > age_max') return 'Tuổi tối thiểu lớn hơn tuổi tối đa.';
-  if (message === 'BLOCKED policy needs blocked_reason') return 'Chính sách bị chặn (BLOCKED) bắt buộc phải ghi lý do chặn.';
-  if (message === 'days_before_min > days_before_max') return 'Số ngày báo trước tối thiểu lớn hơn số ngày báo trước tối đa.';
-  if (message === 'penalty_percent > 100') return 'Phần trăm phạt hủy vượt quá 100%.';
-  if (message === 'start_date after end_date') return 'Ngày bắt đầu kỳ áp dụng lớn hơn ngày kết thúc.';
-  if (message === 'EXACT period needs both dates') return 'Kỳ áp dụng trạng thái EXACT phải có đủ cả ngày bắt đầu và ngày kết thúc.';
-  if (message === 'excluded source needs exclusion_reason') return 'Tài liệu nguồn bị loại trừ bắt buộc phải ghi lý do loại trừ.';
-  if (message === 'foreign-market documents are excluded in this scope') return 'Tài liệu thị trường nước ngoài không được đánh dấu IMPORTABLE.';
-  if (message === 'distance_m only belongs to BEACH_ACCESS') return 'Khoảng cách tới biển chỉ dùng cho khẳng định BEACH_ACCESS.';
-  if (message === 'distance 0 is not allowed to mean none/unknown') return 'Không được ghi khoảng cách bằng 0 thay cho không rõ hoặc không có.';
-  if (message === 'GEO needs at least one evidence url/path') return 'Bản ghi địa lý (GEO) cần ít nhất một đường dẫn hoặc nguồn chứng cứ.';
-  if (message === 'field is not correctable by v3') return 'Trường này không được phép chỉnh sửa qua CSV v3.';
-  if (message === 'correction must change the value') return 'Bản ghi chỉnh sửa khách sạn phải có giá trị mới khác giá trị cũ.';
-  if (message === 'beach_access_type value not allowed') return 'Loại tiếp cận bãi biển không nằm trong danh sách cho phép.';
-  if (message === 'view flag must be true/false/null') return 'Cờ hướng biển phải là true, false hoặc null.';
-  if (message === 'beach_distance_m must be a positive integer or null') return 'Khoảng cách bãi biển phải là số nguyên dương hoặc null.';
-  if (message.startsWith('star_rating ')) return 'Hạng sao phải là số nguyên từ 1 đến 5 hoặc null.';
-  if (message.includes(' must be a decimal string or null')) return 'Trường khoảng giá phải là chuỗi số không âm hoặc null.';
-  if (message.startsWith('price_segment ')) return 'Phân khúc giá phải là chuỗi ngắn không rỗng (tối đa 200 ký tự) hoặc null.';
-  if (message === 'only one HOTEL_LINK per hotel') return 'Mỗi khách sạn chỉ được có đúng một bản ghi liên kết (HOTEL_LINK).';
-  if (message === 'hotel_ref has no HOTEL_LINK record') return 'Thiếu bản ghi liên kết khách sạn (HOTEL_LINK) cho mã khách sạn này.';
-  if (message.includes(' does not reference a ')) return 'Tham chiếu trong bản ghi không trỏ tới bản ghi hợp lệ cùng khách sạn: ' + message + '.';
-  if (message.includes(' has no PERIOD')) return 'Kỳ áp dụng được tham chiếu chưa được khai báo bản ghi PERIOD tương ứng: ' + message + '.';
-  if (message.includes(' is not a ROOM_CATEGORY')) return 'Hạng phòng trong danh sách áp dụng phụ thu chưa được khai báo bản ghi ROOM_CATEGORY.';
-  if (message.startsWith('related record ') && message.endsWith(' not found')) return 'Mục cần xem lại tham chiếu tới mã bản ghi không tồn tại trong cùng khách sạn.';
-  if (message === 'records from an excluded source must be BLOCKED') return 'Bản ghi trích từ tài liệu nguồn bị loại trừ bắt buộc phải ở trạng thái BLOCKED.';
-  if (message === 'correction targets a different hotel than its HOTEL_LINK') return 'Bản ghi chỉnh sửa trỏ tới mã khách sạn khác với bản ghi HOTEL_LINK.';
-  if (message.includes('ambiguous duplicate rate')) return 'Có 2 dòng giá phòng CANDIDATE trùng phạm vi trong cùng tệp (cần phân biệt kỳ, thứ, gói hoặc hạng phòng).';
-  return message;
+  if (m.includes(' missing (use null')) return `Thiếu ô ${field}. Nếu nguồn không ghi, vẫn phải có ô này và để trống.`;
+  if (m.endsWith(' is required')) return `Thiếu ${field}.`;
+  if (m.endsWith(' must be a non-empty string or null')) return `Ô ${field} phải có chữ hoặc để trống.`;
+  if (m.endsWith(' too long or has control characters')) return `Ô ${field} quá dài hoặc có ký tự lạ.`;
+  if (m.endsWith(' must be a non-negative integer')) return `Ô ${field} phải là số nguyên từ 0 trở lên.`;
+  if (m.endsWith(' must be a decimal string') || m.endsWith(' is not a decimal') || m.endsWith(' is not a valid non-negative amount')) {
+    return `Ô ${field} phải là số không âm, tối đa 2 chữ số sau dấu phẩy.`;
+  }
+  if (m.endsWith(' must be YYYY-MM-DD') || m.endsWith(' is not a real date')) return `Ô ${field} không phải ngày có thật (cần dạng năm-tháng-ngày, ví dụ 2027-01-31).`;
+  if (m.endsWith(' must be true/false')) return `Ô ${field} chỉ nhận có hoặc không.`;
+  if (m.endsWith(' must be a list of strings')) return `Ô ${field} phải là danh sách có chữ.`;
+  if (m.includes(' must be one of ')) return `Giá trị ở ô ${field} không nằm trong các lựa chọn của mẫu.`;
+  if (m.endsWith(' must be a lowercase sha256')) return 'Mã kiểm tra tệp nguồn không đúng. Hãy xuất lại tệp từ công cụ.';
+  if (m === 'BLOCKED rate needs blocked_reason') return 'Dòng giá đang bị giữ lại phải ghi lý do.';
+  if (m.startsWith('a CANDIDATE rate needs an amount')) return 'Dòng giá chờ duyệt phải có số tiền. Nếu không đọc được giá, hãy giữ dòng này lại và ghi lý do.';
+  if (m === 'a CANDIDATE rate amount must be positive') return 'Số tiền của dòng giá chờ duyệt phải lớn hơn 0.';
+  if (m === 'foreign-market rates cannot be CANDIDATE') return 'Giá cho thị trường nước ngoài không được đưa vào duyệt; hãy giữ dòng này lại.';
+  if (m.startsWith('WEEKDAY/WEEKEND needs days_of_week')) return 'Giá ngày thường hoặc cuối tuần phải ghi rõ các thứ áp dụng đúng như nguồn.';
+  if (m === 'BLOCKED charge needs blocked_reason') return 'Phụ thu đang bị giữ lại phải ghi lý do.';
+  if (m === 'a CANDIDATE charge needs amount or percent') return 'Phụ thu chờ duyệt phải có số tiền hoặc phần trăm.';
+  if (m === 'ROOM_UPGRADE needs from/to room when CANDIDATE') return 'Phụ thu nâng hạng phải ghi rõ hạng phòng gốc và hạng phòng nâng lên.';
+  if (m === 'age_min > age_max') return 'Tuổi bắt đầu lớn hơn tuổi kết thúc.';
+  if (m === 'BLOCKED policy needs blocked_reason') return 'Chính sách đang bị giữ lại phải ghi lý do.';
+  if (m === 'days_before_min > days_before_max') return 'Số ngày báo trước tối thiểu lớn hơn số ngày tối đa.';
+  if (m === 'penalty_percent > 100') return 'Phần trăm phạt hủy vượt quá 100%.';
+  if (m === 'start_date after end_date') return 'Ngày bắt đầu sau ngày kết thúc.';
+  if (m === 'EXACT period needs both dates') return 'Kỳ này phải có đủ ngày bắt đầu và ngày kết thúc.';
+  if (m === 'excluded source needs exclusion_reason') return 'Tài liệu nguồn không nhập phải ghi lý do không nhập.';
+  if (m === 'foreign-market documents are excluded in this scope') return 'Tài liệu cho thị trường nước ngoài không được nhập trong đợt này.';
+  if (m === 'distance_m only belongs to BEACH_ACCESS') return 'Khoảng cách chỉ dùng cho thông tin đường ra biển.';
+  if (m === 'distance 0 is not allowed to mean none/unknown') return 'Không ghi khoảng cách bằng 0 khi không rõ hoặc không có; hãy để trống.';
+  if (m === 'GEO needs at least one evidence url/path') return 'Thông tin vị trí cần ít nhất một nguồn chứng cứ.';
+  if (m === 'field is not correctable by v3') return 'Thông tin này không sửa được qua tệp CSV.';
+  if (m === 'correction must change the value') return 'Thông tin sửa phải khác thông tin cũ.';
+  if (m === 'beach_access_type value not allowed') return 'Kiểu đường ra biển không nằm trong các lựa chọn của mẫu.';
+  if (m === 'view flag must be true/false/null') return 'Thông tin hướng biển chỉ nhận có, không, hoặc để trống.';
+  if (m === 'beach_distance_m must be a positive integer or null') return 'Khoảng cách tới biển phải là số nguyên dương hoặc để trống.';
+  if (m.startsWith('star_rating ')) return 'Hạng sao phải từ 1 đến 5 hoặc để trống.';
+  if (m.includes(' must be a decimal string or null')) return 'Khoảng giá phải là số không âm hoặc để trống.';
+  if (m.startsWith('price_segment ')) return 'Phân khúc giá phải có chữ (tối đa 200 ký tự) hoặc để trống.';
+  if (m === 'only one HOTEL_LINK per hotel') return 'Mỗi khách sạn chỉ được có một dòng liên kết khách sạn.';
+  if (m === 'hotel_ref has no HOTEL_LINK record') return 'Khách sạn này thiếu dòng liên kết khách sạn.';
+  const ref = /^([a-z_]+)=\S* does not reference a ([A-Z_]+)/u.exec(m);
+  if (ref) return `Ô ${fieldText(ref[1])} trỏ tới ${recordTypeText(ref[2])} không có trong tệp của khách sạn này.`;
+  if (m.includes(' has no PERIOD')) return 'Kỳ áp dụng được nhắc tới chưa có trong tệp.';
+  if (m.includes(' is not a ROOM_CATEGORY')) return 'Phụ thu nhắc tới một hạng phòng chưa có trong tệp.';
+  if (m.startsWith('related record ') && m.endsWith(' not found')) return 'Mục cần xem lại nhắc tới một bản ghi không có trong tệp.';
+  if (m === 'records from an excluded source must be BLOCKED') return 'Dữ liệu lấy từ tài liệu không nhập phải được giữ lại.';
+  if (m === 'correction targets a different hotel than its HOTEL_LINK') return 'Dòng sửa thông tin trỏ tới một khách sạn khác với khách sạn đã liên kết.';
+  if (m.includes('ambiguous duplicate rate')) return 'Có hai dòng giá chờ duyệt trùng nhau hoàn toàn. Hãy phân biệt theo kỳ, thứ, gói hoặc hạng phòng.';
+  return 'Dòng này chưa đúng mẫu CSV của DIMO. Hãy xuất lại tệp từ công cụ; nếu vẫn lỗi, báo người quản lý.';
 }
 
 function makeIssue(rowNumber, recordId, message) {
@@ -668,8 +675,8 @@ export function checkZlDimoWarnings(records) {
       record_id: r.record_id,
       message: `${p.date_status} period '${r.record_id}' has dates that do not match its date_status`,
       message_vi: p.date_status === 'END_UNSPECIFIED'
-        ? `Kỳ mở (${r.record_id}) phải có ngày bắt đầu và để trống ngày kết thúc. Không tự điền ngày nguồn không ghi.`
-        : `Kỳ ${r.record_id} (${p.date_status}) có ngày không khớp trạng thái ngày. Không tự điền ngày nguồn không ghi.`,
+        ? `Kỳ "${p.label ?? 'áp dụng'}" chỉ có ngày bắt đầu trong nguồn: phải để trống ngày kết thúc, không tự điền ngày nguồn không ghi.`
+        : `Kỳ "${p.label ?? 'áp dụng'}" có ngày không khớp với nguồn (${statusText(p.date_status)}). Không tự điền ngày nguồn không ghi.`,
     });
   }
   for (const r of records) {
@@ -687,7 +694,7 @@ export function checkZlDimoWarnings(records) {
         target_id: rel,
         target_type: target.record_type,
         message: `BLOCKER review item references shared ${target.record_type} '${rel}'`,
-        message_vi: `Mục chặn duyệt (${r.record_id}) đang trỏ tới bản ghi dùng chung (${typeVi} "${rel}"), sẽ làm chặn luôn các dòng giá đúng dùng chung bản ghi này trên DIMO. Chỉ trỏ mục chặn tới dòng giá/phụ thu/chính sách bị ảnh hưởng trực tiếp, hoặc chuyển sang mức cảnh báo (WARNING).`,
+        message_vi: `Một mục cần xem lại đang giữ lại cả ${typeVi} dùng chung, nên các dòng giá đúng dùng ${typeVi} này cũng bị giữ lại trên DIMO. Hãy chỉ giữ lại dòng giá, phụ thu hoặc chính sách bị ảnh hưởng trực tiếp, hoặc hạ mục này xuống mức nhắc nhở.`,
       });
     }
   }

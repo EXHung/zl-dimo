@@ -51,6 +51,7 @@ const publicFiles = new Map([
   ['/dimo-ui.mjs', ['dimo-ui.mjs', 'application/javascript; charset=utf-8']],
   ['/offer-posts-ui.mjs', ['offer-posts-ui.mjs', 'application/javascript; charset=utf-8']],
   ['/album-url.mjs', ['album-url.mjs', 'application/javascript; charset=utf-8']],
+  ['/friendly-text.mjs', ['friendly-text.mjs', 'application/javascript; charset=utf-8']],
   ['/tour.mjs', ['tour.mjs', 'application/javascript; charset=utf-8']],
   ['/tours.mjs', ['tours.mjs', 'application/javascript; charset=utf-8']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
