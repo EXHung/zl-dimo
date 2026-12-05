@@ -1,5 +1,6 @@
 // Pure UI markup helpers for DIMO sync, API key connection, pending confirmation queue and hotel contracts.
 import { albumIssueLabels, parseAlbumUrl } from './album-url.mjs';
+import { looksLikeCode, statusText } from './friendly-text.mjs';
 
 export const DIMO_ACTION_LABELS = {
   OVERWRITE: 'Ghi đè',
@@ -52,8 +53,8 @@ const badge = (tone, text) => '<span class="badge ' + tone + '">' + escape(text)
 export function dimoConnectMarkup(status, { error = null, compact = false } = {}) {
   const connected = Boolean(status?.connected);
   const urlValue = status?.baseUrl || 'https://chat.dimotravel.vn';
-  const scopes = (status?.scopes ?? []).map(code => status?.scopeLabels?.[code] ?? code);
-  const ownerRole = roleLabels[status?.owner?.role] ?? status?.owner?.role ?? '';
+  const scopes = (status?.scopes ?? []).map(code => status?.scopeLabels?.[code] ?? 'quyền khác');
+  const ownerRole = roleLabels[status?.owner?.role] ?? '';
   const ownerLine = status?.owner?.name
     ? ' của ' + status.owner.name + (ownerRole ? ' (' + ownerRole + ')' : '')
     : '';
@@ -146,7 +147,7 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
       escape(invalidItems[0].message || 'Dữ liệu chưa hợp lệ') + '"</p>');
   }
   for (const item of retryUploads) {
-    lines.push('<p class="dimo-line err">✖ ' + (item.kind === 'rate_sheet' ? 'Tệp bảng giá ' : 'Tệp hợp đồng ') + escape(item.ref) + ': ' + escape(item.message || 'Chưa tải lên được.') +
+    lines.push('<p class="dimo-line err">✖ ' + (item.kind === 'rate_sheet' ? 'Tệp bảng giá ' : 'Tệp hợp đồng ') + escape(item.filename || item.title || '') + ': ' + escape(item.message || 'Chưa tải lên được.') +
       ' <button type="button" class="button outline" data-dimo-action="upload-retry" data-ref="' + escape(item.ref) + '">Gửi lại tệp</button></p>');
   }
   for (const item of quarantine) {
@@ -160,11 +161,11 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
     : '';
   const typeNotes = changedTypes.length
     ? '<details class="fold"><summary>Loại ưu đãi DIMO đã điều chỉnh (' + changedTypes.length + ')</summary><ul>' +
-      changedTypes.map(item => '<li>' + escape((promoTypeLabels[item.promo_type] ?? item.promo_type ?? '') + ' · ' + item.type_note) + '</li>').join('') + '</ul></details>'
+      changedTypes.map(item => '<li>' + escape((promoTypeLabels[item.promo_type] ?? 'Loại khác') + ' · ' + item.type_note) + '</li>').join('') + '</ul></details>'
     : '';
   const detailItems = items.length
     ? '<details class="fold"><summary>Chi tiết từng mục (' + items.length + ')</summary><ul>' +
-      items.map(item => '<li>' + badge(item.result === 'INVALID' ? 'error' : item.result === 'PENDING' ? 'warning' : 'info', item.result) +
+      items.map(item => '<li>' + badge(item.result === 'INVALID' ? 'error' : item.result === 'PENDING' ? 'warning' : 'info', statusText(item.result)) +
         ' ' + escape(item.message) + (item.type_note ? ' · ' + escape(item.type_note) : '') + '</li>').join('') + '</ul></details>'
     : '';
 
@@ -205,7 +206,7 @@ export function dimoOfferCell(item, promoTypeLabels = {}) {
   const info = item.dimo;
   if (!info) return badge('info', 'Chưa đẩy');
   const tone = info.tone || 'info';
-  const finalType = info.promo_type ? (promoTypeLabels[info.promo_type] ?? info.promo_type) : null;
+  const finalType = info.promo_type ? (promoTypeLabels[info.promo_type] ?? 'Loại khác') : null;
   const note = info.state === 'rejected' || info.state === 'not_written'
     ? (info.detail ? '<small class="dimo-cell-note">' + escape(info.detail) + '</small>' : '')
     : info.type_note
@@ -228,11 +229,11 @@ function promotionCompareTable(item, promoTypeLabels) {
   const inc = item.incoming ?? {};
   const rows = [
     ['Tên chương trình', d.title ?? '—', inc.title ?? '—'],
-    ['Loại ưu đãi', promoTypeLabels[d.promo_type] ?? d.promo_type ?? '—', promoTypeLabels[inc.promo_type] ?? inc.promo_type ?? '—'],
+    ['Loại ưu đãi', d.promo_type ? promoTypeLabels[d.promo_type] ?? 'Loại khác' : '—', inc.promo_type ? promoTypeLabels[inc.promo_type] ?? 'Loại khác' : '—'],
     ['Ngày đặt', range(d.booking_from, d.booking_to), range(inc.booking_from, inc.booking_to)],
     ['Ngày ở', range(d.stay_from, d.stay_to), range(inc.stay_from, inc.stay_to)],
     ['Giá thấp nhất', lowestPrice(d), lowestPrice(inc)],
-    ['Trạng thái trên DIMO', d.review_label ?? d.review_status ?? d.state_label ?? '—', inc.verification === 'verified' ? 'Đã xác minh' : 'Chưa xác minh'],
+    ['Trạng thái trên DIMO', d.review_label ?? d.state_label ?? (d.review_status ? statusText(d.review_status) : '—'), inc.verification === 'verified' ? 'Đã xác minh' : 'Chưa xác minh'],
   ];
   return '<div class="table-scroll"><table class="compare-table"><thead><tr><th>Tiêu chí</th><th>Trên DIMO</th><th>Trong tool</th></tr></thead><tbody>' +
     rows.map(([label, left, right]) => '<tr' + (left !== right ? ' class="different"' : '') + '><th>' + escape(label) +
@@ -243,7 +244,7 @@ function promotionCompareTable(item, promoTypeLabels) {
 function hotelDiffTable(diff) {
   if (!Array.isArray(diff) || !diff.length) return '';
   return '<div class="table-scroll"><table class="compare-table"><thead><tr><th>Trường</th><th>Trên DIMO</th><th>Trong tool</th></tr></thead><tbody>' +
-    diff.map(row => '<tr class="different"><th>' + escape(row.label ?? row.field) + '</th><td>' +
+    diff.map(row => '<tr class="different"><th>' + escape(row.label ?? 'Thông tin khác') + '</th><td>' +
       escape(row.dimo ?? '(trống)') + '</td><td>' + escape(row.incoming ?? '(trống)') + '</td></tr>').join('') +
     '</tbody></table></div>';
 }
@@ -251,14 +252,15 @@ function hotelDiffTable(diff) {
 function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) {
   const actions = Array.isArray(item.actions) ? item.actions : [];
   const batchAction = item.kind === 'hotel_album' ? null : actions.includes('OVERWRITE') ? 'OVERWRITE' : actions.includes('REPLACE') ? 'REPLACE' : null;
-  const title = item.kind === 'hotel' ? (item.incoming?.name ?? item.ref)
-    : item.kind === 'hotel_maps' ? 'Link Google Maps · ' + (item.dimo?.name ?? item.incoming?.name ?? item.ref)
-    : item.kind === 'hotel_album' ? 'Album ảnh Google Drive · ' + (item.dimo?.name ?? item.incoming?.name ?? item.ref)
-    : item.kind === 'contract' ? (item.incoming?.filename ?? item.ref)
-    : item.kind === 'rate_sheet' ? (item.incoming?.title || (rateTypeName[item.incoming?.rate_type] ?? 'Bảng giá') + ' · ' + (item.incoming?.file?.filename ?? item.ref))
-      : (item.incoming?.title || item.incoming?.supplier || item.ref);
+  const unnamed = 'Mục chưa có tên';
+  const title = item.kind === 'hotel' ? (item.incoming?.name ?? 'Khách sạn chưa có tên')
+    : item.kind === 'hotel_maps' ? 'Link Google Maps · ' + (item.dimo?.name ?? item.incoming?.name ?? unnamed)
+    : item.kind === 'hotel_album' ? 'Album ảnh Google Drive · ' + (item.dimo?.name ?? item.incoming?.name ?? unnamed)
+    : item.kind === 'contract' ? (item.incoming?.filename ?? 'Tệp hợp đồng')
+    : item.kind === 'rate_sheet' ? (item.incoming?.title || (rateTypeName[item.incoming?.rate_type] ?? 'Bảng giá') + (item.incoming?.file?.filename ? ' · ' + item.incoming.file.filename : ''))
+      : (item.incoming?.title || item.incoming?.supplier || unnamed);
   const dimoTarget = item.kind === 'hotel' && item.dimo?.hotel_id
-    ? ' · trùng với DIMO #' + item.dimo.hotel_id + (item.dimo.name ? ' "' + item.dimo.name + '"' : '')
+    ? (item.dimo.name ? ' · trùng với khách sạn "' + item.dimo.name + '" trên DIMO' : ' · đã có trên DIMO')
     : item.kind === 'contract' && item.hotel?.name
       ? ' · khách sạn: ' + item.hotel.name
       : '';
@@ -284,7 +286,7 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
           allCandidates.map((cand, index) => '<label class="candidate-option"><input type="radio" name="cand-' + escape(item.pending_id) +
             '" value="' + escape(cand.hotel_id) + '"' + (index === 0 ? ' checked' : '') + '><span><strong>' + escape(cand.name) + '</strong>' +
             (cand.province_city ? ' · ' + escape(cand.province_city) : '') +
-            (cand.star_rating ? ' · ' + escape(cand.star_rating) + '★' : '') + ' (#' + escape(cand.hotel_id) + ')</span></label>').join('') + '</div>'
+            (cand.star_rating ? ' · ' + escape(cand.star_rating) + '★' : '') + '</span></label>').join('') + '</div>'
         : '<p class="subtle">Chưa có ứng viên khớp sẵn. Nhập tên để tìm khách sạn trên DIMO.</p>';
       const searchForm = '<div class="dimo-hotel-search"><input type="search" data-hotel-search-input="' + escape(item.pending_id) +
         '" placeholder="Tìm khách sạn trên DIMO…" value="' + escape(searchState.query ?? '') + '">' +
@@ -307,7 +309,7 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
       link(item.incoming?.gdrive_album_url) + '</td></tr></tbody></table></div>';
   } else if (item.kind === 'rate_sheet') {
     const inc = item.incoming ?? {};
-    body += '<dl class="facts"><div><dt>Loại giá</dt><dd>' + escape(rateTypeName[inc.rate_type] ?? inc.rate_type ?? '—') + '</dd></div>' +
+    body += '<dl class="facts"><div><dt>Loại giá</dt><dd>' + escape(inc.rate_type ? rateTypeName[inc.rate_type] ?? 'Loại khác' : '—') + '</dd></div>' +
       '<div><dt>Kỳ ở</dt><dd>' + escape(range(inc.stay_from, inc.stay_to)) + '</dd></div>' +
       '<div><dt>Số dòng giá</dt><dd>' + escape((inc.lines ?? []).length) + '</dd></div></dl>';
   } else if (item.kind === 'promotion') {
@@ -316,7 +318,7 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
     const incoming = item.incoming ?? {};
     const existing = Array.isArray(item.existing_contracts) ? item.existing_contracts : [];
     body += '<dl class="facts">' +
-      '<div><dt>Tệp hợp đồng</dt><dd>' + escape(incoming.filename ?? item.ref) + '</dd></div>' +
+      '<div><dt>Tệp hợp đồng</dt><dd>' + escape(incoming.filename ?? 'Chưa có tên tệp') + '</dd></div>' +
       (incoming.contract_number ? '<div><dt>Số hợp đồng</dt><dd>' + escape(incoming.contract_number) + '</dd></div>' : '') +
       (incoming.valid_from || incoming.valid_to ? '<div><dt>Hiệu lực</dt><dd>' + escape(range(incoming.valid_from, incoming.valid_to)) + '</dd></div>' : '') +
       '</dl>';
@@ -334,7 +336,7 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
       return '<button type="button" class="button ' + tone + '" data-dimo-decide="' + escape(act) +
         '" data-pending-id="' + escape(item.pending_id) + '"' +
         (item.seen_rowversion != null ? ' data-rowversion="' + escape(item.seen_rowversion) + '"' : '') + '>' +
-        escape(DIMO_ACTION_LABELS[act] ?? act) + '</button>';
+        escape(DIMO_ACTION_LABELS[act] ?? 'Xử lý') + '</button>';
     }).join('') + '</div>'
     : '<p class="subtle">Tự xử lý sau khi bạn quyết định khách sạn tương ứng.</p>';
 
@@ -364,7 +366,7 @@ export function dimoPendingPageMarkup(data, { tab = 'hotel', selectedIds = new S
 
   const offlineBox = data?.offline
     ? '<p class="notice warning">Không kết nối được DIMO, đang hiển thị bản sao lưu tạm gần nhất.' +
-      (data.message ? ' (' + escape(data.message) + ')' : '') + '</p>'
+      (data.message && !looksLikeCode(data.message) ? ' (' + escape(data.message) + ')' : '') + '</p>'
     : '';
 
   const batchable = currentItems.filter(item => Array.isArray(item.actions) && item.kind !== 'hotel_album' &&
@@ -398,7 +400,7 @@ export const rateIssueLabels = {
   currency_not_stated: 'Tệp không ghi rõ tiền tệ',
   price_missing: 'Thiếu giá',
   price_not_in_excerpt: 'Giá không khớp với trích dẫn',
-  stay_period_missing: 'Thiếu kỳ ở',
+  stay_period_missing: 'Thiếu ngày bắt đầu kỳ ở',
   date_not_in_source: 'Ngày áp dụng không có trong tệp',
   rate_variant_unlabeled: 'Hai giá cùng hạng phòng chưa phân biệt',
   conflicting_source: 'Mâu thuẫn với tệp khác',
@@ -408,7 +410,7 @@ export const rateIssueLabels = {
   changed_after_verification: 'Đã đổi sau khi xác nhận',
   package_not_room_rate: 'Gói combo / dịch vụ kèm — không phải hạng phòng',
 };
-const issueText = issue => issue.startsWith('ai: ') ? 'AI ghi chú: ' + issue.slice(4) : rateIssueLabels[issue] ?? issue;
+const issueText = issue => issue.startsWith('ai: ') ? 'AI ghi chú: ' + issue.slice(4) : rateIssueLabels[issue] ?? 'Cần kiểm tra lại dòng này';
 const rateMoney = value => value === null || value === undefined ? '—' : Number(value).toLocaleString('vi-VN');
 const sheetStatus = sheet => sheet.verification === 'verified' ? badge('success', 'Đã xác nhận')
   : sheet.verification === 'unverified' ? badge('info', 'Đã đối chiếu tệp') : badge('warning', 'Cần duyệt');
@@ -582,7 +584,7 @@ export function hotelMapsMarkup(property) {
   const proof = evidence.official_url
     ? '<p class="subtle">Nguồn kiểm chứng: <a href="' + escape(evidence.official_url) + '" target="_blank" rel="noopener noreferrer">' +
       escape(evidence.official_name ?? evidence.official_url) + '</a> · ' + escape(evidence.official_address ?? '') + '</p>' : '';
-  const issues = evidence.issues?.length ? '<p class="notice warning">' + evidence.issues.map(item => escape(mapsIssueLabels[item] ?? item)).join(' · ') +
+  const issues = evidence.issues?.length ? '<p class="notice warning">' + evidence.issues.map(item => escape(mapsIssueLabels[item] ?? 'Cần kiểm tra lại')).join(' · ') +
     (evidence.proposed_url ? ' · Link AI đề xuất: ' + escape(evidence.proposed_url) : '') + '</p>' : '';
   const candidates = evidence.candidates?.length ? '<p class="subtle">Cơ sở trùng tên: ' +
     evidence.candidates.map(item => escape(item.name + (item.address ? ' (' + item.address + ')' : ''))).join('; ') + '</p>' : '';
@@ -704,7 +706,7 @@ export function roomPhotosMarkup(state) {
       (progress?.total ? ' ' + escape(progress.done) + '/' + escape(progress.total) : '') + '</p>');
   } else if (task?.error) {
     notices.push('<p class="notice error" role="alert">' + escape(taskNames[task.task]) + ': ' +
-      escape(task.message || roomPhotoErrors[task.error] || task.error) + '</p>');
+      escape(task.message || roomPhotoErrors[task.error] || 'Chưa làm xong. Hãy thử lại; nếu vẫn lỗi, báo người quản lý.') + '</p>');
   } else if (task?.result?.message) {
     notices.push('<p class="notice warning" role="alert">' + escape(task.result.message) + '</p>');
   } else if (task?.result) {
@@ -725,7 +727,7 @@ export function roomPhotosMarkup(state) {
     '<button type="button" class="button outline" data-photo-task="refresh"' + disabled(!state.hotel_id || !sent.length) + '>Cập nhật trạng thái</button></div>';
   const roomTable = rooms.length ? '<div class="table-scroll"><table class="compare-table"><thead><tr><th>Hạng phòng trên DIMO</th><th>Nguồn tên</th>' +
     '<th>Đang hiện</th><th>Chờ duyệt</th><th>Còn gửi được</th></tr></thead><tbody>' + rooms.map(room => '<tr><th>' + escape(room.room_name) + '</th><td>' +
-    escape({ SALES_PAGE: 'Trang bán', CONTRACT_ROOM: 'Hợp đồng', ROOM_TYPE: 'Hạng phòng cũ' }[room.source] ?? room.source) + '</td><td>' +
+    escape({ SALES_PAGE: 'Trang bán', CONTRACT_ROOM: 'Hợp đồng', ROOM_TYPE: 'Hạng phòng cũ' }[room.source] ?? 'Nguồn khác') + '</td><td>' +
     escape(room.visible_count) + '</td><td>' + escape(room.pending_count) + '</td><td>' +
     escape(Math.max(0, Math.min(Number(room.free_slots ?? 0), Number(room.pending_slots ?? room.free_slots ?? 0)))) + '</td></tr>').join('') +
     '</tbody></table></div><p class="subtle">Lấy lúc ' + escape(at(state.rooms.fetched_at)) + '.</p>'
@@ -742,19 +744,19 @@ export function roomPhotosMarkup(state) {
       '</td><td>' + escape(photo.plan_reason || photo.ai_reason || photo.message || '—') + '</td><td>' +
       roomSelect(photo, rooms, null, { empty: 'Chọn hạng phòng…' }) + '</td></tr>').join('') + '</tbody></table></div></details>' : '';
   const sentTable = sent.length ? '<h4>Đã gửi (' + sent.length + ')</h4><div class="table-scroll"><table class="photo-table"><thead><tr>' +
-    '<th>Ảnh</th><th>Tệp</th><th>Hạng phòng</th><th>Kết quả</th><th>Mã ảnh DIMO</th><th>Ghi chú</th></tr></thead><tbody>' +
+    '<th>Ảnh</th><th>Tệp</th><th>Hạng phòng</th><th>Kết quả</th><th>Ghi chú</th></tr></thead><tbody>' +
     sent.map(photo => {
       const label = photoStatusLabels[photo.status];
       return '<tr>' + photoCells(photo) + '<td>' + escape(photo.sent_room ?? photo.plan_room) + '</td><td>' +
-        (label ? badge(label[0], label[1]) : '') + (photo.result && photo.result !== 'RECEIVED' ? ' ' + escape(photo.result) : '') + '</td><td>' +
-        escape(photo.photo_id ?? '—') + '</td><td>' + escape(photo.reject_reason || photoErrors[photo.error_code] || photo.message || '') + '</td></tr>';
+        (label ? badge(label[0], label[1]) : '') + (photo.result && photo.result !== 'RECEIVED' ? ' ' + escape(statusText(photo.result)) : '') + '</td><td>' +
+        escape(photo.reject_reason || photoErrors[photo.error_code] || photo.message || '') + '</td></tr>';
     }).join('') + '</tbody></table></div>' : '';
   const failed = photos.filter(photo => !sent.includes(photo) && photo.error_code);
   const failedList = failed.length ? '<div class="notice warning"><p>Ảnh chưa gửi được:</p><ul>' + failed.map(photo => '<li>' + escape(photo.name) + ': ' +
-    escape(photoErrors[photo.error_code] ?? photo.error_code) + (photo.message ? ' — ' + escape(photo.message) : '') + '</li>').join('') + '</ul></div>' : '';
+    escape(photoErrors[photo.error_code] ?? 'Chưa gửi được.') + (photo.message ? ' — ' + escape(photo.message) : '') + '</li>').join('') + '</ul></div>' : '';
   const notReadyList = notReady.length ? '<details class="fold"><summary>Ảnh không dùng được (' + notReady.length + ')</summary><ul>' +
     notReady.map(photo => '<li>' + escape((photo.folder_path ? photo.folder_path + ' / ' : '') + photo.name) + ': ' +
-      escape(localStatusLabels[photo.local_status] ?? photo.local_status) + '</li>').join('') + '</ul></details>' : '';
+      escape(localStatusLabels[photo.local_status] ?? 'Không dùng được') + '</li>').join('') + '</ul></details>' : '';
   return notices.join('') + buttons + roomTable + failedList + proposedTable + otherTable + sentTable + notReadyList +
     '<p class="subtle">Mọi ảnh vào hàng chờ của DIMO và chỉ hiện trên trang khách sạn sau khi quản lý DIMO bấm Duyệt.</p>';
 }
@@ -793,9 +795,9 @@ export function hotelContractsMarkup(property, candidates = []) {
       confirmed.map(item => {
         const dimoNote = item.dimo
           ? (item.dimo.scan_status && item.dimo.scan_status !== 'CLEAN'
-            ? badge('warning', scanStatusNotes[item.dimo.scan_status] ?? item.dimo.scan_status)
+            ? badge('warning', scanStatusNotes[item.dimo.scan_status] ?? 'DIMO đang kiểm tra tệp')
             : badge(item.dimo.result === 'INVALID' ? 'error' : item.dimo.result === 'PENDING' ? 'warning' : 'success',
-              item.dimo.message || item.dimo.result))
+              item.dimo.message || statusText(item.dimo.result)))
           : badge('info', 'Chưa đẩy lên DIMO');
         const retryBtn = item.dimo?.result === 'UPLOAD_NEEDED' && item.dimo?.upload_id
           ? '<button type="button" class="button secondary" data-dimo-action="upload-retry" data-ref="' + escape(item.ref) + '">Gửi lại tệp</button>'
@@ -857,7 +859,7 @@ export function dimoV3HotelsMarkup(hotels = [], selectedIds = new Set()) {
   return hotels.map(item => {
     const checked = selectedIds.has(item.id) ? ' checked' : '';
     const linkBadge = item.linked
-      ? badge('success', 'Đã liên kết DIMO: ' + item.dimo_hotel_id)
+      ? badge('success', 'Đã liên kết DIMO')
       : badge('warning', 'Chưa liên kết DIMO');
     const counts = [
       item.rate_sheet_count ? item.rate_sheet_count + ' bảng giá (' + item.rate_line_count + ' dòng)' : '',
@@ -883,7 +885,7 @@ export function dimoV3ResultMarkup(result) {
     const blocks = [];
     if (issues.length > 0) {
       const items = issues.map(issue => {
-        const prefix = issue.row_number > 0 ? 'Dòng ' + issue.row_number + (issue.record_id ? ' (' + issue.record_id + ')' : '') + ': ' : '';
+        const prefix = issue.row_number > 0 ? 'Dòng ' + issue.row_number + ': ' : '';
         return '<li>' + escape(prefix + (issue.message_vi || issue.message)) + '</li>';
       }).join('');
       blocks.push('<div class="notice error" role="alert"><strong>Không thể xuất tệp — có ' + issues.length + ' lỗi cần xử lý:</strong><ul>' + items + '</ul></div>');
@@ -900,7 +902,7 @@ export function dimoV3ResultMarkup(result) {
   const s = result.summary ?? {};
   const parts = Object.entries(s.byType ?? {})
     .filter(([, count]) => count > 0)
-    .map(([type, count]) => count + ' ' + (v3TypeLabels[type] ?? type).toLowerCase());
+    .map(([type, count]) => count + ' ' + (v3TypeLabels[type] ?? 'bản ghi khác').toLowerCase());
   const reviewNote = (s.reviewBlockers || s.reviewWarnings)
     ? '<p class="notice warning">Tệp có ' + (s.reviewBlockers || 0) + ' mục chặn duyệt và ' + (s.reviewWarnings || 0) + ' cảnh báo cần người duyệt xem lại trên DIMO.</p>'
     : '';
@@ -916,7 +918,7 @@ export function dimoV3ResultMarkup(result) {
           '<thead><tr><th>Loại</th><th>Hạng phòng</th><th>Giai đoạn</th><th>Loại ngày</th><th>Giá / nội dung cũ → mới</th><th>Mã cũ cần từ chối</th><th>Mã mới thay thế</th></tr></thead>' +
           '<tbody>' +
             replacements.map(item => '<tr>' +
-              '<td>' + escape(item.record_type_label || v3TypeLabels[item.record_type] || item.record_type) + '</td>' +
+              '<td>' + escape(item.record_type_label || v3TypeLabels[item.record_type] || 'Bản ghi') + '</td>' +
               '<td>' + escape(item.room || '—') + '</td>' +
               '<td>' + escape(item.period || '—') + '</td>' +
               '<td>' + escape(item.day_type || '—') + '</td>' +
@@ -949,8 +951,15 @@ export function priceLabelsMarkup(data, { error = null, loading = false } = {}) 
       ' Danh sách cần tìm giá sẽ mở khi DIMO cập nhật.</p>';
   }
   const items = data.items ?? [];
-  const counts = Object.entries(data.counts ?? {}).filter(([, n]) => n > 0)
-    .map(([status, n]) => badge(priceTone[status] ?? 'info', status + ': ' + n)).join(' ');
+  // One badge per DIMO label, counted over the hotels shown; price_status only picks the colour and the order.
+  const tally = new Map();
+  for (const item of items) {
+    const label = item.price_label || 'DIMO chưa ghi nhãn';
+    const entry = tally.get(label) ?? { tone: priceTone[item.price_status] ?? 'info', n: 0 };
+    entry.n++;
+    tally.set(label, entry);
+  }
+  const counts = [...tally].map(([label, { tone, n }]) => badge(tone, label + ': ' + n + ' khách sạn')).join(' ');
   const meta = '<p class="subtle">' + items.length + ' khách sạn cần tìm giá' +
     (data.awaiting_approval ? ' · bỏ qua ' + data.awaiting_approval + ' khách sạn có giá mới chờ DIMO duyệt' : '') +
     (data.unlabeled ? ' · ' + data.unlabeled + ' khách sạn DIMO chưa gắn nhãn' : '') +
@@ -966,9 +975,8 @@ export function priceLabelsMarkup(data, { error = null, loading = false } = {}) 
       : 'Chưa liên kết với khách sạn cục bộ';
     return '<tr data-price-hotel="' + escape(item.hotel_id) + '"><td><strong>' + escape(item.name) + '</strong>' +
       (item.province_city ? '<br><small class="subtle">' + escape(item.province_city) + '</small>' : '') +
-      '<br><small class="subtle">DIMO #' + escape(item.hotel_id) + '</small></td>' +
-      '<td>' + badge(priceTone[item.price_status] ?? 'info', item.price_label ?? item.price_status) +
-        (item.known_status ? '' : ' ' + badge('warning', 'Trạng thái lạ: ' + item.price_status)) + '</td>' +
+      '</td>' +
+      '<td>' + badge(priceTone[item.price_status] ?? 'info', item.price_label || 'DIMO chưa ghi nhãn') + '</td>' +
       '<td>' + escape(item.price_detail ?? '—') + '</td>' +
       '<td>' + escape(where) + '</td></tr>';
   }).join('');
