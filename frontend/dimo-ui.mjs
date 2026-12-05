@@ -406,6 +406,7 @@ export const rateIssueLabels = {
   image_text_not_confirmed: 'Chữ trong ảnh chưa đọc chắc chắn',
   property_not_in_source: 'Tên khách sạn không có trong nguồn',
   changed_after_verification: 'Đã đổi sau khi xác nhận',
+  package_not_room_rate: 'Gói combo / dịch vụ kèm — không phải hạng phòng',
 };
 const issueText = issue => issue.startsWith('ai: ') ? 'AI ghi chú: ' + issue.slice(4) : rateIssueLabels[issue] ?? issue;
 const rateMoney = value => value === null || value === undefined ? '—' : Number(value).toLocaleString('vi-VN');
@@ -413,6 +414,19 @@ const sheetStatus = sheet => sheet.verification === 'verified' ? badge('success'
   : sheet.verification === 'unverified' ? badge('info', 'Đã đối chiếu tệp') : badge('warning', 'Cần duyệt');
 function foldVi(value) {
   return String(value ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replaceAll('đ', 'd');
+}
+const packageRoomRe = /^(?:combo\b|goi\s+(?:dich\s+vu|combo|trai\s+nghiem|suc\s+khoe|wellness|nghi\s+duong|uu\s+dai|tron\s+goi|\d+\s*n\s*\d+\s*d)\b|package\b|phu\s+thu\b|dich\s+vu\s+(?:kem|di\s+kem|bo\s+sung)\b|extra\s*bed\b|giuong\s+phu\b|gala\s+dinner\b|tiec\s+gala\b|ve\s+(?:vao\s+cua|tham\s+quan|cap\s+treo|thuyen|vinwonders|safari)\b|bua\s+(?:an|trua|toi|sang)\b)/u;
+const packageUnitRe = /\b(?:combo|goi|package|dich\s+vu|ve|bua|suat|luot)\b|\d+\s*n\s*\d+\s*d\b/u;
+function isPackageLine(line) {
+  if (Array.isArray(line?.issues) && line.issues.includes('package_not_room_rate')) return true;
+  const room = foldVi(line?.room).trim();
+  const unit = foldVi(line?.unit).trim();
+  return packageRoomRe.test(room) || packageUnitRe.test(unit);
+}
+function isPackageSheet(sheet) {
+  if (Array.isArray(sheet?.issues) && sheet.issues.includes('package_not_room_rate')) return true;
+  const lines = sheet?.lines ?? [];
+  return lines.length > 0 && lines.every(isPackageLine);
 }
 const excludedGroupNoteRe = /(?:dat\s+doan|khach\s+doan|doan\s+tu|group|mice|booking\s*\/?\s*group)[^.;\n]{0,120}(?:bao\s+gia\s+rieng|lien\s+he|theo\s+yeu\s+cau|on\s+request|quoted\s+with\s+different|khong\s+ap\s+dung)/gu;
 function lineSegmentTag(line) {
@@ -434,14 +448,18 @@ function sheetScopeBadge(sheet) {
   const lines = sheet.lines ?? [];
   const rohCount = lines.filter(l => lineSegmentTag(l)?.[1]?.startsWith('ROH')).length;
   const gitCount = lines.filter(l => Boolean(lineSegmentTag(l))).length;
+  const hasFit = /\b(?:fit|khach\s+le)\b/u.test(f);
+  const hasGit = /\b(?:git|roh|run\s+of\s+house|khach\s+doan|doan\s+khach|gia\s+doan|doan\s+tap\s+the|khu\s+tap\s+the)\b/u.test(f);
+  if (isPackageSheet(sheet)) {
+    const groupSuffix = (gitCount > 0 || (hasGit && !hasFit)) ? ' · Đoàn tập thể (GIT)' : '';
+    return badge('warning', 'Gói combo / dịch vụ kèm' + groupSuffix + ' · không phải hạng phòng');
+  }
   if (lines.length > 0 && gitCount === lines.length) {
     return badge('warning', rohCount > 0 ? 'File giá ROH · Đoàn tập thể (GIT)' : 'File giá đoàn tập thể (GIT)');
   }
   if (gitCount > 0 && gitCount < lines.length) {
     return badge('info', 'Giá lữ hành + ' + gitCount + ' dòng ROH/đoàn');
   }
-  const hasFit = /\b(?:fit|khach\s+le)\b/u.test(f);
-  const hasGit = /\b(?:git|roh|run\s+of\s+house|khach\s+doan|doan\s+khach|gia\s+doan|doan\s+tap\s+the|khu\s+tap\s+the)\b/u.test(f);
   if (hasGit && !hasFit) return badge('warning', 'File giá đoàn tập thể / ROH (GIT)');
   if (hasFit && hasGit) return badge('info', 'Giá lữ hành · FIT & GIT');
   if (hasFit) return badge('info', 'Giá lữ hành · Khách lẻ (FIT)');
@@ -456,43 +474,98 @@ function openFileButton(kind, id, filename, label = 'Mở tệp gốc') {
     '" data-file-id="' + escape(id) + '" data-file-name="' + escape(filename ?? '') + '">' + escape(label) + '</button>';
 }
 
+// Strip a redundant "(01/01-24/04/2027)" date range from a season label when it merely repeats the line's stay dates.
+function cleanSeasonLabel(season, stayStart, stayEnd) {
+  const raw = String(season ?? '').trim();
+  if (!raw || !stayStart || !stayEnd) return raw;
+  const cleaned = raw
+    .replace(/\s*\(\s*\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s*[-–—]\s*\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s*\)/gu, '')
+    .replace(/\s{2,}/gu, ' ')
+    .replace(/\s*[-–—]\s*$/u, '')
+    .trim();
+  return cleaned || raw;
+}
+
+// Merge rows that share the exact same room, price, conditions and season name across split stay ranges
+// (e.g. Low Season 01/01-24/04 and 01/09-31/12) into one visual row while keeping all underlying stay ranges intact.
+function groupRateLinesForDisplay(lines) {
+  const groups = [];
+  const byKey = new Map();
+  for (const line of lines) {
+    const season = cleanSeasonLabel(line.season, line.stay_start, line.stay_end);
+    const key = JSON.stringify([
+      line.room ?? '', line.guests ?? null, line.occupancy ?? null, line.meal_plan ?? null,
+      line.price ?? null, line.currency ?? null, line.unit ?? null,
+      line.booking_start ?? null, line.booking_end ?? null,
+      line.day_type ?? null, line.days ?? null, season,
+      line.conditions?.other ?? null, line.status ?? null,
+      ...(Array.isArray(line.issues) ? [...line.issues].sort() : []),
+    ]);
+    let entry = byKey.get(key);
+    if (!entry) {
+      entry = { line, season, periods: [], excerpts: [] };
+      byKey.set(key, entry);
+      groups.push(entry);
+    }
+    const periodKey = (line.stay_start ?? '') + '..' + (line.stay_end ?? '');
+    if (!entry.periods.some(p => p.key === periodKey)) {
+      entry.periods.push({ key: periodKey, start: line.stay_start, end: line.stay_end });
+    }
+    if (line.excerpt && !entry.excerpts.includes(line.excerpt)) entry.excerpts.push(line.excerpt);
+  }
+  for (const entry of groups) {
+    entry.periods.sort((a, b) => String(a.start ?? '').localeCompare(String(b.start ?? '')));
+  }
+  return groups;
+}
+
 // Rate sheets of one hotel: every row with its quote from the file, and why a sheet is held back from DIMO.
 export function hotelRatesMarkup(property) {
   const sheets = property.rateSheets ?? [];
   if (!sheets.length) return '';
   const body = sheets.map(sheet => {
+    const pkgSheet = isPackageSheet(sheet);
     const issues = sheet.issues?.length
       ? '<ul class="notice warning rate-issues">' + sheet.issues.map(issue => '<li>' + escape(issueText(issue)) + '</li>').join('') + '</ul>' : '';
-    const rows = sheet.lines.map(line => {
+    const rows = groupRateLinesForDisplay(sheet.lines ?? []).map(({ line, season, periods, excerpts }) => {
       const segTag = lineSegmentTag(line);
+      const pkgTag = !pkgSheet && isPackageLine(line) ? badge('warning', 'Dịch vụ kèm · không phải hạng phòng') : '';
       const lineNote = line.conditions?.other ? '<br><small class="subtle">' + escape(line.conditions.other) + '</small>' : '';
-      const seasonNote = line.season ? '<br><small class="subtle">' + escape(line.season) + '</small>' : '';
+      const periodLines = periods.map(p => escape(range(p.start, p.end))).join('<br>');
+      const daysPart = line.days ? ' · ' + escape(line.days) : '';
+      const seasonNote = season ? '<br><small class="subtle">' + escape(season) + '</small>' : '';
       return '<tr' + (line.status === 'ok' ? '' : ' class="needs-review"') + '>' +
         '<td>' + escape(line.room) + (line.occupancy ? ' · ' + escape(line.occupancy) : '') +
           (line.meal_plan ? ' · ' + escape(line.meal_plan) : '') +
+          (pkgTag ? ' ' + pkgTag : '') +
           (segTag ? ' ' + badge(segTag[0], segTag[1]) : '') + lineNote + '</td>' +
         '<td>' + escape(line.guests ?? '—') + '</td>' +
         '<td class="num">' + escape(rateMoney(line.price)) + ' ' + escape(line.currency ?? '') + '</td>' +
         '<td>' + escape(line.unit ?? '—') + '</td>' +
-        '<td>' + escape(range(line.stay_start, line.stay_end)) + (line.days ? ' · ' + escape(line.days) : '') + seasonNote + '</td>' +
+        '<td>' + periodLines + daysPart + seasonNote + '</td>' +
         '<td>' + escape(line.booking_start || line.booking_end ? range(line.booking_start, line.booking_end) : '—') + '</td>' +
-        '<td><span class="quote">' + escape(line.excerpt) + '</span>' +
+        '<td><span class="quote">' + escape(excerpts[0] ?? line.excerpt ?? '') + '</span>' +
           (line.issues?.length ? '<br>' + line.issues.map(issue => badge('warning', issueText(issue))).join(' ') : '') + '</td></tr>';
     }).join('');
     const source = sheet.sources?.[0];
     const origin = source ? (source.source_kind === 'mail_file' ? 'Email: ' + (source.subject ?? '') : 'Zalo: ' + (source.group_name ?? '')) : '';
     const scope = sheetScopeBadge(sheet);
     const openBtn = openFileButton('rate_sheet', sheet.id, sheet.file_name);
-    const verify = sheet.verification !== 'verified'
+    const verify = !pkgSheet && sheet.verification !== 'verified'
       ? '<button type="button" class="button secondary" data-rate-action="verify" data-sheet-id="' + sheet.id + '" data-version="' + sheet.version +
         '">Xác nhận đúng với tệp</button>' : '';
+    const footNote = pkgSheet
+      ? '<p class="subtle">Tệp này là gói combo / dịch vụ kèm theo khách (không phải bảng giá hạng phòng) nên chỉ lưu tham khảo cục bộ, không gửi vào bảng giá phòng DIMO.</p>'
+      : sheet.verification === 'needs_review'
+        ? '<p class="subtle">Bảng này chưa được gửi lên DIMO. Hãy mở tệp gốc để so từng dòng trước khi xác nhận.</p>' : '';
     return '<div class="rate-sheet" data-rate-sheet="' + sheet.id + '">' +
       '<div class="contract-head"><strong>' + escape(sheet.rate_type_label ?? sheet.rate_type) + (sheet.title ? ' · ' + escape(sheet.title) : '') +
         '</strong> ' + sheetStatus(sheet) + (scope ? ' ' + scope : '') + (openBtn ? ' ' + openBtn : '') + '</div>' +
       '<p class="subtle">' + escape(sheet.file_name) + (origin ? ' · ' + escape(origin) : '') + ' · phiên bản ' + sheet.version + '</p>' + issues +
-      '<div class="table-scroll" tabindex="0" aria-label="Bảng giá có thể cuộn"><table class="rate-lines"><thead><tr><th>Hạng phòng</th><th>Khách</th><th>Giá</th><th>Đơn vị</th>' +
+      '<div class="table-scroll" tabindex="0" aria-label="Bảng giá có thể cuộn"><table class="rate-lines"><thead><tr><th>' +
+        (pkgSheet ? 'Gói combo / dịch vụ kèm' : 'Hạng phòng') + '</th><th>Khách</th><th>Giá</th><th>Đơn vị</th>' +
         '<th>Kỳ ở</th><th>Kỳ đặt</th><th>Trích dẫn từ tệp</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
-      (sheet.verification === 'needs_review' ? '<p class="subtle">Bảng này chưa được gửi lên DIMO. Hãy mở tệp gốc để so từng dòng trước khi xác nhận.</p>' : '') +
+      footNote +
       (verify ? '<div class="actions">' + verify + '</div>' : '') + '</div>';
   }).join('');
   return '<details class="fold" open><summary>Bảng giá TA / hợp đồng (' + sheets.length + ')</summary>' + body + '</details>';

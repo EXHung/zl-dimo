@@ -7,7 +7,7 @@ import { backfillProperties, hasColumn, hasTable, propertyRef } from './properti
 import { contractRef, validateContractFile } from './property-contracts.mjs';
 import { listHotelsNeedingNewPrices } from './dimo-price-labels.mjs';
 import { mapsForSync, placeUrlIssue } from './property-maps.mjs';
-import { rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
+import { isPackageOrServiceSheet, rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
 import { json, now, parse } from './runtime.mjs';
 import { ALBUM_URL_MAX, albumUrlIssue, parseAlbumUrl } from '../frontend/album-url.mjs';
 
@@ -499,6 +499,12 @@ export function collectPushData(db, dirs) {
       LEFT JOIN supplier_mail m ON m.id=f.mail_id WHERE s.sheet_id=? ORDER BY s.saved_at LIMIT 20`);
     for (const row of rows) {
       const ref = rateSheetRef(row);
+      const rawLines = lineStmt.all(row.id);
+      if (isPackageOrServiceSheet(row, rawLines)) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PACKAGE_NOT_ROOM',
+          message: 'Tệp ' + row.property + ' (' + row.file_name + ') là gói combo / dịch vụ kèm, không phải bảng giá hạng phòng nên không gửi vào bảng giá phòng DIMO.' });
+        continue;
+      }
       if (row.verification === 'needs_review') {
         localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_NEEDS_REVIEW',
           message: 'Bảng giá ' + row.property + ' (' + row.file_name + ') còn cần duyệt nên chưa gửi.' });
@@ -512,7 +518,7 @@ export function collectPushData(db, dirs) {
         continue;
       }
       const phone = propInfo.row.phone;
-      const lines = lineStmt.all(row.id).map(line => {
+      const lines = rawLines.map(line => {
         const conditions = parse(line.conditions ?? '{}');
         return cleanObject({
           room: line.room.slice(0, 250), guests: line.guests ?? undefined, occupancy: line.occupancy ?? undefined,

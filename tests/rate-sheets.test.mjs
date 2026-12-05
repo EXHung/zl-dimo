@@ -6,11 +6,11 @@ import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
 import { openStore, setSetting } from '../src/database.mjs';
 import { buildPushChunks, collectPushData, decideDimoPending, pushPayloadSchema, pushToDimo, readCachedPending } from '../src/dimo-sync.mjs';
-import { dimoPendingPageMarkup, dimoPushResultMarkup } from '../frontend/dimo-ui.mjs';
+import { dimoPendingPageMarkup, dimoPushResultMarkup, hotelRatesMarkup } from '../frontend/dimo-ui.mjs';
 import { pendingCount } from '../src/manual-scans.mjs';
 import { mapsForSync, placeUrlIssue, savePropertyLocation, confirmPropertyLocation } from '../src/property-maps.mjs';
-import { amountsIn, claimMailFiles, completeMailFile, listRateSheets, mailAiAllowed, mailPendingCount, readMailFile, saveRateSheet,
-  setMailAi, verifyRateSheet } from '../src/rate-sheets.mjs';
+import { amountsIn, claimMailFiles, completeMailFile, isPackageOrServiceLine, listRateSheets, mailAiAllowed, mailPendingCount,
+  readMailFile, saveRateSheet, setMailAi, verifyRateSheet } from '../src/rate-sheets.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
 import { paths, sha256 } from '../src/runtime.mjs';
 
@@ -440,4 +440,81 @@ test('a rate sheet attached in an approved Zalo group is saved with its group, m
   const [sheet] = listRateSheets(db);
   assert.deepEqual([sheet.sources[0].source_kind, sheet.sources[0].group_id, sheet.sources[0].message_id], ['attachment', 'hotel', message.id]);
   assert.equal(collectPushData(db, dirs).rateSheets[0].sources[0].channel, 'zalo');
+});
+
+test('bundled combos and add-on services are flagged as package_not_room_rate, separated in UI, and blocked from DIMO room push', async t => {
+  assert.equal(isPackageOrServiceLine({ room: 'Combo "An" (Phòng tập thể từ 5 khách/phòng, 2N1Đ)', unit: 'khách/combo 2N1Đ' }), true);
+  assert.equal(isPackageOrServiceLine({ room: 'Combo "Vui" (Phòng tập thể 12 khách/phòng, 2N1Đ)', unit: 'khách/combo 2N1Đ' }), true);
+  assert.equal(isPackageOrServiceLine({ room: 'Gói dịch vụ nghỉ dưỡng 2N1Đ', unit: 'khách/gói' }), true);
+  assert.equal(isPackageOrServiceLine({ room: 'Phụ thu Gala Dinner', unit: 'khách/suất' }), true);
+  assert.equal(isPackageOrServiceLine({ room: 'Deluxe Double', unit: 'phòng/đêm' }), false);
+  assert.equal(isPackageOrServiceLine({ room: 'DORM', unit: 'phòng/đêm' }), false);
+  assert.equal(isPackageOrServiceLine({ room: 'ROH (Superior/Deluxe >=10 phòng)', unit: 'phòng/đêm' }), false);
+
+  const { root, dirs, db } = store(t);
+  const comboDoc = wordFile([
+    'GÓI DỊCH VỤ KHU TẬP THỂ KHÁCH SẠN SÔNG XANH 2N1Đ',
+    'Áp dụng từ 01/01/2027 đến 31/12/2027 · Đơn vị tính: VNĐ/người lớn',
+  ], [
+    ['Gói combo', 'Giá'],
+    ['Combo An (từ 5 khách/phòng)', '1.190.000 VNĐ/người lớn'],
+    ['Combo Vui (12 khách/phòng)', '1.090.000 VNĐ/người lớn'],
+  ]);
+  mail(db, dirs, root, { key: 'mail-combo', name: 'SongXanh-Combo-2027.docx', bytes: comboDoc,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh' });
+  const [file] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, file.mail_file_id);
+  const saved = saveRateSheet(db, {
+    property: { name: 'Khách sạn Sông Xanh', province_city: 'Đà Nẵng' },
+    source: { mailFileId: file.mail_file_id },
+    rate_type: 'TA',
+    title: 'Gói dịch vụ khu tập thể 2N1Đ (Combo An & Vui)',
+    currency: 'VND',
+    stay_start: '2027-01-01',
+    stay_end: '2027-12-31',
+    sheet_excerpts: ['GÓI DỊCH VỤ KHU TẬP THỂ KHÁCH SẠN SÔNG XANH 2N1Đ', 'Áp dụng từ 01/01/2027 đến 31/12/2027 · Đơn vị tính: VNĐ/người lớn'],
+    lines: [
+      { room: 'Combo "An" (Phòng tập thể từ 5 khách/phòng, 2N1Đ)', guests: 1, meal_plan: 'FB', price: 1190000, currency: 'VND',
+        unit: 'khách/combo 2N1Đ', stay_start: '2027-01-01', stay_end: '2027-12-31',
+        excerpt: 'Combo An (từ 5 khách/phòng) | 1.190.000 VNĐ/người lớn' },
+    ],
+  });
+  assert.equal(saved.verification, 'needs_review');
+  assert.ok(saved.issues.includes('package_not_room_rate'));
+
+  const [sheet] = listRateSheets(db);
+  const html = hotelRatesMarkup({ rateSheets: [sheet] });
+  assert.match(html, /Gói combo \/ dịch vụ kèm · Đoàn tập thể \(GIT\) · không phải hạng phòng/u);
+  assert.match(html, /<th>Gói combo \/ dịch vụ kèm<\/th>/u);
+  assert.doesNotMatch(html, /<th>Hạng phòng<\/th>/u);
+  assert.doesNotMatch(html, /data-rate-action="verify"/u);
+
+  const push = collectPushData(db, dirs);
+  assert.equal(push.rateSheets.length, 0);
+  assert.equal(push.localWarnings.find(w => w.kind === 'rate_sheet').code, 'RATE_SHEET_PACKAGE_NOT_ROOM');
+});
+
+test('hotelRatesMarkup merges split-season rows with identical price into one visual row and drops redundant season dates', () => {
+  const html = hotelRatesMarkup({
+    rateSheets: [{
+      id: 7, rate_type: 'CONTRACT', title: 'Bảng giá 2027', file_name: 'tgt.jpg', version: 1, verification: 'verified', issues: [],
+      lines: [
+        { room: 'Superior Double', guests: null, occupancy: '1 giường 1.6m', meal_plan: 'BB', price: 620000, currency: 'VND', unit: 'phòng/đêm',
+          stay_start: '2027-01-01', stay_end: '2027-04-24', season: 'Thấp điểm (01/01-24/04/2027)', day_type: 'all', days: null,
+          conditions: {}, excerpt: 'SUPERIOR DOUBLE | 620.000 | 850.000', status: 'ok', issues: [] },
+        { room: 'Superior Double', guests: null, occupancy: '1 giường 1.6m', meal_plan: 'BB', price: 850000, currency: 'VND', unit: 'phòng/đêm',
+          stay_start: '2027-04-25', stay_end: '2027-08-31', season: 'Cao điểm (25/04-31/08/2027)', day_type: 'all', days: null,
+          conditions: {}, excerpt: 'SUPERIOR DOUBLE | 620.000 | 850.000', status: 'ok', issues: [] },
+        { room: 'Superior Double', guests: null, occupancy: '1 giường 1.6m', meal_plan: 'BB', price: 620000, currency: 'VND', unit: 'phòng/đêm',
+          stay_start: '2027-09-01', stay_end: '2027-12-31', season: 'Thấp điểm (01/09-31/12/2027)', day_type: 'all', days: null,
+          conditions: {}, excerpt: 'SUPERIOR DOUBLE | 620.000 | 850.000', status: 'ok', issues: [] },
+      ],
+    }],
+  });
+  const bodyRows = html.match(/<tbody>([\s\S]*?)<\/tbody>/)[1].match(/<tr(?:\s|>)/g) ?? [];
+  assert.equal(bodyRows.length, 2, 'split Low Season merges into one row beside High Season');
+  assert.match(html, /01\/01\/2027 – 24\/04\/2027<br>01\/09\/2027 – 31\/12\/2027<br><small class="subtle">Thấp điểm<\/small>/u);
+  assert.match(html, /25\/04\/2027 – 31\/08\/2027<br><small class="subtle">Cao điểm<\/small>/u);
+  assert.doesNotMatch(html, /Thấp điểm \(01\/01/u);
+  assert.doesNotMatch(html, /Cao điểm \(25\/04/u);
 });

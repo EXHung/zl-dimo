@@ -263,6 +263,20 @@ const currencyStated = (code, text) => {
   return value.includes(code.toLowerCase());
 };
 
+// Distinguish actual hotel room types from bundled combos / add-on services (e.g. "Combo An", "Combo Vui", "khách/combo 2N1Đ").
+const packageRoomRe = /^(?:combo\b|goi\s+(?:dich\s+vu|combo|trai\s+nghiem|suc\s+khoe|wellness|nghi\s+duong|uu\s+dai|tron\s+goi|\d+\s*n\s*\d+\s*d)\b|package\b|phu\s+thu\b|dich\s+vu\s+(?:kem|di\s+kem|bo\s+sung)\b|extra\s*bed\b|giuong\s+phu\b|gala\s+dinner\b|tiec\s+gala\b|ve\s+(?:vao\s+cua|tham\s+quan|cap\s+treo|thuyen|vinwonders|safari)\b|bua\s+(?:an|trua|toi|sang)\b)/u;
+const packageUnitRe = /\b(?:combo|goi|package|dich\s+vu|ve|bua|suat|luot)\b|\d+\s*n\s*\d+\s*d\b/u;
+export function isPackageOrServiceLine(line) {
+  const room = fold(String(line?.room ?? '')).trim();
+  const unit = fold(String(line?.unit ?? '')).trim();
+  return packageRoomRe.test(room) || packageUnitRe.test(unit);
+}
+export function isPackageOrServiceSheet(sheet, lines = sheet?.lines ?? []) {
+  const issues = Array.isArray(sheet?.issues) ? sheet.issues : (typeof sheet?.issues === 'string' ? parse(sheet.issues) : []);
+  if (Array.isArray(issues) && issues.includes('package_not_room_rate')) return true;
+  return Array.isArray(lines) && lines.length > 0 && lines.every(isPackageOrServiceLine);
+}
+
 // The model's unit must say what the file says: a price per night needs the file to name nights, per person persons.
 function unitIssue(unit, evidence) {
   if (!unit) return 'unit_missing';
@@ -345,6 +359,7 @@ export function checkRateSheet(db, input, { vision = true } = {}) {
     else if (!currencyStated(lineCurrency, line.excerpt + '\n' + sheetText)) issues.push('currency_not_stated');
     const unit = unitIssue(line.unit, line.excerpt + '\n' + sheetText);
     if (unit) issues.push(unit);
+    if (isPackageOrServiceLine(line)) issues.push('package_not_room_rate');
     const stayStart = line.stay_start ?? value.stay_start ?? null;
     const stayEnd = line.stay_end ?? value.stay_end ?? null;
     // "Từ 01/01/2027" with no end is a usable price from its start date (DIMO's open period); only a missing start is a gap.
