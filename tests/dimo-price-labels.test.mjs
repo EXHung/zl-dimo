@@ -154,11 +154,13 @@ test('an older DIMO without price_status turns the list off with one notice and 
   const result = await listHotelsNeedingNewPrices(client, { now: () => new Date('2026-12-05T00:00:00Z') });
   assert.equal(result.supported, false);
   assert.equal(result.code, 'PRICE_LABELS_UNSUPPORTED');
-  assert.equal(result.message, 'DIMO chưa hỗ trợ nhãn hạn giá.');
+  assert.equal(result.message, 'DIMO chưa ghi nhãn hạn giá: máy chủ DIMO chưa có bản mới.');
   assert.deepEqual(result.items, []);
   assert.equal(requests.length, 1, 'only the per_page=1 probe; no filtered walk over every hotel');
   const html = priceLabelsMarkup(result);
-  assert.match(html, /DIMO chưa hỗ trợ nhãn hạn giá\./u);
+  // Production DIMO today: no error, just "DIMO chưa ghi nhãn".
+  assert.match(html, /DIMO chưa ghi nhãn/u);
+  assert.doesNotMatch(html, /role="alert"|notice error|undefined|null|price_status/u);
   assert.doesNotMatch(html, /<table/u);
 
   const { client: labelled } = await fakeDimo(t);

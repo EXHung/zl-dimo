@@ -108,7 +108,7 @@ function localHints(db, hotelIds) {
   return hints;
 }
 
-export const PRICE_LABELS_UNSUPPORTED_MESSAGE = 'DIMO chưa hỗ trợ nhãn hạn giá.';
+export const PRICE_LABELS_UNSUPPORTED_MESSAGE = 'DIMO chưa ghi nhãn hạn giá: máy chủ DIMO chưa có bản mới.';
 const unsupported = now => ({
   supported: false, code: 'PRICE_LABELS_UNSUPPORTED', message: PRICE_LABELS_UNSUPPORTED_MESSAGE,
   items: [], counts: {}, awaiting_approval: 0, unlabeled: 0, truncated: false, fetched_at: now().toISOString(),

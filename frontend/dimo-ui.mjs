@@ -948,7 +948,7 @@ export function priceLabelsMarkup(data, { error = null, loading = false } = {}) 
   }
   // An older DIMO has no labels: say so once and show no list. Its full hotel list is not a filtered result.
   if (data.supported === false) {
-    return '<p class="notice warning" role="status" data-price-labels-unsupported>' + escape(data.message ?? 'DIMO chưa hỗ trợ nhãn hạn giá.') +
+    return '<p class="notice warning" role="status" data-price-labels-unsupported>' + escape(data.message ?? 'DIMO chưa ghi nhãn hạn giá: máy chủ DIMO chưa có bản mới.') +
       ' Danh sách cần tìm giá sẽ mở khi DIMO cập nhật.</p>';
   }
   const items = data.items ?? [];
