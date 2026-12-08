@@ -28,7 +28,7 @@ import { buildReport, renderReport, writeReport } from './reporting.mjs';
 import { codeStamp, json, localDate, nativeCommand, parse, paths, project } from './runtime.mjs';
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
-import { connectDimo, dimoClient, disconnectDimo, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
+import { checkTypedDimoHotels, connectDimo, dimoClient, disconnectDimo, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
 import { createDriveClient, driveSignIn, driveTokenProvider } from './gdrive.mjs';
 import { createImageWorker } from './photo-images.mjs';
 import { codexRoomClassifier } from './room-photo-ai.mjs';
@@ -589,6 +589,7 @@ async function run() {
           const overrides = options['target-hotel-id'] || options['expected-name']
             ? { [propId]: { targetHotelId: options['target-hotel-id'], expectedName: options['expected-name'] } }
             : {};
+          await checkTypedDimoHotels(db, secretStore, overrides);
           const previousCsv = options.previous ? readFileSync(options.previous, 'utf8') : null;
           const res = exportHotelsV3Csv(db, { propertyIds: [propId], targetOverrides: overrides, previousCsv });
           if (res.ok && options.out) {

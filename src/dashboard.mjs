@@ -36,7 +36,7 @@ import { createDriveClient, DriveError, driveSignIn, driveTokenProvider } from '
 import { createImageWorker } from './photo-images.mjs';
 import { codexRoomClassifier } from './room-photo-ai.mjs';
 import { editRoomPhotoPlan, photoThumb, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
-import { connectDimo, decideDimoPending, decideDimoPendingBatch, dimoClient, disconnectDimo, fetchDimoPending,
+import { checkTypedDimoHotels, connectDimo, decideDimoPending, decideDimoPendingBatch, dimoClient, disconnectDimo, fetchDimoPending,
   getDimoConnection, promotionDimoStatuses, pushToDimo, refreshDimoPromotions, resumeDimoRun,
   listDimoHotelsNeedingPrices, retryContractUpload, searchDimoHotels } from './dimo-sync.mjs';
 import { listOfferPosts, OFFER_SCOPE, offerPost, offerPostAction, offerPublishSetting, publishOfferPosts, refreshOfferPosts,
@@ -778,6 +778,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
           includeSupplierUpdates: z.boolean().optional(),
           previousCsv: z.string().max(2 * 1024 * 1024).nullable().optional(),
         }).parse(await body(request, 2 * 1024 * 1024 + 65536));
+        await checkTypedDimoHotels(db, secretStore, input.targetOverrides, { clientFactory: dimoClientFactory });
         let previousCsv = input.previousCsv;
         if (previousCsv === undefined) {
           const saved = setting(db, 'dimo_v3_last_exports', {});

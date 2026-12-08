@@ -381,6 +381,7 @@ test('contract v2 replies: a rate sheet waits for its hotel, Maps outcomes are k
     },
     getPending: async () => ({ items: pending }),
     listPromotions: async () => ({ items: [] }),
+    searchHotels: async () => ({ items: [{ hotel_id: '214', name: 'Sông Xanh' }], total: 1, page: 1, per_page: 100 }),
   };
   const secretStore = { read: async () => 'zlk_test.secret' };
   const options = { clientFactory: () => fake };

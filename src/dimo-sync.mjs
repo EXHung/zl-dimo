@@ -5,7 +5,7 @@ import { createDimoClient, DEFAULT_DIMO_BASE_URL, DimoApiError, MAX_CONTRACT_BYT
 import { parseDimoApiKey } from './dimo-secret.mjs';
 import { backfillProperties, hasColumn, hasTable, propertyRef } from './properties.mjs';
 import { contractRef, validateContractFile } from './property-contracts.mjs';
-import { listHotelsNeedingNewPrices } from './dimo-price-labels.mjs';
+import { fetchAllHotels, listHotelsNeedingNewPrices } from './dimo-price-labels.mjs';
 import { mapsForSync, placeUrlIssue } from './property-maps.mjs';
 import { rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
 import { hasNoRoomLines, rateLineKind } from '../frontend/rate-line-kind.mjs';
@@ -1038,11 +1038,52 @@ export async function listDimoHotelsNeedingPrices(db, secretStore, { province = 
   return listHotelsNeedingNewPrices(client, { db, province, signal });
 }
 
+// A new link may only point at a hotel DIMO lists in GET /hotels right now. DIMO hides duplicates there, but an old
+// suggestion or a typed id can still name one. `hotels` is [{ id, name }]; nothing is sent when one is not listed.
+async function requireListedHotels(client, hotels, { signal = undefined } = {}) {
+  const wanted = new Map(hotels.filter(hotel => hotel.id).map(hotel => [String(hotel.id), hotel.name ?? null]));
+  if (!wanted.size) return;
+  const listed = new Set((await fetchAllHotels(client, {}, { signal })).items.map(item => String(item?.hotel_id ?? item?.id)));
+  const missing = [...wanted].filter(([id]) => !listed.has(id));
+  if (!missing.length) return;
+  const names = missing.map(([, name]) => name).filter(Boolean).slice(0, 3).map(name => '"' + name + '"').join(', ');
+  throw new DimoApiError('DIMO_HOTEL_NOT_LISTED', {
+    status: 409,
+    dimoMessage: 'Khách sạn ' + (names ? names + ' ' : 'đã chọn ') + 'không có trong danh sách khách sạn của DIMO (có thể đã ẩn vì trùng). ' +
+      'Chưa gửi gì lên DIMO. Hãy tìm và chọn khách sạn khác.',
+  });
+}
+
+// The DIMO hotels these decisions would link to: the one picked by hand, or the one DIMO suggested.
+async function hotelsToLink(db, client, decisions, { signal = undefined } = {}) {
+  const linking = decisions.filter(item => ['SELECT_HOTEL', 'LINK', 'LINK_ALSO', 'OVERWRITE'].includes(item.action));
+  if (!linking.length) return [];
+  let pending = readCachedPending(db);
+  if (linking.some(item => !pending.some(entry => entry.pending_id === item.pending_id))) {
+    pending = (await client.getPending({ signal }))?.items ?? [];
+  }
+  return linking.flatMap(item => {
+    const entry = pending.find(row => row.pending_id === item.pending_id);
+    if (item.dimo_hotel_id) {
+      const known = [entry?.dimo, ...(entry?.candidates ?? [])].find(hotel => String(hotel?.hotel_id) === String(item.dimo_hotel_id));
+      return [{ id: item.dimo_hotel_id, name: known?.name }];
+    }
+    return entry?.kind === 'hotel' && entry.dimo?.hotel_id ? [{ id: entry.dimo.hotel_id, name: entry.dimo.name }] : [];
+  });
+}
+
+// CSV v3: ids typed by hand for hotels that are not linked yet. Without typed ids DIMO is not called.
+export async function checkTypedDimoHotels(db, secretStore, targetOverrides, { clientFactory = createDimoClient, signal = undefined } = {}) {
+  const hotels = Object.values(targetOverrides ?? {}).filter(item => item?.targetHotelId).map(item => ({ id: item.targetHotelId, name: item.expectedName }));
+  if (hotels.length) await requireListedHotels(await dimoClient(db, secretStore, { clientFactory }), hotels, { signal });
+}
+
 export async function decideDimoPending(db, dirs, secretStore, pendingId, payload, {
   clientFactory = createDimoClient,
   signal = undefined,
 } = {}) {
   const client = await dimoClient(db, secretStore, { clientFactory });
+  await requireListedHotels(client, await hotelsToLink(db, client, [{ ...payload, pending_id: pendingId }], { signal }), { signal });
   try {
     const response = await client.decidePending(pendingId, payload, { signal });
     const results = Array.isArray(response?.results) ? response.results : [];
@@ -1094,6 +1135,7 @@ export async function decideDimoPendingBatch(db, dirs, secretStore, decisions, {
 } = {}) {
   if (!Array.isArray(decisions) || !decisions.length || decisions.length > 100) throw new Error('INVALID_ARGUMENTS');
   const client = await dimoClient(db, secretStore, { clientFactory });
+  await requireListedHotels(client, await hotelsToLink(db, client, decisions, { signal }), { signal });
   const response = await client.decidePendingBatch(decisions, { signal });
   const items = Array.isArray(response?.items) ? response.items : [];
   for (const entry of items) {
