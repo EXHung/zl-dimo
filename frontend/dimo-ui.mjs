@@ -909,7 +909,7 @@ export function dimoV3ResultMarkup(result) {
     if (found) found.count++;
     else groupedReplacements.push({ key, item, count: 1 });
   }
-  const rejectSteps = 'Mở khách sạn trên DIMO → tab Hợp đồng → mục Giá phòng (hoặc mục phụ thu) → tìm dòng cũ ở trên → ' +
+  const rejectSteps = 'Mở khách sạn trên DIMO → tab Hợp đồng → mục Giá phòng (hoặc mục phụ thu) → tìm dòng cũ ở bảng dưới → ' +
     'bấm nút cuối dòng (dòng đã duyệt có nút "Thu hồi duyệt", dòng chưa duyệt có nút "Duyệt / từ chối" hoặc "Từ chối") → ' +
     'chọn Từ chối → ghi lý do, ví dụ "Đã có bảng giá mới thay thế" → Lưu quyết định.';
   const replacementsBox = replacements.length

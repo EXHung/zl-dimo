@@ -1262,7 +1262,7 @@ test('buildReplacementList detects versioned ROOM_RATE, CHARGE, and POLICY repla
   assert.match(text, /Deluxe Double · Thấp điểm 2027 · 01\/01\/2027 – 30\/06\/2027 · ngày thường \(CN, T2, T3, T4, T5\) · 1\.850\.000 ₫ \(nguồn: 1\.850\.000\)/u);
   assert.match(text, /1\.950\.000 ₫/u);
   assert.match(text, /Từ chối 2 dòng giống nhau/u);
-  assert.match(text, /tab Hợp đồng → mục Giá phòng/u);
+  assert.match(text, /tab Hợp đồng → mục Giá phòng .hoặc mục phụ thu. → tìm dòng cũ ở bảng dưới/u);
   assert.match(text, /Đã có bảng giá mới thay thế/u);
   assert.equal(looksLikeCode(text.replace('lanrung-v2-thay-the.md', '').replace('lanrung-v2.csv', '')), false, text);
 
