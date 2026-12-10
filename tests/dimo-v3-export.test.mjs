@@ -294,16 +294,6 @@ test('JS validator matches Python hotel_contract_v3.py on sample CSV and every v
       expectValid: false,
       csv: mutateRow(6, p => { p.market_scope = 'FOREIGN_MARKET'; }),
     },
-    {
-      name: 'rate_weekday_missing_days_of_week',
-      expectValid: false,
-      csv: mutateRow(6, p => { p.day_applicability = 'WEEKDAY'; p.days_of_week = null; }),
-    },
-    {
-      name: 'rate_weekend_missing_days_of_week',
-      expectValid: false,
-      csv: mutateRow(6, p => { p.day_applicability = 'WEEKEND'; p.days_of_week = null; }),
-    },
     // CHARGE cross-field rules
     {
       name: 'charge_blocked_without_reason',
@@ -1884,4 +1874,113 @@ test('Rule 4.4: checkCrossDocumentRateOverlap catches overlapping BASE_SEASONAL 
   const foreignDisjoint = parseRows(parseCsvText(buildCsv({ f3Market: 'FOREIGN_MARKET' }))).records;
   assert.equal(checkCrossDocumentRateOverlap(foreignDisjoint).length, 0);
   assert.equal(checkCrossDocumentRateOverlap([]).length, 0);
+});
+
+test('Buoc 12e: WEEKDAY/WEEKEND rates missing explicit days export as CANDIDATE with null days_of_week and source wording in conditions', async t => {
+  const baseRows = parseCsvText(readFileSync(SAMPLE_CSV, 'utf8'));
+  const schemaRows = [
+    ...baseRows.slice(0, 6),
+    [SCHEMA_VERSION, 'ROOM_RATE', 'rate_dlx_low_wd', 'lanrung', 'CREATE', dumpsPayload({
+      ...JSON.parse(baseRows[6][5]),
+      day_applicability: 'WEEKDAY',
+      days_of_week: null,
+      conditions: "Bảng giá ghi 'Đầu tuần/Trong tuần', không ghi rõ là những ngày nào.",
+    })],
+    [SCHEMA_VERSION, 'ROOM_RATE', 'rate_dlx_low_we', 'lanrung', 'CREATE', dumpsPayload({
+      ...JSON.parse(baseRows[6][5]),
+      day_applicability: 'WEEKEND',
+      days_of_week: null,
+      amount: '2150000',
+      raw_amount_text: '2.150.000',
+      conditions: "Bảng giá ghi 'Cuối tuần', không ghi rõ là những ngày nào.",
+    })],
+    ...baseRows.slice(7),
+  ];
+  const schemaCheck = validateForZlDimoExport(serializeCsvRows(schemaRows));
+  assert.equal(schemaCheck.issues.length, 0, JSON.stringify(schemaCheck.issues));
+  assert.equal(schemaCheck.warnings.length, 0, JSON.stringify(schemaCheck.warnings));
+  assert.equal(schemaCheck.canExport, true);
+
+  const { root, dirs, db } = makeStore(t);
+  const docxBytes = wordFile([
+    'BẢNG GIÁ TA 2027 - KHÁCH SẠN SAO BIỂN (NỘI ĐỊA)',
+    'Tháng 5 (01/05/2027 – 31/05/2027); Tháng 6 (01/06/2027 – 30/06/2027).',
+    'Đơn vị tính: VNĐ, giá phòng/đêm (VND/phòng/đêm), đã bao gồm ăn sáng, VAT và phí phục vụ.',
+  ], [
+    ['Hạng phòng', 'Mùa', 'Ngày', 'Giá'],
+    ['Deluxe', 'Tháng 5', 'Đầu tuần', '1.600.000'],
+    ['Deluxe', 'Tháng 5', 'Cuối tuần', '2.000.000'],
+    ['Deluxe', 'Tháng 6', 'Cuối tuần (T6-T7)', '2.400.000'],
+  ]);
+  importDocx(db, dirs, root, { key: 'm-dow', name: 'BangGia-SaoBien-2027.docx', bytes: docxBytes, body: 'Khách sạn Sao Biển' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+
+  const saved = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id },
+    property: { name: 'Khách sạn Sao Biển', province_city: 'Quảng Bình' },
+    rate_type: 'TA', title: 'Bảng giá TA 2027 nội địa', currency: 'VND',
+    stay_start: '2027-05-01', stay_end: '2027-06-30',
+    sheet_excerpts: [
+      'Tháng 5 (01/05/2027 – 31/05/2027); Tháng 6 (01/06/2027 – 30/06/2027).',
+      'Đơn vị tính: VNĐ, giá phòng/đêm (VND/phòng/đêm), đã bao gồm ăn sáng, VAT và phí phục vụ.',
+    ],
+    conditions: { inclusions: 'Đã bao gồm ăn sáng', taxes_fees: 'Đã bao gồm VAT và phí phục vụ' },
+    lines: [
+      { room: 'Deluxe', guests: 2, meal_plan: 'BB', price: 1600000, unit: 'phòng/đêm', stay_start: '2027-05-01', stay_end: '2027-05-31', season: 'Tháng 5', day_type: 'weekday', days: 'Đầu tuần', excerpt: 'Deluxe | Tháng 5 | Đầu tuần | 1.600.000' },
+      { room: 'Deluxe', guests: 2, meal_plan: 'BB', price: 2000000, unit: 'phòng/đêm', stay_start: '2027-05-01', stay_end: '2027-05-31', season: 'Tháng 5', day_type: 'weekend', days: 'Cuối tuần', excerpt: 'Deluxe | Tháng 5 | Cuối tuần | 2.000.000' },
+      { room: 'Deluxe', guests: 2, meal_plan: 'BB', price: 2400000, unit: 'phòng/đêm', stay_start: '2027-06-01', stay_end: '2027-06-30', season: 'Tháng 6', day_type: 'weekend', days: 'T6-T7', excerpt: 'Deluxe | Tháng 6 | Cuối tuần (T6-T7) | 2.400.000' },
+    ],
+  }, { engine: 'codex' });
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(saved.property_id);
+  linkHotel(db, prop.property_key, '28');
+
+  const exported = exportHotelV3Csv(db, saved.property_id, { targetHotelId: '28', expectedName: 'Khách sạn Sao Biển' });
+  assert.equal(exported.ok, true, JSON.stringify({ issues: exported.validation.issues, warnings: exported.validation.warnings }));
+  const parsed = validateCsvText(exported.csv);
+  const rates = parsed.records.filter(r => r.record_type === 'ROOM_RATE');
+  assert.equal(rates.length, 3);
+  const wdUnspec = rates.find(r => r.payload.day_applicability === 'WEEKDAY');
+  const weUnspec = rates.find(r => r.payload.day_applicability === 'WEEKEND' && r.payload.amount === '2000000');
+  const weExplicit = rates.find(r => r.payload.day_applicability === 'WEEKEND' && r.payload.amount === '2400000');
+
+  assert.equal(wdUnspec.payload.effective_state, 'CANDIDATE');
+  assert.equal(wdUnspec.payload.blocked_reason, null);
+  assert.equal(wdUnspec.payload.days_of_week, null);
+  assert.match(wdUnspec.payload.conditions, /Đầu tuần/u);
+  assert.match(wdUnspec.payload.conditions, /không ghi rõ là những ngày nào/u);
+
+  assert.equal(weUnspec.payload.effective_state, 'CANDIDATE');
+  assert.equal(weUnspec.payload.blocked_reason, null);
+  assert.equal(weUnspec.payload.days_of_week, null);
+  assert.match(weUnspec.payload.conditions, /Cuối tuần/u);
+  assert.match(weUnspec.payload.conditions, /không ghi rõ là những ngày nào/u);
+
+  assert.equal(weExplicit.payload.effective_state, 'CANDIDATE');
+  assert.equal(weExplicit.payload.days_of_week, 'FRI,SAT');
+  assert.equal(weExplicit.payload.conditions, null);
+
+  const reviews = parsed.records.filter(r => r.record_type === 'REVIEW_ITEM');
+  assert.equal(reviews.filter(r => r.payload.severity === 'BLOCKER').length, 0);
+  const srcId = parsed.records.find(r => r.record_type === 'SOURCE_DOCUMENT').record_id;
+  const dowWarnings = reviews.filter(r => r.payload.kind === 'AMBIGUITY' && r.payload.severity === 'WARNING' && /chưa nêu thứ cụ thể/u.test(r.payload.subject));
+  assert.equal(dowWarnings.length, 1);
+  assert.deepEqual(dowWarnings[0].payload.related_records, [srcId]);
+
+  // Replacement pairing matches legacy .r12c BLOCKED ('(không định nghĩa)') with .r12e CANDIDATE (null)
+  const makePairCsv = ({ suffix, dow, eff, blockedReason, cond }) => serializeCsvRows([
+    HEADER,
+    ['3.0.0', 'HOTEL_LINK', `28.link.${suffix}`, '28', 'LINK', dumpsPayload({ target_hotel_id: '28', expected_name: 'Sea Star Quảng Bình', source_url: 'https://dimotravel.vn/admin/hotels/28', identity_evidence: 'Khớp' })],
+    ['3.0.0', 'SOURCE_DOCUMENT', `28.f1.src.${suffix}`, '28', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://28', filename: 'file_1.pdf', sha256: 'a'.repeat(64), media_type: 'application/pdf', page_count: 1, document_kind: 'RATE_SHEET', title: 'SeaStar 2026', market_scope: 'UNSPECIFIED', market_note: null, language: 'vi', issue_date: null, stay_from: '2026-01-01', stay_to: '2026-12-31', booking_from: null, booking_to: null, validity_note: '2026', signed_status: 'NOT_A_CONTRACT', inclusion: 'IMPORTABLE', exclusion_reason: null, sequence_no: 1 })],
+    ['3.0.0', 'ROOM_CATEGORY', `28.f1.rm.dkob.${suffix}`, '28', 'CREATE', dumpsPayload({ source_ref: `28.f1.src.${suffix}`, page_ref: 'p1', source_excerpt: 'Deluxe Ocean', original_name: 'Deluxe Ocean', normalized_name: 'Deluxe Ocean', bed_config: null, size_m2: null, room_count: 30, max_adults: null, max_children: null, max_occupancy: null, view_note: null, features: null, same_category_as: null, alias_evidence: null })],
+    ['3.0.0', 'RATE_PLAN', `28.f1.plan.BB.${suffix}`, '28', 'CREATE', dumpsPayload({ source_ref: `28.f1.src.${suffix}`, page_ref: 'p1', source_excerpt: 'BB', code: 'BB', name: 'BB', meal_basis: 'BB', inclusions: null, package_conditions: null })],
+    ['3.0.0', 'PERIOD', `28.f1.per.M1.${suffix}`, '28', 'CREATE', dumpsPayload({ source_ref: `28.f1.src.${suffix}`, page_ref: 'p1', source_excerpt: '3/5-17/5', group_code: 'M1', label: '3/5/2026 đến 17/5/2026', kind: 'SEASON', start_date: '2026-05-03', end_date: '2026-05-17', raw_text: '3/5/2026 đến 17/5/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'ROOM_RATE', `28.f1.rm.dkob.m1wd.${suffix}`, '28', 'CREATE', dumpsPayload({ source_ref: `28.f1.src.${suffix}`, page_ref: 'p1', source_excerpt: '1,600,000', room_ref: `28.f1.rm.dkob.${suffix}`, rate_plan_ref: `28.f1.plan.BB.${suffix}`, period_group: 'M1', rate_kind: 'BASE_SEASONAL', market_scope: 'UNSPECIFIED', booking_segment: 'UNSPECIFIED', segment_rule: null, booking_window_group: null, day_applicability: 'WEEKDAY', days_of_week: dow, holiday_rule: 'NOT_STATED', occupancy: null, meal_basis: 'BB', currency: 'VND', amount: '1600000', raw_amount_text: '1,600,000', charge_unit: 'ROOM_NIGHT', tax_status: 'INCLUDED', service_charge_status: 'INCLUDED', min_stay_nights: null, conditions: cond, effective_state: eff, blocked_reason: blockedReason })],
+  ]);
+  const prev28 = makePairCsv({ suffix: 'r12c', dow: '(không định nghĩa)', eff: 'BLOCKED', blockedReason: 'Không rõ thứ', cond: 'Giá lữ hành.' });
+  const curr28 = makePairCsv({ suffix: 'r12e', dow: null, eff: 'CANDIDATE', blockedReason: null, cond: "Giá lữ hành. Bảng giá ghi 'Đầu tuần/Trong tuần' và 'Cuối tuần', không ghi rõ là những ngày nào." });
+  const reps = buildReplacementList(prev28, curr28);
+  assert.equal(reps.length, 1);
+  assert.equal(reps[0].old_record_id, '28.f1.rm.dkob.m1wd.r12c');
+  assert.equal(reps[0].new_record_id, '28.f1.rm.dkob.m1wd.r12e');
 });

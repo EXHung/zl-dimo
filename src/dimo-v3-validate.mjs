@@ -374,9 +374,8 @@ export function validatePayload(recordType, payload) {
         errors.push('foreign-market rates cannot be CANDIDATE');
       }
     }
-    if (p.day_applicability !== 'ALL_DAYS' && !p.days_of_week) {
-      errors.push('WEEKDAY/WEEKEND needs days_of_week exactly as the source defines them');
-    }
+    // DIMO owner decision (10/12/2026, Bước 12e): WEEKDAY/WEEKEND rates may leave days_of_week null when the
+    // source does not specify exact days of week (vendor/dimo/hotel_contract_v3.py snapshot 02/12/2026 still checks it).
   }
   if (recordType === 'CHARGE') {
     if (p.effective_state === 'BLOCKED' && !p.blocked_reason) {

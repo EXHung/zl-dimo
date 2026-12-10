@@ -251,6 +251,27 @@ export function normalizeDaysOfWeek(raw) {
   return out.length ? out.join(',') : null;
 }
 
+const UNSPECIFIED_DAY_PLACEHOLDER_RE = /^\(?.*(?:khong\s+dinh\s+nghia|chua\s+dinh\s+nghia|khong\s+ro|chua\s+ro).*\)?$/u;
+const SOURCE_DAY_PHRASE_RE = /(?:đầu\s+tuần(?:\s*\/\s*trong\s+tuần)?|trong\s+tuần(?:\s*\/\s*đầu\s+tuần)?|ngày\s+thường|cuối\s+tuần|weekdays?|weekends?)/iu;
+
+function unspecifiedDayConditionNote(rawDays, dayType, excerpt) {
+  const cleanedRaw = cleanText(rawDays, 80);
+  const usableRaw = cleanedRaw && !UNSPECIFIED_DAY_PLACEHOLDER_RE.test(fold(cleanedRaw)) ? cleanedRaw : null;
+  const fromExcerpt = excerpt ? cleanText(SOURCE_DAY_PHRASE_RE.exec(String(excerpt))?.[0], 80) : null;
+  const label = usableRaw || fromExcerpt || (dayType === 'weekday' ? 'Trong tuần/Đầu tuần' : 'Cuối tuần');
+  return `Bảng giá ghi '${label}', không ghi rõ là những ngày nào.`;
+}
+
+function appendConditionNote(base, note) {
+  if (!note) return base ?? null;
+  const cleanBase = cleanText(base, 2000);
+  if (!cleanBase) return note;
+  const foldedBase = fold(cleanBase);
+  if (foldedBase.includes(fold(note)) || foldedBase.includes('khong ghi ro la nhung ngay nao')) return cleanBase;
+  const sep = /[.!?…;]\s*$/u.test(cleanBase) ? ' ' : '. ';
+  return `${cleanBase}${sep}${note}`;
+}
+
 function classifyUnit(rawUnit) {
   if (!rawUnit) return { kind: 'missing', raw: null };
   const f = fold(String(rawUnit));
@@ -1292,6 +1313,8 @@ function buildHotelRecords(db, property, options = {}) {
     const sheetNotes = conditionNotesCollector();
     const sheetExcludesHolidayIds = [];
     let sheetHasHolidayPeriod = false;
+    const sheetUnspecifiedDayLabels = new Set();
+    let sheetUnspecifiedDayCount = 0;
     for (const line of sheet.lines ?? []) {
       const pageRef = Number.isInteger(line.page) && line.page > 0 ? `p${line.page}` : 'p1';
       const lineKind = rateLineKind(line);
@@ -1409,13 +1432,23 @@ function buildHotelRecords(db, property, options = {}) {
       if (bookingWindowGroup && conflictedPeriodGroups.has(bookingWindowGroup)) {
         lineBlockedReasons.push(conflictedPeriodGroups.get(bookingWindowGroup));
       }
+      let unspecifiedDayNote = null;
       if (line.day_type === 'weekday' || line.day_type === 'weekend') {
+        dayApplicability = line.day_type === 'weekday' ? 'WEEKDAY' : 'WEEKEND';
         const normalizedDays = normalizeDaysOfWeek(line.days);
         if (normalizedDays) {
-          dayApplicability = line.day_type === 'weekday' ? 'WEEKDAY' : 'WEEKEND';
           daysOfWeek = normalizedDays;
         } else {
-          lineBlockedReasons.push('Nguồn ghi giá đầu tuần/cuối tuần nhưng không định nghĩa rõ các thứ trong tuần.');
+          // Owner decision (10/12/2026, Bước 12e): keep WEEKDAY/WEEKEND with null days_of_week as CANDIDATE
+          // and preserve source wording in conditions instead of blocking.
+          daysOfWeek = null;
+          unspecifiedDayNote = unspecifiedDayConditionNote(line.days, line.day_type, line.excerpt);
+          sheetUnspecifiedDayCount++;
+          const labelSrc = cleanText(line.days, 80) && !UNSPECIFIED_DAY_PLACEHOLDER_RE.test(fold(String(line.days)))
+            ? cleanText(line.days, 80)
+            : (SOURCE_DAY_PHRASE_RE.exec(String(line.excerpt ?? ''))?.[0]
+              || (line.day_type === 'weekday' ? 'Trong tuần/Đầu tuần' : 'Cuối tuần'));
+          sheetUnspecifiedDayLabels.add(cleanText(labelSrc, 80));
         }
       }
 
@@ -1501,7 +1534,7 @@ function buildHotelRecords(db, property, options = {}) {
         tax_status: lineTax.tax_status !== 'NOT_STATED' ? lineTax.tax_status : sheetTax.tax_status,
         service_charge_status: lineTax.service_charge_status !== 'NOT_STATED' ? lineTax.service_charge_status : sheetTax.service_charge_status,
         min_stay_nights: minStay,
-        conditions: cleanText(lineConditions.conditions, 2000),
+        conditions: cleanText(appendConditionNote(lineConditions.conditions, unspecifiedDayNote), 2000),
         effective_state: effectiveState,
         blocked_reason: blockedReason,
       };
@@ -1558,6 +1591,19 @@ function buildHotelRecords(db, property, options = {}) {
         subject: 'Ngày lễ chưa liệt kê cụ thể',
         description_vi: "Nguồn ghi 'không áp dụng ngày lễ' nhưng chưa liệt kê cụ thể các mốc ngày lễ.",
         source_values: cleanText(sheet.evidence?.find(e => /lễ|le|holiday/iu.test(e)) ?? 'Không áp dụng ngày lễ', 500),
+        source_ref: sourceEntry.recordId,
+        page_ref: 'p1',
+      });
+    }
+
+    if (sheetUnspecifiedDayCount > 0 && !excluded) {
+      reviewDrafts.push({
+        kind: 'AMBIGUITY',
+        severity: 'WARNING',
+        related_records: [sourceEntry.recordId],
+        subject: 'Ngày trong tuần / cuối tuần chưa nêu thứ cụ thể',
+        description_vi: `Tài liệu có ${sheetUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn.`,
+        source_values: cleanText([...sheetUnspecifiedDayLabels].join(', '), 500),
         source_ref: sourceEntry.recordId,
         page_ref: 'p1',
       });
@@ -1629,6 +1675,8 @@ function buildHotelRecords(db, property, options = {}) {
 
       const excluded = sourceEntry.payload.inclusion !== 'IMPORTABLE';
       const promoNotes = conditionNotesCollector();
+      const promoUnspecifiedDayLabels = new Set();
+      let promoUnspecifiedDayCount = 0;
       for (let i = 0; i < (promo.rates ?? []).length; i++) {
         const rate = promo.rates[i];
         const excerpt = cleanText(src?.excerpt || `${rate.room} ${rate.price ?? ''}`, 2000);
@@ -1704,13 +1752,21 @@ function buildHotelRecords(db, property, options = {}) {
 
         let dayApp = 'ALL_DAYS';
         let dow = null;
+        let promoUnspecifiedDayNote = null;
         if (rate.conditions?.day_type === 'weekday' || rate.conditions?.day_type === 'weekend') {
+          dayApp = rate.conditions.day_type === 'weekday' ? 'WEEKDAY' : 'WEEKEND';
           const parsedDays = normalizeDaysOfWeek(rate.conditions?.days);
           if (parsedDays) {
-            dayApp = rate.conditions.day_type === 'weekday' ? 'WEEKDAY' : 'WEEKEND';
             dow = parsedDays;
           } else {
-            reasons.push('Nguồn ưu đãi ghi đầu tuần/cuối tuần nhưng chưa nêu rõ các thứ áp dụng.');
+            dow = null;
+            promoUnspecifiedDayNote = unspecifiedDayConditionNote(rate.conditions?.days, rate.conditions.day_type, excerpt);
+            promoUnspecifiedDayCount++;
+            const labelSrc = cleanText(rate.conditions?.days, 80) && !UNSPECIFIED_DAY_PLACEHOLDER_RE.test(fold(String(rate.conditions.days)))
+              ? cleanText(rate.conditions.days, 80)
+              : (SOURCE_DAY_PHRASE_RE.exec(String(excerpt ?? ''))?.[0]
+                || (rate.conditions.day_type === 'weekday' ? 'Trong tuần/Đầu tuần' : 'Cuối tuần'));
+            promoUnspecifiedDayLabels.add(cleanText(labelSrc, 80));
           }
         }
 
@@ -1760,7 +1816,7 @@ function buildHotelRecords(db, property, options = {}) {
           tax_status: promoTax.tax_status,
           service_charge_status: promoTax.service_charge_status,
           min_stay_nights: Number.isInteger(promo.conditions?.min_nights) ? promo.conditions.min_nights : null,
-          conditions: cleanText(rateConditions.conditions, 2000),
+          conditions: cleanText(appendConditionNote(rateConditions.conditions, promoUnspecifiedDayNote), 2000),
           effective_state: eff,
           blocked_reason: blockedReason,
         };
@@ -1802,6 +1858,18 @@ function buildHotelRecords(db, property, options = {}) {
         }
       }
       reviewDrafts.push(...promoNotes.reviews(sourceEntry.recordId));
+      if (promoUnspecifiedDayCount > 0 && !excluded) {
+        reviewDrafts.push({
+          kind: 'AMBIGUITY',
+          severity: 'WARNING',
+          related_records: [sourceEntry.recordId],
+          subject: 'Ngày trong tuần / cuối tuần chưa nêu thứ cụ thể',
+          description_vi: `Ưu đãi có ${promoUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn.`,
+          source_values: cleanText([...promoUnspecifiedDayLabels].join(', '), 500),
+          source_ref: sourceEntry.recordId,
+          page_ref: 'p1',
+        });
+      }
     }
   }
 
@@ -2161,7 +2229,8 @@ function semanticMatches(oldRec, currRec, prevMeta, currMeta) {
     const newMarket = np.market_scope ?? 'UNSPECIFIED';
     if (oldMarket !== 'UNSPECIFIED' && newMarket !== 'UNSPECIFIED' && oldMarket !== newMarket) return false;
     if ((op.day_applicability ?? 'ALL_DAYS') !== (np.day_applicability ?? 'ALL_DAYS')) return false;
-    if ((op.days_of_week ?? null) !== (np.days_of_week ?? null)) return false;
+    const normDow = v => (v ? (normalizeDaysOfWeek(v) ?? (UNSPECIFIED_DAY_PLACEHOLDER_RE.test(fold(String(v))) ? null : String(v).trim())) : null);
+    if (normDow(op.days_of_week) !== normDow(np.days_of_week)) return false;
     if (op.occupancy && np.occupancy && op.occupancy !== np.occupancy) return false;
     const oldKey = `${oldRec.hotel_ref}\u0000${op.period_group ?? ''}`;
     const newKey = `${currRec.hotel_ref}\u0000${np.period_group ?? ''}`;
@@ -2229,9 +2298,11 @@ export function buildReplacementList(previousInput, currentInput) {
     const isCandidate = currRec.payload?.effective_state === 'CANDIDATE';
     const avail = bucket.filter(oldRec => !consumedPrev.has(idKey(oldRec)) && !(isCandidate && isBlockedRackRate(oldRec)));
     if (!avail.length) continue;
+    const stripRevisionSuffix = id => String(id ?? '').replace(/\.r\d+[a-z0-9_]*$/iu, '');
+    const currBaseId = stripRevisionSuffix(currRec.record_id);
     const pick = avail.find(oldRec => (oldRec.payload?.effective_state ?? null) === (currRec.payload?.effective_state ?? null)
-        && currRec.record_id.startsWith(oldRec.record_id))
-      ?? avail.find(oldRec => currRec.record_id.startsWith(oldRec.record_id))
+        && (currRec.record_id.startsWith(oldRec.record_id) || stripRevisionSuffix(oldRec.record_id) === currBaseId))
+      ?? avail.find(oldRec => currRec.record_id.startsWith(oldRec.record_id) || stripRevisionSuffix(oldRec.record_id) === currBaseId)
       ?? avail.find(oldRec => (oldRec.payload?.effective_state ?? null) === (currRec.payload?.effective_state ?? null)
         && oldRec.payload?.source_ref && currRec.payload?.source_ref?.startsWith(oldRec.payload.source_ref))
       ?? avail.find(oldRec => oldRec.payload?.source_ref && currRec.payload?.source_ref?.startsWith(oldRec.payload.source_ref))
@@ -2277,7 +2348,10 @@ export function buildReplacementList(previousInput, currentInput) {
     if (consumedPrev.has(idKey(oldRec))) continue;
     const candidates = addedList.filter(currRec => semanticMatches(oldRec, currRec, prevMeta, currMeta));
     if (!candidates.length) continue;
-    const pick = candidates.find(currRec => !matchedCurr.has(idKey(currRec)));
+    const stripRevisionSuffix = id => String(id ?? '').replace(/\.r\d+[a-z0-9_]*$/iu, '');
+    const oldBaseId = stripRevisionSuffix(oldRec.record_id);
+    const pick = candidates.find(currRec => !matchedCurr.has(idKey(currRec)) && stripRevisionSuffix(currRec.record_id) === oldBaseId)
+      ?? candidates.find(currRec => !matchedCurr.has(idKey(currRec)));
     if (!pick) continue;
     consumedPrev.add(idKey(oldRec));
     matchedCurr.add(idKey(pick));
