@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
 import { openStore } from '../src/database.mjs';
-import { exportHotelV3Csv } from '../src/dimo-v3-export.mjs';
+import { detectHolidayRule, exportHotelV3Csv } from '../src/dimo-v3-export.mjs';
 import { splitConditionNotes, splitPeriodByLabel } from '../src/dimo-v3-rules.mjs';
 import { validateCsvText } from '../src/dimo-v3-validate.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
@@ -65,8 +65,21 @@ test('conditions keep what a sale tells the guest; notes on reading the file mov
   assert.equal(asked.conditions, 'Phụ thu lễ: 150.000 VND/khách/đêm.');
   assert.deepEqual(asked.toCheck, ['cần xác nhận với resort nếu tính theo futon/khách']);
 
+  const sala = splitConditionNotes('Giá khuyến mãi lữ hành, không hoàn hủy; đặt cọc 50% trong 5 ngày; cột đặt sớm (EB) không nhập riêng.');
+  assert.equal(sala.conditions, 'Giá khuyến mãi lữ hành, không hoàn hủy; đặt cọc 50% trong 5 ngày.');
+  assert.deepEqual(sala.notEntered, ['Early bird']);
+
   const plain = 'Áp dụng cho đặt phòng từ 2 đêm trở lên (Offer đặt từ 2 đêm). Hủy trước 7 ngày miễn phí.';
   assert.equal(splitConditionNotes(plain).conditions, plain, 'text without notes is left as it is');
+});
+
+test('detectHolidayRule recognizes Vietnamese holiday exclusion phrases without false positives', () => {
+  assert.equal(detectHolidayRule('all', '02.09.2026 – 31.12.2026 (không áp dụng giai đoạn Lễ)'), 'EXCLUDES_HOLIDAYS');
+  assert.equal(detectHolidayRule('all', 'Mùa thường: giai đoạn còn lại trong năm 2026 ngoại trừ Mùa Lễ, Tết'), 'EXCLUDES_HOLIDAYS');
+  assert.equal(detectHolidayRule('all', 'Thấp điểm: trừ giai đoạn cao điểm và các ngày lễ tết'), 'EXCLUDES_HOLIDAYS');
+  assert.equal(detectHolidayRule('all', 'Không áp dụng phụ thu ngày lễ cho khách đặt sớm'), 'NOT_STATED');
+  assert.equal(detectHolidayRule('all', 'Thời gian lưu trú ngày lễ 30/4 - 02/5'), 'NOT_STATED');
+  assert.equal(detectHolidayRule('holiday', 'Lễ Quốc Khánh'), 'HOLIDAYS_ONLY');
 });
 
 test('a period that leaves days out is split so that no row contains them; unreadable days are left for a person', () => {
@@ -87,9 +100,23 @@ test('a period that leaves days out is split so that no row contains them; unrea
   const diff = split('29 May – 31 Aug 2026 (trừ ngày DIFF)', '2026-05-29', '2026-08-31');
   assert.equal(diff.kind, 'unresolved');
   assert.match(diff.reason, /trừ ngày DIFF/u);
-  for (const label of ['PROMOTION (trừ ngày lễ)', 'High Season (01/03-30/11/2027)', 'Cuối tuần (T6, T7)', 'Cả năm (trừ thứ 7)', 'Mùa cao điểm - Giá 1 đêm']) {
-    assert.equal(split(label, '2027-03-01', '2027-11-30').kind, 'none', label);
+  for (const label of [
+    'PROMOTION (trừ ngày lễ)',
+    'High Season (01/03-30/11/2027)',
+    'Cuối tuần (T6, T7)',
+    'Cả năm (trừ thứ 7)',
+    'Mùa cao điểm - Giá 1 đêm',
+    'Thời gian lưu trú: 16/05/2026 – 29/08/2026',
+  ]) {
+    assert.equal(split(label, label.startsWith('Thời gian') ? '2026-05-16' : '2027-03-01', label.startsWith('Thời gian') ? '2026-08-29' : '2027-11-30').kind, 'none', label);
   }
+  assert.deepEqual(split('Thời gian lưu trú: 21/4-24/5 (trừ 25+26/4)', '2026-04-21', '2026-05-24').segments, [
+    { start: '2026-04-21', end: '2026-04-24' }, { start: '2026-04-27', end: '2026-05-24' },
+  ]);
+  assert.equal(split('CAO ĐIỂM THÁNG 1.2.3.6.7.8', '2026-01-01', '2026-03-31').kind, 'none');
+  assert.deepEqual(split('CAO ĐIỂM THÁNG 1.2.3.6.7.8', '2026-01-01', '2026-12-31').segments, [
+    { start: '2026-01-01', end: '2026-03-31' }, { start: '2026-06-01', end: '2026-08-31' },
+  ]);
 });
 
 test('v3 export: column notes stay out of conditions, a period with excluded days becomes rows of one group_code, "trừ ngày lễ" gives EXCLUDES_HOLIDAYS', async t => {
@@ -190,4 +217,10 @@ test('v3 export: column notes stay out of conditions, a period with excluded day
     const [py] = runVendorValidator(python, [{ name: 'rules', csv: result.csv }]);
     assert.deepEqual(py.issues ?? [], [], JSON.stringify(py));
   }
+
+  // Regression: "cột đặt sớm (EB) không nhập riêng" emits Early bird, whereas standalone EB (extra bed) does not.
+  const ebMatch = splitConditionNotes('cột đặt sớm (EB) không nhập riêng');
+  assert.deepEqual(ebMatch.notEntered, ['Early bird']);
+  const extraBedEb = splitConditionNotes('cột EB (extra bed) không nhập');
+  assert.deepEqual(extraBedEb.notEntered, []);
 });

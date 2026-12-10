@@ -45,12 +45,12 @@ const FILE_NOTE_RES = [
 const CHECK_RE = /\bcan\s+(?:xac\s+nhan|kiem\s+tra|hoi\s+lai)\b/u;
 const NOT_ENTERED_RE = /\b(?:khong|chua)\s+(?:duoc\s+)?nhap\b|\bnot\s+(?:imported|entered)\b/u;
 const OFFER_NAMES = [
-  [/\bearly\s*bird\b/u, () => 'Early bird'],
-  [/\blast\s*minute\b/u, () => 'Last minute'],
+  [/\bearly\s*bird\b|\bdat\s+som\b|\beb\s*(?:rate|offer|discount|promo)\b/u, () => 'Early bird'],
+  [/\blast\s*minute\b|\bphut\s+chot\b|\bgio\s+chot\b/u, () => 'Last minute'],
   [/\bmin(?:imum)?\s*stay\b/u, () => 'Minimum stay'],
-  [/\blong\s*stay\b/u, () => 'Long stay'],
-  [/\bstay\s*(\d+)\s*(?:nights?\s*)?pay\s*(\d+)\b/u, m => `Stay ${m[1]} pay ${m[2]}`],
-  [/\bhoneymoon\b/u, () => 'Honeymoon'],
+  [/\blong\s*stay\b|\bo\s+dai\s+ngay\b/u, () => 'Long stay'],
+  [/\bstay\s*(\d+)\s*(?:nights?\s*)?pay\s*(\d+)\b|\bo\s*(\d+)\s*(?:dem\s*)?tra\s*(\d+)\b/u, m => `Stay ${m[1] ?? m[3]} pay ${m[2] ?? m[4]}`],
+  [/\bhoneymoon\b|\btrang\s+mat\b/u, () => 'Honeymoon'],
   [/\bflash\s*sales?\b/u, () => 'Flash sale'],
   [/\bhot\s*deals?\b/u, () => 'Hot deal'],
   [/\b(?:uu\s+dai|khuyen\s+mai)\b/u, () => 'ưu đãi'],
@@ -106,7 +106,7 @@ const TOKEN = `(\\d{1,2})(?:\\s*[/.]\\s*(\\d{1,2})(?:\\s*[/.]\\s*(\\d{4}|\\d{2})
 const RANGE_SEP = '\\s*(?:[-–—~]|den|to|until|toi)\\s*';
 const ITEM_RE = new RegExp(`(?<![\\d/.])${TOKEN}(?:${RANGE_SEP}${TOKEN})?(?![\\d/])`, 'gu');
 // "trừ …", "excl. …", "không áp dụng …": the words that open a list of days left out of the period.
-const EXCLUDE_RE = /\bexcl(?:uding|udes?)?\b\.?|\bexcept(?:\s+for)?\b|\bngoai\s+tru\b|\btru\b|\bkhong\s+ap\s+dung\b|\bkhong\s+bao\s+gom\b|\bnot\s+(?:valid|applicable)\b|\bblackout(?:\s+dates?)?\b/u;
+const EXCLUDE_RE = /\bexcl(?:uding|udes?)?\b\.?|\bexcept(?:\s+for)?\b|\bngoai\s+tru\b|(?<!\b(?:luu|cu|tam)\s+)\btru\b|\bkhong\s+ap\s+dung\b|\bkhong\s+bao\s+gom\b|\bnot\s+(?:valid|applicable)\b|\bblackout(?:\s+dates?)?\b/u;
 const HOLIDAY_WORD_RE = /\b(?:le|tet|holidays?|festivals?|ngay\s+nghi)\b/u;
 const WEEKDAY_WORD_RE = /\b(?:thu\s*[2-7]|t[2-7]|cn|chu\s+nhat|cuoi\s+tuan|weekends?|weekdays?|mon|tue|wed|thu|fri|sat|sun)\b/u;
 const BOOKING_WORD_RE = /\b(?:dat\s+(?:phong\s+)?(?:tu|truoc|trong|den)|book(?:ing)?\s+(?:from|by|window|period|date))/u;
@@ -186,10 +186,10 @@ function readDates(text, { start, end, skipBare = false }) {
 
 // "Tháng 1,2,6,7,8,12", "T5,6,7,8,10", "tháng 5–8": the months a season covers, or null.
 function readMonths(folded) {
-  const m = /\b(thang|t)\s*(\d{1,2}(?:\s*(?:,|&|\+|va|[-–])\s*(?:thang\s*|t)?\d{1,2})*)/u.exec(folded);
+  const m = /\b(thang|t)\s*(\d{1,2}(?!\d)(?!\s*[/.]\s*\d{4})(?:\s*(?:,|&|\+|va|\.(?!\d{3})|[-–])\s*(?:thang\s*|t)?\d{1,2}(?!\d)(?!\s*[/.]\s*\d{4}))*)/u.exec(folded);
   if (!m) return null;
   const months = new Set();
-  for (const part of m[2].split(/\s*(?:,|&|\+|va)\s*/u)) {
+  for (const part of m[2].split(/\s*(?:,|&|\+|va|\.)\s*/u)) {
     const r = /(\d{1,2})\s*[-–]\s*(?:thang\s*|t)?(\d{1,2})/u.exec(part);
     const nums = r ? [Number(r[1]), Number(r[2])] : [Number(part.replace(/\D+/gu, ''))];
     if (nums.some(n => !(n >= 1 && n <= 12))) return null;

@@ -193,10 +193,10 @@ function detectSegmentRule(segment, ...texts) {
   return null;
 }
 
-function detectHolidayRule(dayType, ...texts) {
+export function detectHolidayRule(dayType, ...texts) {
   if (dayType === 'holiday') return 'HOLIDAYS_ONLY';
   const joined = fold(texts.filter(Boolean).join(' '));
-  if (/(?:khong\s+(?:ap\s+dung|bao\s+gom)\s+(?:vao\s+|cho\s+|trong\s+)?(?:cac\s+)?(?:ngay\s+|dip\s+)?(?:le|tet)\b|\btru\s+(?:cac\s+)?(?:ngay\s+|dip\s+)?(?:le|tet)\b|\bexcl(?:uding|udes?)?\b\.?\s*(?:all\s+|the\s+)?(?:public\s+|national\s+)?holidays?|\bexcept(?:\s+for)?\s+(?:all\s+|the\s+)?(?:public\s+|national\s+)?holidays?)/u.test(joined)) {
+  if (/(?:khong\s+(?:ap\s+dung|bao\s+gom)\s+(?:(?:vao|cho|trong|cac|ngay|dip|giai\s+doan|mua|ky)\s+)*(?:le|tet)\b|(?:\bngoai\s+tru|(?<!\b(?:luu|cu|tam)\s+)\btru)\s+(?:(?:cac|ngay|dip|giai\s+doan|mua|ky|cao\s+diem|va)\s+)*(?:le|tet)\b|\bexcl(?:uding|udes?)?\b\.?\s*(?:all\s+|the\s+)?(?:public\s+|national\s+)?holidays?|\bexcept(?:\s+for)?\s+(?:all\s+|the\s+)?(?:public\s+|national\s+)?holidays?)/u.test(joined)) {
     return 'EXCLUDES_HOLIDAYS';
   }
   if (/(?:chi\s+ap\s+dung\s+(?:ngay\s+)?le|holidays?\s+only)/u.test(joined)) {
@@ -1891,8 +1891,109 @@ function formatReplacementRoomVi(rec, roomNames) {
 function parseRecordsInput(input) {
   if (!input) return [];
   if (Array.isArray(input)) return input;
-  if (typeof input === 'string' && input.trim()) return parseRows(parseCsvText(input)).records;
+  if (typeof input === 'string' && input.trim()) return parseRows(parseCsvText(input.replace(/^\uFEFF/u, ''))).records;
   return [];
+}
+
+function collectReplacementMeta(list) {
+  const hotelNames = new Map();
+  const hotelTargets = new Map();
+  const roomNames = new Map();
+  const originalRoomNames = new Map();
+  const roomCanonicals = new Map();
+  const periodMap = new Map();
+  const periodIntervals = new Map();
+  const periodKinds = new Map();
+  const splitGroups = new Set();
+  for (const r of list) {
+    if (r.record_type === 'HOTEL_LINK') {
+      if (r.payload?.expected_name) hotelNames.set(r.hotel_ref, r.payload.expected_name);
+      if (r.payload?.target_hotel_id !== undefined && r.payload?.target_hotel_id !== null && r.payload?.target_hotel_id !== '') {
+        hotelTargets.set(r.hotel_ref, String(r.payload.target_hotel_id));
+      }
+    } else if (r.record_type === 'ROOM_CATEGORY') {
+      const key = `${r.hotel_ref}\u0000${r.record_id}`;
+      const norm = r.payload?.normalized_name || r.payload?.original_name || r.record_id;
+      const orig = r.payload?.original_name || r.payload?.normalized_name || 'Hạng phòng chưa có tên';
+      roomNames.set(key, norm);
+      originalRoomNames.set(key, orig);
+      roomCanonicals.set(key, roomCanonicalKey(orig) || roomCanonicalKey(norm));
+    } else if (r.record_type === 'PERIOD' && r.payload?.group_code) {
+      // A period split into rows of one group_code reads as its parts: "01/11/2026 – 23/12/2026; 25/12/2026 – 30/12/2026".
+      const key = `${r.hotel_ref}\u0000${r.payload.group_code}`;
+      const prev = splitGroups.has(key) ? periodMap.get(key) : null;
+      periodMap.set(key, prev ? { ...prev, label: `${prev.label}; ${r.payload.label}`, start_date: null, end_date: null } : r.payload);
+      splitGroups.add(key);
+      if (r.payload.kind) periodKinds.set(key, r.payload.kind);
+      if (r.payload.start_date || r.payload.end_date) {
+        const listOfBounds = periodIntervals.get(key) ?? [];
+        listOfBounds.push({
+          start: r.payload.start_date ?? '0000-01-01',
+          end: r.payload.end_date ?? '9999-12-31',
+        });
+        periodIntervals.set(key, listOfBounds);
+      }
+    }
+  }
+  return { hotelNames, hotelTargets, roomNames, originalRoomNames, roomCanonicals, periodMap, periodIntervals, periodKinds };
+}
+
+function intervalsOverlap(aList, bList) {
+  for (const a of aList) {
+    for (const b of bList) {
+      if (a.start <= b.end && b.start <= a.end) return true;
+    }
+  }
+  return false;
+}
+
+function semanticMatches(oldRec, currRec, prevMeta, currMeta) {
+  if (oldRec.record_type !== currRec.record_type) return false;
+  const oldTarget = prevMeta.hotelTargets.get(oldRec.hotel_ref);
+  const currTarget = currMeta.hotelTargets.get(currRec.hotel_ref);
+  if (oldTarget && currTarget) {
+    if (oldTarget !== currTarget) return false;
+  } else if (oldRec.hotel_ref !== currRec.hotel_ref) {
+    return false;
+  }
+  const op = oldRec.payload ?? {};
+  const np = currRec.payload ?? {};
+  if (oldRec.record_type === 'ROOM_RATE') {
+    const oldCanon = prevMeta.roomCanonicals.get(`${oldRec.hotel_ref}\u0000${op.room_ref}`) ?? '';
+    const newCanon = currMeta.roomCanonicals.get(`${currRec.hotel_ref}\u0000${np.room_ref}`) ?? '';
+    if (!oldCanon || oldCanon !== newCanon) return false;
+    if ((op.meal_basis ?? 'UNSPECIFIED') !== (np.meal_basis ?? 'UNSPECIFIED')) return false;
+    if ((op.rate_kind ?? 'BASE_SEASONAL') !== (np.rate_kind ?? 'BASE_SEASONAL')) return false;
+    if ((op.day_applicability ?? 'ALL_DAYS') !== (np.day_applicability ?? 'ALL_DAYS')) return false;
+    if ((op.days_of_week ?? null) !== (np.days_of_week ?? null)) return false;
+    if (op.occupancy && np.occupancy && op.occupancy !== np.occupancy) return false;
+    const oldKey = `${oldRec.hotel_ref}\u0000${op.period_group ?? ''}`;
+    const newKey = `${currRec.hotel_ref}\u0000${np.period_group ?? ''}`;
+    const oldBounds = prevMeta.periodIntervals.get(oldKey) ?? [];
+    const newBounds = currMeta.periodIntervals.get(newKey) ?? [];
+    if (oldBounds.length && newBounds.length) return intervalsOverlap(oldBounds, newBounds);
+    const oldKind = prevMeta.periodKinds.get(oldKey) ?? null;
+    const newKind = currMeta.periodKinds.get(newKey) ?? null;
+    if (oldKind === 'HOLIDAY' || newKind === 'HOLIDAY') return oldKind === newKind;
+    return true;
+  }
+  if (oldRec.record_type === 'CHARGE') {
+    const typeA = op.charge_type ?? null;
+    const typeB = np.charge_type ?? null;
+    const extraGroup = new Set(['EXTRA_BED', 'EXTRA_PERSON', 'EXTRA_ADULT']);
+    const sameAmount = op.amount && np.amount && String(op.amount) === String(np.amount);
+    const sameType = typeA === typeB
+      || (extraGroup.has(typeA) && extraGroup.has(typeB) && sameAmount)
+      || ((typeA === 'OTHER_SERVICE' || typeB === 'OTHER_SERVICE') && sameAmount);
+    if (!sameType) return false;
+    if (sameAmount) return true;
+    return (op.age_min ?? null) === (np.age_min ?? null)
+      && (op.age_max ?? null) === (np.age_max ?? null);
+  }
+  if (oldRec.record_type === 'POLICY') {
+    return (op.policy_type ?? null) === (np.policy_type ?? null);
+  }
+  return false;
 }
 
 export function buildReplacementList(previousInput, currentInput) {
@@ -1900,29 +2001,8 @@ export function buildReplacementList(previousInput, currentInput) {
   const currRecords = parseRecordsInput(currentInput);
   if (!prevRecords.length || !currRecords.length) return [];
 
-  const hotelNames = new Map();
-  const roomNames = new Map();
-  const originalRoomNames = new Map();
-  const periodMap = new Map();
-  const collectMeta = list => {
-    const splitGroups = new Set();
-    for (const r of list) {
-      if (r.record_type === 'HOTEL_LINK' && r.payload?.expected_name) {
-        hotelNames.set(r.hotel_ref, r.payload.expected_name);
-      } else if (r.record_type === 'ROOM_CATEGORY') {
-        roomNames.set(`${r.hotel_ref}\u0000${r.record_id}`, r.payload?.normalized_name || r.payload?.original_name || r.record_id);
-        originalRoomNames.set(`${r.hotel_ref}\u0000${r.record_id}`, r.payload?.original_name || r.payload?.normalized_name || 'Hạng phòng chưa có tên');
-      } else if (r.record_type === 'PERIOD' && r.payload?.group_code) {
-        // A period split into rows of one group_code reads as its parts: "01/11/2026 – 23/12/2026; 25/12/2026 – 30/12/2026".
-        const key = `${r.hotel_ref}\u0000${r.payload.group_code}`;
-        const prev = splitGroups.has(key) ? periodMap.get(key) : null;
-        periodMap.set(key, prev ? { ...prev, label: `${prev.label}; ${r.payload.label}`, start_date: null, end_date: null } : r.payload);
-        splitGroups.add(key);
-      }
-    }
-  };
-  collectMeta(prevRecords);
-  collectMeta(currRecords);
+  const prevMeta = collectReplacementMeta(prevRecords);
+  const currMeta = collectReplacementMeta(currRecords);
 
   const TARGET_TYPES = new Set(['ROOM_RATE', 'CHARGE', 'POLICY']);
   const idKey = r => `${r.hotel_ref}\u0000${r.record_type}\u0000${r.record_id}`;
@@ -1982,8 +2062,22 @@ export function buildReplacementList(previousInput, currentInput) {
   for (const [k, newBucket] of looseNew.entries()) {
     const oldBucket = looseOld.get(k);
     if (oldBucket?.length === 1 && newBucket.length === 1) {
+      consumedPrev.add(idKey(oldBucket[0]));
+      matchedCurr.add(idKey(newBucket[0]));
       pairs.push([oldBucket[0], newBucket[0]]);
     }
+  }
+
+  // Cross-source semantic fallback: matches records for the same target hotel even when hotel_ref,
+  // room_ref or split period_group differ (e.g. legacy RECONCILE_FINAL CSV vs zl-dimo v3 export).
+  for (const oldRec of removedList) {
+    if (consumedPrev.has(idKey(oldRec))) continue;
+    const candidates = addedList.filter(currRec => semanticMatches(oldRec, currRec, prevMeta, currMeta));
+    if (!candidates.length) continue;
+    const pick = candidates.find(currRec => !matchedCurr.has(idKey(currRec))) ?? candidates[0];
+    consumedPrev.add(idKey(oldRec));
+    matchedCurr.add(idKey(pick));
+    pairs.push([oldRec, pick]);
   }
 
   return pairs.map(([oldRec, currRec]) => {
@@ -1997,27 +2091,27 @@ export function buildReplacementList(previousInput, currentInput) {
       newValue = `${newValue} (${statusText(currRec.payload?.effective_state)})`;
     }
     // What the operator sees on DIMO's contract tab for each row: room as written in the file, period, price.
-    const screenLine = rec => ({
-      room: replacementRoomOnDimo(rec, originalRoomNames),
-      period: replacementPeriodOnDimo(rec, periodMap),
+    const screenLine = (rec, meta) => ({
+      room: replacementRoomOnDimo(rec, meta.originalRoomNames),
+      period: replacementPeriodOnDimo(rec, meta.periodMap),
       price: replacementPriceOnDimo(rec),
     });
     return {
       record_type: currRec.record_type,
       record_type_label: REPLACEMENT_TYPE_LABELS_VI[currRec.record_type] ?? currRec.record_type,
       hotel_ref: currRec.hotel_ref,
-      hotel_name: hotelNames.get(currRec.hotel_ref) ?? currRec.hotel_ref,
+      hotel_name: currMeta.hotelNames.get(currRec.hotel_ref) ?? prevMeta.hotelNames.get(oldRec.hotel_ref) ?? currRec.hotel_ref,
       old_record_id: oldRec.record_id,
       new_record_id: currRec.record_id,
-      room: formatReplacementRoomVi(currRec, roomNames),
-      period: formatPeriodVi(p.period_group ? periodMap.get(`${currRec.hotel_ref}\u0000${p.period_group}`) : null, p.period_group),
+      room: formatReplacementRoomVi(currRec, currMeta.roomNames),
+      period: formatPeriodVi(p.period_group ? currMeta.periodMap.get(`${currRec.hotel_ref}\u0000${p.period_group}`) : null, p.period_group),
       day_applicability: dayApp,
       days_of_week: dow,
       day_type: dow ? `${dayApp} (${dow})` : dayApp,
       old_value: oldValue,
       new_value: newValue,
-      old_line: screenLine(oldRec),
-      new_line: screenLine(currRec),
+      old_line: screenLine(oldRec, prevMeta),
+      new_line: screenLine(currRec, currMeta),
     };
   });
 }
@@ -2072,9 +2166,10 @@ function mdCell(value) {
   return String(value ?? '—').replace(/\|/gu, '\\|').replace(/\r?\n/gu, ' ');
 }
 
-export function formatReplacementsMarkdown(replacements, { csvFilename = null } = {}) {
+export function formatReplacementsMarkdown(replacements, { csvFilename = null, currentRecords = null } = {}) {
   const list = Array.isArray(replacements) ? replacements : [];
-  if (!list.length) return null;
+  const curr = Array.isArray(currentRecords) ? currentRecords : [];
+  if (!list.length && !curr.length) return null;
   const lines = [
     '# Dòng cũ cần từ chối trên DIMO',
     '',
@@ -2082,17 +2177,93 @@ export function formatReplacementsMarkdown(replacements, { csvFilename = null } 
   if (csvFilename) lines.push(`- Tệp CSV mới: \`${csvFilename}\``);
   lines.push(`- Số dòng cần từ chối thủ công sau khi duyệt dòng mới: **${list.length}**`);
   lines.push('');
-  lines.push('> Lưu ý: CSV v3 không tự vô hiệu hóa dòng cũ đã duyệt trên DIMO. Sau khi áp dụng tệp CSV mới và duyệt dòng mới, người duyệt cần mở từng `record_id` cũ bên dưới trên DIMO và bấm **Từ chối** để tránh trùng phạm vi có hiệu lực.');
+  lines.push('> Lưu ý: CSV v3 không tự vô hiệu hóa dòng cũ đã duyệt trên DIMO. Sau khi áp dụng tệp CSV mới và duyệt dòng mới, người duyệt cần mở từng dòng cũ bên dưới trên DIMO và bấm **Từ chối** để tránh trùng phạm vi có hiệu lực.');
   lines.push('');
-  lines.push('| STT | Loại | Khách sạn | Hạng phòng | Giai đoạn | Loại ngày | Giá / nội dung cũ → mới | `record_id` cũ (cần từ chối) | `record_id` mới thay thế |');
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
-  list.forEach((item, idx) => {
-    const typeLabel = item.record_type_label || REPLACEMENT_TYPE_LABELS_VI[item.record_type] || item.record_type;
-    lines.push(
-      `| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(item.hotel_name)} | ${mdCell(item.room)} | ${mdCell(item.period)} | ${mdCell(item.day_type)} | ${mdCell(item.old_value)} → ${mdCell(item.new_value)} | \`${mdCell(item.old_record_id)}\` | \`${mdCell(item.new_record_id)}\` |`,
-    );
-  });
-  lines.push('');
+
+  if (curr.length) {
+    const currMeta = collectReplacementMeta(curr);
+    const currTargets = curr.filter(r => ['ROOM_RATE', 'CHARGE', 'POLICY'].includes(r.record_type));
+    lines.push(`## Bảng dòng mới (${currTargets.length})`);
+    lines.push('');
+    if (currTargets.length) {
+      lines.push('| STT | Loại | Khách sạn | Hạng phòng | Giai đoạn | Giá / nội dung mới | Điều kiện | Trạng thái |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+      currTargets.forEach((rec, idx) => {
+        const p = rec.payload ?? {};
+        const typeLabel = REPLACEMENT_TYPE_LABELS_VI[rec.record_type] || rec.record_type;
+        const hotelName = currMeta.hotelNames.get(rec.hotel_ref) ?? rec.hotel_ref;
+        const room = replacementRoomOnDimo(rec, currMeta.originalRoomNames);
+        const period = replacementPeriodOnDimo(rec, currMeta.periodMap);
+        const price = replacementPriceOnDimo(rec);
+        const cond = rec.record_type === 'ROOM_RATE'
+          ? (cleanText(p.conditions, 300) || (p.holiday_rule === 'EXCLUDES_HOLIDAYS' ? 'Trừ ngày lễ' : '—'))
+          : '—';
+        const state = statusText(p.effective_state ?? 'CANDIDATE');
+        lines.push(`| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(hotelName)} | ${mdCell(room)} | ${mdCell(period)} | ${mdCell(price)} | ${mdCell(cond)} | ${mdCell(state)} |`);
+      });
+    } else {
+      lines.push('Không có dòng mới.');
+    }
+    lines.push('');
+  }
+
+  if (list.length) {
+    const lineText = line => [line?.room, line?.period, line?.price].filter(Boolean).join(' · ') || 'Chưa đủ thông tin';
+    const grouped = [];
+    for (const item of list) {
+      const key = JSON.stringify([item.hotel_name, lineText(item.old_line), lineText(item.new_line)]);
+      const found = grouped.find(g => g.key === key);
+      if (found) found.count++;
+      else grouped.push({ key, item, count: 1 });
+    }
+    lines.push(`## Dòng cũ cần từ chối (${list.length})`);
+    lines.push('');
+    lines.push('| STT | Loại | Khách sạn | Hạng phòng (cũ) | Giai đoạn (cũ) | Giá / nội dung cũ | Thao tác | Thay thế bởi |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+    grouped.forEach(({ item, count }, idx) => {
+      const typeLabel = item.record_type_label || REPLACEMENT_TYPE_LABELS_VI[item.record_type] || item.record_type;
+      const oldRoom = item.old_line?.room || item.room;
+      const oldPeriod = item.old_line?.period || item.period;
+      const oldPrice = item.old_line?.price || item.old_value;
+      const action = count > 1 ? `Từ chối ${count} dòng giống nhau` : 'Từ chối';
+      lines.push(
+        `| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(item.hotel_name)} | ${mdCell(oldRoom)} | ${mdCell(oldPeriod)} | ${mdCell(oldPrice)} | ${mdCell(action)} | ${mdCell(lineText(item.new_line))} |`,
+      );
+    });
+    lines.push('');
+
+    lines.push('## Bảng đối chiếu chi tiết theo mã bản ghi');
+    lines.push('');
+    lines.push('| STT | Loại | Khách sạn | Hạng phòng | Giai đoạn | Loại ngày | Giá / nội dung cũ → mới | `record_id` cũ (cần từ chối) | `record_id` mới thay thế |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+    list.forEach((item, idx) => {
+      const typeLabel = item.record_type_label || REPLACEMENT_TYPE_LABELS_VI[item.record_type] || item.record_type;
+      lines.push(
+        `| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(item.hotel_name)} | ${mdCell(item.room)} | ${mdCell(item.period)} | ${mdCell(item.day_type)} | ${mdCell(item.old_value)} → ${mdCell(item.new_value)} | \`${mdCell(item.old_record_id)}\` | \`${mdCell(item.new_record_id)}\` |`,
+      );
+    });
+    lines.push('');
+  }
+
+  if (curr.length) {
+    const currMeta = collectReplacementMeta(curr);
+    const reviews = curr.filter(r => r.record_type === 'REVIEW_ITEM');
+    lines.push(`## Các REVIEW_ITEM mới (${reviews.length})`);
+    lines.push('');
+    if (reviews.length) {
+      lines.push('| STT | Khách sạn | Loại | Mức độ | Chủ đề | Chi tiết |');
+      lines.push('| --- | --- | --- | --- | --- | --- |');
+      reviews.forEach((rv, idx) => {
+        const p = rv.payload ?? {};
+        const hotelName = currMeta.hotelNames.get(rv.hotel_ref) ?? rv.hotel_ref;
+        lines.push(`| ${idx + 1} | ${mdCell(hotelName)} | ${mdCell(p.kind)} | ${mdCell(p.severity)} | ${mdCell(p.subject)} | ${mdCell(p.description_vi)} |`);
+      });
+    } else {
+      lines.push('Không có REVIEW_ITEM mới.');
+    }
+    lines.push('');
+  }
+
   return lines.join('\n');
 }
 
@@ -2101,7 +2272,7 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
   const prevMetaByKey = new Map();
   let prevParsedRecords = [];
   if (typeof previousCsv === 'string' && previousCsv.trim()) {
-    const prev = parseRows(parseCsvText(previousCsv));
+    const prev = parseRows(parseCsvText(previousCsv.replace(/^\uFEFF/u, '')));
     prevParsedRecords = prev.records;
     for (const rec of prev.records) {
       if (rec.record_type === 'ROOM_RATE') {
@@ -2237,7 +2408,9 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
   const csv = serializeCsvRows(allRows);
   const replacements = prevParsedRecords.length ? buildReplacementList(prevParsedRecords, parsed.records) : [];
   const replacementsFilename = replacements.length ? replacementsFilenameFor(baseName) : null;
-  const replacementsMarkdown = replacements.length ? formatReplacementsMarkdown(replacements, { csvFilename: baseName }) : null;
+  const replacementsMarkdown = replacements.length
+    ? formatReplacementsMarkdown(replacements, { csvFilename: baseName, currentRecords: parsed.records })
+    : null;
   return {
     ok: true,
     csv,

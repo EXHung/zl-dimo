@@ -1269,6 +1269,41 @@ test('buildReplacementList detects versioned ROOM_RATE, CHARGE, and POLICY repla
   // Unchanged CSV produces empty replacement list
   assert.deepEqual(buildReplacementList(sampleText, sampleText), []);
   assert.equal(formatReplacementsMarkdown([]), null);
+
+  // Cross-source matching by target_hotel_id + room name + overlapping dates, plus full step 9i markdown sections
+  const crossPrev = [
+    HEADER,
+    ['3.0.0', 'HOTEL_LINK', '20.link', '20', 'LINK', dumpsPayload({ target_hotel_id: '20', expected_name: 'Khách sạn Biển Xanh', source_url: 'https://dimotravel.vn/admin/hotels/20', identity_evidence: 'Khớp' })],
+    ['3.0.0', 'SOURCE_DOCUMENT', '20.f1.src', '20', 'CREATE', dumpsPayload({ filename: 'b.pdf', media_type: 'application/pdf', inclusion: 'IMPORTABLE', document_kind: 'CONTRACT', language: 'vi', market_scope: 'ALL_MARKETS', source_url: 'zl-dimo://a' })],
+    ['3.0.0', 'ROOM_CATEGORY', '20.f1.rm.r0', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', source_excerpt: 'Deluxe', original_name: 'Deluxe Room', normalized_name: 'Deluxe Room' })],
+    ['3.0.0', 'RATE_PLAN', '20.f1.plan.BB', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', source_excerpt: 'BB', code: 'BB', name: 'Phòng + ăn sáng', meal_basis: 'BB' })],
+    ['3.0.0', 'PERIOD', '20.f1.per.HI', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', source_excerpt: '01/11-31/12', group_code: 'HI', label: '01/11/2026 – 31/12/2026 excl. 24 & 31 Dec', kind: 'SEASON', start_date: '2026-11-01', end_date: '2026-12-31', raw_text: '01/11/2026 – 31/12/2026 excl. 24 & 31 Dec', date_status: 'EXACT' })],
+    ['3.0.0', 'ROOM_RATE', '20.f1.rm.r0.hi', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', source_excerpt: 'Deluxe 1,050,000', room_ref: '20.f1.rm.r0', rate_plan_ref: '20.f1.plan.BB', period_group: 'HI', rate_kind: 'BASE_SEASONAL', market_scope: 'ALL_MARKETS', booking_segment: 'UNSPECIFIED', day_applicability: 'ALL_DAYS', holiday_rule: 'NOT_STATED', meal_basis: 'BB', currency: 'VND', amount: '1050000', raw_amount_text: '1,050,000', charge_unit: 'ROOM_NIGHT', tax_status: 'INCLUDED', service_charge_status: 'INCLUDED', conditions: 'Cột CONTRACT RATE', effective_state: 'CANDIDATE' })],
+  ];
+  const crossCurr = [
+    HEADER,
+    ['3.0.0', 'HOTEL_LINK', 'h_20', 'h_20', 'LINK', dumpsPayload({ target_hotel_id: '20', expected_name: 'Khách sạn Biển Xanh', source_url: 'https://dimotravel.vn/admin/hotels/20', identity_evidence: 'Khớp' })],
+    ['3.0.0', 'SOURCE_DOCUMENT', 'src_20', 'h_20', 'CREATE', dumpsPayload({ filename: 'b.pdf', media_type: 'application/pdf', inclusion: 'IMPORTABLE', document_kind: 'CONTRACT', language: 'vi', market_scope: 'ALL_MARKETS', source_url: 'zl-dimo://b' })],
+    ['3.0.0', 'ROOM_CATEGORY', 'room_dlx', 'h_20', 'CREATE', dumpsPayload({ source_ref: 'src_20', source_excerpt: 'Deluxe Room', original_name: 'Deluxe Room', normalized_name: 'Deluxe Room' })],
+    ['3.0.0', 'RATE_PLAN', 'plan_bb', 'h_20', 'CREATE', dumpsPayload({ source_ref: 'src_20', source_excerpt: 'BB', code: 'BB', name: 'Phòng + ăn sáng', meal_basis: 'BB' })],
+    ['3.0.0', 'PERIOD', 'per_hi_1', 'h_20', 'CREATE', dumpsPayload({ source_ref: 'src_20', source_excerpt: '01/11-31/12', group_code: 'STAY_SPLIT', label: '01/11/2026 – 23/12/2026', kind: 'SEASON', start_date: '2026-11-01', end_date: '2026-12-23', raw_text: '01/11/2026 – 31/12/2026 excl. 24 & 31 Dec', date_status: 'EXACT' })],
+    ['3.0.0', 'PERIOD', 'per_hi_2', 'h_20', 'CREATE', dumpsPayload({ source_ref: 'src_20', source_excerpt: '01/11-31/12', group_code: 'STAY_SPLIT', label: '25/12/2026 – 30/12/2026', kind: 'SEASON', start_date: '2026-12-25', end_date: '2026-12-30', raw_text: '01/11/2026 – 31/12/2026 excl. 24 & 31 Dec', date_status: 'EXACT' })],
+    ['3.0.0', 'ROOM_RATE', 'rate_dlx_new', 'h_20', 'CREATE', dumpsPayload({ source_ref: 'src_20', source_excerpt: 'Deluxe 1,050,000', room_ref: 'room_dlx', rate_plan_ref: 'plan_bb', period_group: 'STAY_SPLIT', rate_kind: 'BASE_SEASONAL', market_scope: 'ALL_MARKETS', booking_segment: 'UNSPECIFIED', day_applicability: 'ALL_DAYS', holiday_rule: 'NOT_STATED', meal_basis: 'BB', currency: 'VND', amount: '1050000', raw_amount_text: '1,050,000', charge_unit: 'ROOM_NIGHT', tax_status: 'INCLUDED', service_charge_status: 'INCLUDED', conditions: null, effective_state: 'CANDIDATE' })],
+    ['3.0.0', 'REVIEW_ITEM', 'rv_new', 'h_20', 'CREATE', dumpsPayload({ kind: 'MISSING', severity: 'WARNING', related_records: ['rate_dlx_new'], subject: 'Ưu đãi chưa nhập: Early bird', description_vi: 'Cần xem lại ưu đãi Early bird.' })],
+  ];
+  const crossList = buildReplacementList(serializeCsvRows(crossPrev), serializeCsvRows(crossCurr));
+  assert.equal(crossList.length, 1);
+  assert.equal(crossList[0].old_record_id, '20.f1.rm.r0.hi');
+  assert.equal(crossList[0].new_record_id, 'rate_dlx_new');
+  assert.match(crossList[0].old_line.period, /excl\. 24 & 31 Dec/u);
+  assert.match(crossList[0].new_line.period, /01\/11\/2026 – 23\/12\/2026; 25\/12\/2026 – 30\/12\/2026/u);
+  const crossParsed = parseRows(crossCurr).records;
+  const crossMd = formatReplacementsMarkdown(crossList, { csvFilename: 'h20.csv', currentRecords: crossParsed });
+  assert.match(crossMd, /## Bảng dòng mới \(1\)/u);
+  assert.match(crossMd, /## Dòng cũ cần từ chối \(1\)/u);
+  assert.match(crossMd, /1\.050\.000 ₫/u);
+  assert.match(crossMd, /## Các REVIEW_ITEM mới \(1\)/u);
+  assert.match(crossMd, /Ưu đãi chưa nhập: Early bird/u);
 });
 
 test('v3 export and dashboard markup distinguish ROH/group (GIT) rates from travel agent (FIT) rates', async t => {
