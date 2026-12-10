@@ -16,8 +16,9 @@ import { claimMailFiles, listRateSheets, readMailFile, saveRateSheet, setMailAi 
 import { ensureProperty, propertyRef } from '../src/properties.mjs';
 import { paths, project } from '../src/runtime.mjs';
 import {
-  HEADER, SCHEMA_VERSION, VENDOR_SPEC_SHA256, checkPolicyGroupConsistency, checkZlDimoWarnings, dumpsPayload,
-  parseCsvText, parseRows, serializeCsvRows, validateCsvText, validateForZlDimoExport,
+  HEADER, SCHEMA_VERSION, VENDOR_SPEC_SHA256, checkCrossDocumentRateOverlap, checkPolicyGroupConsistency,
+  checkZlDimoWarnings, dumpsPayload, parseCsvText, parseRows, serializeCsvRows, validateCsvText,
+  validateForZlDimoExport,
 } from '../src/dimo-v3-validate.mjs';
 import {
   assignPolicyGroupCodes, buildReplacementList, exportHotelsV3Csv, exportHotelV3Csv, findPreviousIdCollisions,
@@ -1641,21 +1642,42 @@ test('Rule 3A: multi-clause policies of same scope share group_code, keep standa
   assert.equal(splitGroup.canExport, false);
   assert.ok(splitGroup.warnings.some(w => w.code === 'POLICY_GROUP_CODE_MISMATCH'));
 
-  // Distinct scopes (FIT vs GIT) with separate group_codes pass checkPolicyGroupConsistency
+  // Across the 4 singleton-group policy types (e.g. CANCELLATION, CHILD, EXTRA_BED), DIMO merges FIT and GIT
+  // into ONE group per hotel + policy_type (never splitting into cancellation_fit_2026 vs cancellation_git_2026);
+  // non-singleton types (MIN_STAY, PAYMENT) may still remain ungrouped across distinct scopes.
   const fitGitPolicies = [
     { payload: { policy_type: 'CANCELLATION', period_group: 'P1', rate_plan_ref: null, booking_segment: 'FIT', day_applicability: 'ALL_DAYS', group_code: null } },
     { payload: { policy_type: 'CANCELLATION', period_group: 'P1', rate_plan_ref: null, booking_segment: 'FIT', day_applicability: 'ALL_DAYS', group_code: null } },
-    { payload: { policy_type: 'CANCELLATION', period_group: 'P1', rate_plan_ref: null, booking_segment: 'GIT', day_applicability: 'ALL_DAYS', group_code: null } },
-    { payload: { policy_type: 'CANCELLATION', period_group: 'P1', rate_plan_ref: null, booking_segment: 'GIT', day_applicability: 'ALL_DAYS', group_code: null } },
+    { payload: { policy_type: 'CANCELLATION', period_group: 'P2', rate_plan_ref: null, booking_segment: 'GIT', day_applicability: 'ALL_DAYS', group_code: null } },
+    { payload: { policy_type: 'CANCELLATION', period_group: 'P2', rate_plan_ref: null, booking_segment: 'GIT', day_applicability: 'ALL_DAYS', group_code: null } },
   ];
   assignPolicyGroupCodes(fitGitPolicies);
-  assert.equal(fitGitPolicies[0].payload.group_code, fitGitPolicies[1].payload.group_code);
-  assert.equal(fitGitPolicies[2].payload.group_code, fitGitPolicies[3].payload.group_code);
-  assert.notEqual(fitGitPolicies[0].payload.group_code, fitGitPolicies[2].payload.group_code);
+  assert.ok(fitGitPolicies.every(it => it.payload.group_code === 'cancellation_group'));
   assert.equal(
     checkPolicyGroupConsistency(fitGitPolicies.map((it, idx) => ({ row_number: idx + 2, record_id: `p${idx}`, hotel_ref: 'h1', record_type: 'POLICY', payload: it.payload }))).length,
     0,
   );
+  // Splitting FIT and GIT into two different group_codes fails 3A.4 mismatch; leaving CHILD or EXTRA_BED
+  // ungrouped across different scopes fails 3A.4 missing; MIN_STAY across 2 scopes without group_code passes.
+  const splitFitGitWarn = checkPolicyGroupConsistency([
+    { row_number: 2, record_id: 'p1', hotel_ref: 'h1', record_type: 'POLICY', payload: { policy_type: 'CANCELLATION', booking_segment: 'FIT', group_code: 'cancellation_fit_2026' } },
+    { row_number: 3, record_id: 'p2', hotel_ref: 'h1', record_type: 'POLICY', payload: { policy_type: 'CANCELLATION', booking_segment: 'GIT', group_code: 'cancellation_git_2026' } },
+  ]);
+  assert.equal(splitFitGitWarn.length, 2);
+  assert.ok(splitFitGitWarn.every(w => w.code === 'POLICY_GROUP_CODE_MISMATCH'));
+
+  const childUnGroupedWarn = checkPolicyGroupConsistency([
+    { row_number: 2, record_id: 'c1', hotel_ref: 'h1', record_type: 'POLICY', payload: { policy_type: 'CHILD', period_group: 'P1', group_code: null } },
+    { row_number: 3, record_id: 'c2', hotel_ref: 'h1', record_type: 'POLICY', payload: { policy_type: 'CHILD', period_group: 'P2', group_code: null } },
+  ]);
+  assert.equal(childUnGroupedWarn.length, 2);
+  assert.ok(childUnGroupedWarn.every(w => w.code === 'POLICY_GROUP_CODE_MISSING'));
+
+  const minStaySeparateScopes = checkPolicyGroupConsistency([
+    { row_number: 2, record_id: 'm1', hotel_ref: 'h1', record_type: 'POLICY', payload: { policy_type: 'MIN_STAY', period_group: 'PK', group_code: null } },
+    { row_number: 3, record_id: 'm2', hotel_ref: 'h1', record_type: 'POLICY', payload: { policy_type: 'MIN_STAY', period_group: 'HOL', group_code: null } },
+  ]);
+  assert.equal(minStaySeparateScopes.length, 0);
 
   const python = detectPython();
   if (python) {
@@ -1705,7 +1727,7 @@ test('Rule 3B: formatReplacementsMarkdown puts rejected source docs, unreplaced 
 });
 
 test('assignPolicyGroupCodes uses hotel period year fallback, and replacement matching handles holiday kind transition, unmerged rack/duplicate drops, and deduplicated split period labels', () => {
-  // 1. Hotel-level year fallback when POLICY.period_group is null
+  // 1. Hotel-level year fallback when POLICY.period_group is null (FIT + GIT still share ONE group_code)
   const fitGitPolicies = [
     { payload: { policy_type: 'CANCELLATION', period_group: null, rate_plan_ref: null, booking_segment: 'FIT', day_applicability: 'ALL_DAYS', group_code: null } },
     { payload: { policy_type: 'CANCELLATION', period_group: null, rate_plan_ref: null, booking_segment: 'FIT', day_applicability: 'ALL_DAYS', group_code: null } },
@@ -1716,10 +1738,7 @@ test('assignPolicyGroupCodes uses hotel period year fallback, and replacement ma
     ['LO', { payload: { start_date: '2026-01-01', end_date: '2026-05-31' } }],
   ]);
   assignPolicyGroupCodes(fitGitPolicies, periodEntries);
-  assert.equal(fitGitPolicies[0].payload.group_code, 'cancellation_fit_2026');
-  assert.equal(fitGitPolicies[1].payload.group_code, 'cancellation_fit_2026');
-  assert.equal(fitGitPolicies[2].payload.group_code, 'cancellation_git_2026');
-  assert.equal(fitGitPolicies[3].payload.group_code, 'cancellation_git_2026');
+  assert.ok(fitGitPolicies.every(p => p.payload.group_code === 'cancellation_2026'));
 
   // 2. Replacement matching & hydration + deduplicated PERIOD labels under one group_code
   const prevCsv = serializeCsvRows([
@@ -1804,4 +1823,65 @@ test('assignPolicyGroupCodes uses hotel period year fallback, and replacement ma
   });
   assert.match(droppedMd, new RegExp(`Số dòng cần đối chiếu thay thế: \\*\\*${reps.length}\\*\\*`, 'u'));
   assert.doesNotMatch(droppedMd.split('## Bảng đối chiếu chi tiết theo mã bản ghi')[1] ?? '', /`520\.f2\.pol\.pay`/u);
+});
+
+test('Rule 4.4: checkCrossDocumentRateOverlap catches overlapping BASE_SEASONAL rates across sources and allows PROMOTIONAL, HOLIDAY_REPLACEMENT, excluded, or disjoint scopes', () => {
+  const buildCsv = ({ f1Segment = 'UNSPECIFIED', f3RateKind = 'BASE_SEASONAL', f3Market = 'ALL_MARKETS', f3Segment = 'UNSPECIFIED', f3Inclusion = 'IMPORTABLE', f3State = 'CANDIDATE', f3Days = 'WEEKDAY', f3Dow = 'MON,TUE,WED,THU,SUN' } = {}) => {
+    const f3PlanRate = f3Inclusion === 'IMPORTABLE' ? [[
+      '3.0.0', 'ROOM_RATE', 'rate_f3', '520', 'CREATE', dumpsPayload({
+        source_ref: 'src_f3', page_ref: 'p1', source_excerpt: '2,250,000',
+        room_ref: 'room_f3', rate_plan_ref: 'plan_f3', period_group: 'LO_F3',
+        rate_kind: f3RateKind, market_scope: f3Market, booking_segment: f3Segment,
+        segment_rule: null, booking_window_group: null, day_applicability: f3Days, days_of_week: f3Dow,
+        holiday_rule: 'EXCLUDES_HOLIDAYS', occupancy: null, meal_basis: 'BB', currency: 'VND',
+        amount: '2250000', raw_amount_text: '2,250,000', charge_unit: 'ROOM_NIGHT',
+        tax_status: 'INCLUDED', service_charge_status: 'INCLUDED', min_stay_nights: null,
+        conditions: null, effective_state: f3State, blocked_reason: f3State === 'BLOCKED' ? 'blocked' : null,
+      }),
+    ]] : [];
+    return serializeCsvRows([
+      HEADER,
+      ['3.0.0', 'HOTEL_LINK', 'link', '520', 'LINK', dumpsPayload({ target_hotel_id: '520', expected_name: 'Ladalat Hotel', source_url: 'zl-dimo://520', identity_evidence: 'Khớp' })],
+      ['3.0.0', 'SOURCE_DOCUMENT', 'src_f1', '520', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://1', filename: 'file_1.pdf', sha256: 'a'.repeat(64), media_type: 'application/pdf', page_count: 3, document_kind: 'RATE_SHEET', title: 'Bảng giá VN', market_scope: 'DOMESTIC_VN', market_note: null, language: 'vi', issue_date: null, stay_from: '2026-01-01', stay_to: '2026-12-31', booking_from: null, booking_to: null, validity_note: '2026', signed_status: 'NOT_A_CONTRACT', inclusion: 'IMPORTABLE', exclusion_reason: null, sequence_no: 1 })],
+      ['3.0.0', 'SOURCE_DOCUMENT', 'src_f3', '520', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://3', filename: 'file_3.docx', sha256: 'b'.repeat(64), media_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', page_count: 6, document_kind: 'CONTRACT', title: 'HD All Markets', market_scope: f3Market, market_note: null, language: 'vi', issue_date: null, stay_from: '2026-01-01', stay_to: '2026-12-31', booking_from: null, booking_to: null, validity_note: '2026', signed_status: 'UNSIGNED_OR_BLANK_PARTY', inclusion: f3Inclusion, exclusion_reason: f3Inclusion === 'IMPORTABLE' ? null : 'Không nhập', sequence_no: 2 })],
+      ['3.0.0', 'ROOM_CATEGORY', 'room_f1', '520', 'CREATE', dumpsPayload({ source_ref: 'src_f1', page_ref: 'p1', source_excerpt: 'City Junior Suite', original_name: 'City Junior Suite', normalized_name: 'City Junior Suite', bed_config: null, size_m2: null, room_count: null, max_adults: null, max_children: null, max_occupancy: null, view_note: null, features: null, same_category_as: null, alias_evidence: null })],
+      ['3.0.0', 'ROOM_CATEGORY', 'room_f3', '520', 'CREATE', dumpsPayload({ source_ref: 'src_f3', page_ref: 'p1', source_excerpt: 'City Junior Suite', original_name: 'City Junior Suite', normalized_name: 'City Junior Suite', bed_config: null, size_m2: null, room_count: null, max_adults: null, max_children: null, max_occupancy: null, view_note: null, features: null, same_category_as: null, alias_evidence: null })],
+      ['3.0.0', 'RATE_PLAN', 'plan_f1', '520', 'CREATE', dumpsPayload({ source_ref: 'src_f1', page_ref: 'p1', source_excerpt: 'BB', code: 'BB', name: 'BB', meal_basis: 'BB', inclusions: null, package_conditions: null })],
+      ['3.0.0', 'RATE_PLAN', 'plan_f3', '520', 'CREATE', dumpsPayload({ source_ref: 'src_f3', page_ref: 'p1', source_excerpt: 'BB', code: 'BB', name: 'BB', meal_basis: 'BB', inclusions: null, package_conditions: null })],
+      ['3.0.0', 'PERIOD', 'per_f1', '520', 'CREATE', dumpsPayload({ source_ref: 'src_f1', page_ref: 'p1', source_excerpt: 'Thấp điểm', group_code: 'LO_F1', label: 'Thấp điểm F1', kind: 'SEASON', start_date: '2026-01-01', end_date: '2026-05-19', raw_text: '01/01–19/05/2026', date_status: 'EXACT', note: null })],
+      ['3.0.0', 'PERIOD', 'per_f3', '520', 'CREATE', dumpsPayload({ source_ref: 'src_f3', page_ref: 'p1', source_excerpt: 'Thấp điểm', group_code: 'LO_F3', label: 'Thấp điểm F3', kind: 'SEASON', start_date: '2026-01-01', end_date: '2026-05-19', raw_text: '01/01–19/05/2026', date_status: 'EXACT', note: null })],
+      ['3.0.0', 'ROOM_RATE', 'rate_f1', '520', 'CREATE', dumpsPayload({
+        source_ref: 'src_f1', page_ref: 'p1', source_excerpt: '1,600,000',
+        room_ref: 'room_f1', rate_plan_ref: 'plan_f1', period_group: 'LO_F1',
+        rate_kind: 'BASE_SEASONAL', market_scope: 'DOMESTIC_VN', booking_segment: f1Segment,
+        segment_rule: null, booking_window_group: null, day_applicability: 'WEEKDAY', days_of_week: 'MON,TUE,WED,THU,SUN',
+        holiday_rule: 'EXCLUDES_HOLIDAYS', occupancy: null, meal_basis: 'BB', currency: 'VND',
+        amount: '1600000', raw_amount_text: '1,600,000', charge_unit: 'ROOM_NIGHT',
+        tax_status: 'INCLUDED', service_charge_status: 'INCLUDED', min_stay_nights: null,
+        conditions: null, effective_state: 'CANDIDATE', blocked_reason: null,
+      })],
+      ...f3PlanRate,
+    ]);
+  };
+
+  const bad = validateForZlDimoExport(buildCsv());
+  assert.equal(bad.canExport, false);
+  assert.ok(bad.warnings.some(w => w.code === 'CROSS_DOCUMENT_RATE_OVERLAP'));
+
+  for (const okCase of [
+    { f3RateKind: 'PROMOTIONAL' },
+    { f3RateKind: 'HOLIDAY_REPLACEMENT' },
+    { f1Segment: 'FIT', f3Segment: 'GIT' },
+    { f3Inclusion: 'EXCLUDED_OTHER' },
+    { f3State: 'BLOCKED' },
+    { f3Days: 'WEEKEND', f3Dow: 'FRI,SAT' },
+  ]) {
+    const res = validateForZlDimoExport(buildCsv(okCase));
+    assert.equal(res.issues.length, 0, JSON.stringify(res.issues));
+    assert.equal(res.warnings.filter(w => w.code === 'CROSS_DOCUMENT_RATE_OVERLAP').length, 0, JSON.stringify(okCase));
+    assert.equal(res.canExport, true);
+  }
+  const foreignDisjoint = parseRows(parseCsvText(buildCsv({ f3Market: 'FOREIGN_MARKET' }))).records;
+  assert.equal(checkCrossDocumentRateOverlap(foreignDisjoint).length, 0);
+  assert.equal(checkCrossDocumentRateOverlap([]).length, 0);
 });

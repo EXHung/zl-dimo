@@ -650,6 +650,11 @@ const SHARED_TYPE_LABELS_VI = Object.freeze({
   PERIOD: 'giai đoạn áp dụng',
 });
 
+export const SINGLE_GROUP_POLICY_TYPES = Object.freeze([
+  'CANCELLATION', 'CHILD', 'CHILD_SURCHARGE', 'EXTRA_BED', 'SURCHARGE',
+]);
+
+// Policy types without single-group enforcement keep this helper exported for callers inspecting policy scopes.
 export function policyScopeKey(record) {
   const p = record?.payload ?? {};
   return JSON.stringify([
@@ -662,12 +667,18 @@ export function policyScopeKey(record) {
   ]);
 }
 
+const SINGLE_GROUP_POLICY_SET = new Set(SINGLE_GROUP_POLICY_TYPES);
+
+// On DIMO, policies do not store booking_segment, period_group, or rate_plan scope;
+// for the 4 singleton-group policy types, every row of that type on a hotel must share one group_code.
 export function checkPolicyGroupConsistency(records) {
   const warnings = [];
   const buckets = new Map();
   for (const r of records) {
     if (r.record_type !== 'POLICY') continue;
-    const key = policyScopeKey(r);
+    const pType = r.payload?.policy_type ?? null;
+    if (!SINGLE_GROUP_POLICY_SET.has(pType)) continue;
+    const key = JSON.stringify([r.hotel_ref ?? '', pType]);
     let list = buckets.get(key);
     if (!list) {
       list = [];
@@ -686,8 +697,8 @@ export function checkPolicyGroupConsistency(records) {
           row_number: r.row_number,
           record_id: r.record_id,
           policy_type: r.payload?.policy_type ?? null,
-          message: `POLICY '${r.record_id}' (${r.payload?.policy_type}) shares scope with ${list.length - 1} other row(s) but lacks group_code`,
-          message_vi: `Chính sách "${r.payload?.normalized_rule_vi ?? r.record_id}" có ${list.length} dòng cùng loại và cùng phạm vi nhưng chưa gom nhóm chung một mã nhóm (group_code).`,
+          message: `POLICY '${r.record_id}' (${r.payload?.policy_type}) shares hotel + policy_type with ${list.length - 1} other row(s) but lacks group_code`,
+          message_vi: `Chính sách "${r.payload?.normalized_rule_vi ?? r.record_id}" có ${list.length} dòng cùng loại trong khách sạn nhưng chưa gom nhóm chung một mã nhóm (group_code).`,
         });
       } else {
         groupCodes.add(gc);
@@ -704,8 +715,172 @@ export function checkPolicyGroupConsistency(records) {
           record_id: r.record_id,
           policy_type: r.payload?.policy_type ?? null,
           group_code: gc,
-          message: `POLICY '${r.record_id}' (${r.payload?.policy_type}) uses differing group_code values (${sorted}) for the same scope`,
-          message_vi: `Chính sách "${r.payload?.normalized_rule_vi ?? r.record_id}" có ${list.length} dòng cùng loại và cùng phạm vi nhưng đang tách nhiều mã nhóm khác nhau (${sorted}).`,
+          message: `POLICY '${r.record_id}' (${r.payload?.policy_type}) uses differing group_code values (${sorted}) for the same hotel + policy_type`,
+          message_vi: `Chính sách "${r.payload?.normalized_rule_vi ?? r.record_id}" có ${list.length} dòng cùng loại trong khách sạn nhưng đang tách nhiều mã nhóm khác nhau (${sorted}).`,
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
+const ALL_WEEK_DAYS = Object.freeze(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']);
+const WEEKDAY_DEFAULT_DAYS = Object.freeze(['MON', 'TUE', 'WED', 'THU', 'SUN']);
+const WEEKEND_DEFAULT_DAYS = Object.freeze(['FRI', 'SAT', 'SUN']);
+
+function foldRoomKey(name) {
+  return String(name ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/gu, '')
+    .replace(/[đĐ]/gu, 'd')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, ' ')
+    .trim();
+}
+
+function normalizeRateAmount(raw) {
+  if (raw === null || raw === undefined) return '';
+  const s = String(raw).trim();
+  if (!s) return '';
+  const m = /^([+-])?(\d+)(?:\.(\d+))?$/u.exec(s);
+  if (!m) return s;
+  const sign = m[1] === '-' ? '-' : '';
+  const intPart = m[2].replace(/^0+/u, '') || '0';
+  const fracPart = (m[3] ?? '').replace(/0+$/u, '');
+  const num = fracPart ? `${intPart}.${fracPart}` : intPart;
+  return num === '0' ? '0' : `${sign}${num}`;
+}
+
+function rateDaysOverlap(a, b) {
+  const appA = a.day_applicability ?? 'ALL_DAYS';
+  const appB = b.day_applicability ?? 'ALL_DAYS';
+  const rawA = typeof a.days_of_week === 'string' && a.days_of_week.trim() ? a.days_of_week : null;
+  const rawB = typeof b.days_of_week === 'string' && b.days_of_week.trim() ? b.days_of_week : null;
+  if (!rawA && !rawB && ((appA === 'WEEKDAY' && appB === 'WEEKEND') || (appA === 'WEEKEND' && appB === 'WEEKDAY'))) {
+    return false;
+  }
+  const toSet = (app, raw) => {
+    if (raw) return new Set(raw.split(',').map(x => x.trim().toUpperCase()).filter(Boolean));
+    if (app === 'WEEKEND') return new Set(WEEKEND_DEFAULT_DAYS);
+    if (app === 'WEEKDAY') return new Set(WEEKDAY_DEFAULT_DAYS);
+    return new Set(ALL_WEEK_DAYS);
+  };
+  const setA = toSet(appA, rawA);
+  const setB = toSet(appB, rawB);
+  for (const d of setA) if (setB.has(d)) return true;
+  return false;
+}
+
+function overlapSegment(a, b) {
+  const sA = a ?? 'UNSPECIFIED';
+  const sB = b ?? 'UNSPECIFIED';
+  return sA === sB || sA === 'ALL' || sB === 'ALL' || sA === 'UNSPECIFIED' || sB === 'UNSPECIFIED';
+}
+
+function overlapMarket(a, b) {
+  const mA = a ?? 'UNSPECIFIED';
+  const mB = b ?? 'UNSPECIFIED';
+  return mA === mB || mA === 'ALL_MARKETS' || mB === 'ALL_MARKETS' || mA === 'UNSPECIFIED' || mB === 'UNSPECIFIED';
+}
+
+function periodIntervalsOverlap(aList, bList) {
+  if (!aList?.length && !bList?.length) return true;
+  if (!aList?.length || !bList?.length) return false;
+  for (const a of aList) {
+    for (const b of bList) {
+      if (a.start <= b.end && b.start <= a.end) return true;
+    }
+  }
+  return false;
+}
+
+// Section 4.4 guard: no two CANDIDATE BASE_SEASONAL ROOM_RATE rows from different SOURCE_DOCUMENTs
+// may cover the same room, meal, days, segment/market, occupancy, and overlapping dates with different amounts.
+export function checkCrossDocumentRateOverlap(records) {
+  const warnings = [];
+  const roomsByHotel = new Map();
+  const periodsByHotel = new Map();
+  const ratesByHotel = new Map();
+
+  for (const r of records) {
+    const href = r.hotel_ref ?? '';
+    if (r.record_type === 'ROOM_CATEGORY') {
+      let map = roomsByHotel.get(href);
+      if (!map) { map = new Map(); roomsByHotel.set(href, map); }
+      map.set(r.record_id, r.payload ?? {});
+    } else if (r.record_type === 'PERIOD' && r.payload?.group_code) {
+      let map = periodsByHotel.get(href);
+      if (!map) { map = new Map(); periodsByHotel.set(href, map); }
+      const gc = r.payload.group_code;
+      let list = map.get(gc);
+      if (!list) { list = []; map.set(gc, list); }
+      if (r.payload.start_date || r.payload.end_date) {
+        list.push({
+          start: r.payload.start_date || '0000-01-01',
+          end: r.payload.end_date || '9999-12-31',
+        });
+      }
+    } else if (r.record_type === 'ROOM_RATE') {
+      const p = r.payload ?? {};
+      if (p.effective_state !== 'CANDIDATE') continue;
+      if ((p.rate_kind ?? 'BASE_SEASONAL') !== 'BASE_SEASONAL') continue;
+      let list = ratesByHotel.get(href);
+      if (!list) { list = []; ratesByHotel.set(href, list); }
+      list.push(r);
+    }
+  }
+
+  const resolveRoomKey = (roomMap, roomRef) => {
+    if (!roomMap || !roomRef) return '';
+    const seen = new Set();
+    let curId = roomRef;
+    let cur = roomMap.get(curId);
+    while (cur?.same_category_as && roomMap.has(cur.same_category_as) && !seen.has(cur.same_category_as)) {
+      seen.add(curId);
+      curId = cur.same_category_as;
+      cur = roomMap.get(curId);
+    }
+    return foldRoomKey(cur?.normalized_name || cur?.original_name || '');
+  };
+
+  for (const [href, rates] of ratesByHotel.entries()) {
+    const roomMap = roomsByHotel.get(href);
+    const periodMap = periodsByHotel.get(href);
+    for (let i = 0; i < rates.length; i++) {
+      const a = rates[i];
+      const ap = a.payload ?? {};
+      const roomA = resolveRoomKey(roomMap, ap.room_ref);
+      if (!roomA) continue;
+      const amtA = normalizeRateAmount(ap.amount);
+      if (!amtA) continue;
+      const perA = periodMap?.get(ap.period_group) ?? [];
+
+      for (let j = i + 1; j < rates.length; j++) {
+        const b = rates[j];
+        const bp = b.payload ?? {};
+        if (ap.source_ref === bp.source_ref) continue;
+        const roomB = resolveRoomKey(roomMap, bp.room_ref);
+        if (roomA !== roomB) continue;
+        if ((ap.meal_basis ?? 'UNSPECIFIED') !== (bp.meal_basis ?? 'UNSPECIFIED')) continue;
+        if ((ap.occupancy ?? null) !== (bp.occupancy ?? null)) continue;
+        if (!overlapSegment(ap.booking_segment, bp.booking_segment)) continue;
+        if (!overlapMarket(ap.market_scope, bp.market_scope)) continue;
+        if (!rateDaysOverlap(ap, bp)) continue;
+        const perB = periodMap?.get(bp.period_group) ?? [];
+        if (!periodIntervalsOverlap(perA, perB)) continue;
+        const amtB = normalizeRateAmount(bp.amount);
+        if (!amtB || amtA === amtB) continue;
+
+        warnings.push({
+          code: 'CROSS_DOCUMENT_RATE_OVERLAP',
+          row_number: b.row_number,
+          record_id: b.record_id,
+          other_record_id: a.record_id,
+          source_ref: bp.source_ref,
+          other_source_ref: ap.source_ref,
+          room_key: roomA,
+          message: `ROOM_RATE '${b.record_id}' (${bp.source_ref}, ${bp.amount}) overlaps '${a.record_id}' (${ap.source_ref}, ${ap.amount}) for '${roomA}'`,
+          message_vi: `Hai tài liệu khác nhau (${ap.source_ref} và ${bp.source_ref}) đều có giá mùa thường trùng hạng phòng "${roomA}", trùng bữa ăn, loại ngày và khoảng ngày nhưng khác số tiền (${ap.amount} và ${bp.amount}). Chỉ giữ giá mua thật hoặc tách rõ thị trường/đối tượng, hoặc tạo REVIEW_ITEM mức BLOCKER.`,
         });
       }
     }
@@ -762,6 +937,7 @@ export function checkZlDimoWarnings(records) {
     }
   }
   warnings.push(...checkPolicyGroupConsistency(records));
+  warnings.push(...checkCrossDocumentRateOverlap(records));
   return warnings;
 }
 

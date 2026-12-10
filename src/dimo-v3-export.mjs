@@ -9,7 +9,7 @@ import { queryPromotions } from './extraction.mjs';
 import { fold, localDate, parse, sha256 } from './runtime.mjs';
 import { segmentLabel, splitConditionNotes, splitPeriodByLabel } from './dimo-v3-rules.mjs';
 import {
-  HEADER, SCHEMA_VERSION, dumpsPayload, parseCsvText, parseRows, serializeCsvRows,
+  HEADER, SCHEMA_VERSION, SINGLE_GROUP_POLICY_TYPES, dumpsPayload, parseCsvText, parseRows, serializeCsvRows,
 } from './dimo-v3-validate.mjs';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -516,16 +516,21 @@ export function assignPolicyGroupCodes(policies, periodEntries = null) {
     const gm = /\b(20\d{2})\b/u.exec(String(periodGroup ?? ''));
     return gm ? gm[1] : defaultHotelYear;
   };
+  const singleGroupSet = new Set(SINGLE_GROUP_POLICY_TYPES);
   const buckets = new Map();
   for (const item of policies) {
     const p = item?.payload ?? {};
-    const scopeKey = JSON.stringify([
-      p.policy_type ?? null,
-      p.period_group ?? null,
-      p.rate_plan_ref ?? null,
-      p.booking_segment ?? 'UNSPECIFIED',
-      p.day_applicability ?? 'ALL_DAYS',
-    ]);
+    const pType = p.policy_type ?? null;
+    // For the 4 singleton-group policy types, DIMO enforces one group per hotel regardless of segment/period.
+    const scopeKey = singleGroupSet.has(pType)
+      ? JSON.stringify([pType])
+      : JSON.stringify([
+        pType,
+        p.period_group ?? null,
+        p.rate_plan_ref ?? null,
+        p.booking_segment ?? 'UNSPECIFIED',
+        p.day_applicability ?? 'ALL_DAYS',
+      ]);
     let list = buckets.get(scopeKey);
     if (!list) {
       list = [];
@@ -537,6 +542,7 @@ export function assignPolicyGroupCodes(policies, periodEntries = null) {
   for (const list of buckets.values()) {
     if (list.length < 2) continue;
     const sample = list[0].payload;
+    const isSingleGroupType = singleGroupSet.has(sample.policy_type ?? null);
     const pType = String(sample.policy_type || 'policy').toLowerCase();
     let seenTypes = usedByType.get(pType);
     if (!seenTypes) {
@@ -546,8 +552,8 @@ export function assignPolicyGroupCodes(policies, periodEntries = null) {
     const existingCodes = [...new Set(list.map(it => cleanText(it.payload?.group_code, 80)).filter(Boolean))];
     let code = existingCodes.length === 1 && !seenTypes.has(existingCodes[0]) ? existingCodes[0] : null;
     if (!code) {
-      const yr = periodYear(sample.period_group) ?? 'group';
-      const segTag = (sample.booking_segment === 'FIT' || sample.booking_segment === 'GIT')
+      const yr = periodYear(isSingleGroupType ? null : sample.period_group) ?? 'group';
+      const segTag = !isSingleGroupType && (sample.booking_segment === 'FIT' || sample.booking_segment === 'GIT')
         ? `_${sample.booking_segment.toLowerCase()}`
         : '';
       const base = `${pType}${segTag}_${yr}`;
@@ -2146,7 +2152,10 @@ function semanticMatches(oldRec, currRec, prevMeta, currMeta) {
     const newKindRate = np.rate_kind ?? 'BASE_SEASONAL';
     const compatibleKind = oldKindRate === newKindRate
       || (oldKindRate === 'HOLIDAY_REPLACEMENT' && (newKindRate === 'BASE_SEASONAL' || newKindRate === 'PROMOTIONAL'))
-      || (newKindRate === 'HOLIDAY_REPLACEMENT' && (oldKindRate === 'BASE_SEASONAL' || oldKindRate === 'PROMOTIONAL'));
+      || (newKindRate === 'HOLIDAY_REPLACEMENT' && (oldKindRate === 'BASE_SEASONAL' || oldKindRate === 'PROMOTIONAL'))
+      || ((oldKindRate === 'BASE_SEASONAL' || oldKindRate === 'PROMOTIONAL')
+        && (newKindRate === 'BASE_SEASONAL' || newKindRate === 'PROMOTIONAL')
+        && currRec.record_id.startsWith(oldRec.record_id));
     if (!compatibleKind) return false;
     const oldMarket = op.market_scope ?? 'UNSPECIFIED';
     const newMarket = np.market_scope ?? 'UNSPECIFIED';
