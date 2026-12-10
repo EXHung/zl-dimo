@@ -445,6 +445,10 @@ test('a rate sheet attached in an approved Zalo group is saved with its group, m
   const [sheet] = listRateSheets(db);
   assert.deepEqual([sheet.sources[0].source_kind, sheet.sources[0].group_id, sheet.sources[0].message_id], ['attachment', 'hotel', message.id]);
   assert.equal(collectPushData(db, dirs).rateSheets[0].sources[0].channel, 'zalo');
+  // The v3 export reads the text of a Zalo file from ocr_text: attachments have no doc_text column.
+  const exported = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'h_song_xanh', expectedName: 'Khách sạn Sông Xanh' });
+  assert.equal(exported.ok, true, JSON.stringify(exported.validation?.issues ?? exported.preErrors));
+  assert.ok(validateCsvText(exported.csv).records.some(r => r.record_type === 'ROOM_RATE'));
 });
 
 test('bundled combos and add-on services are flagged as package_not_room_rate, separated in UI, and blocked from DIMO room push', async t => {
