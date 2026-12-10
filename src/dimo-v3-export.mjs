@@ -686,9 +686,31 @@ export function openStartRawText(start, ...texts) {
   return null;
 }
 
+function yearOnlyPeriodDecisionNote(year) {
+  return `Hợp đồng chỉ ghi năm ${year}, không ghi thời hạn; DIMO tạm áp dụng 01/01/${year}–31/12/${year} theo quyết định ngày 10/12/2026.`;
+}
+
+function extractSingleYearPeriod(texts = []) {
+  for (const raw of texts) {
+    if (!raw) continue;
+    const text = cleanText(raw, 2000);
+    if (!text) continue;
+    const years = new Set();
+    for (const m of text.matchAll(/\b(20[2-9]\d)\b/gu)) years.add(m[1]);
+    if (years.size === 1) {
+      const [year] = years;
+      return { year, rawText: text };
+    }
+    if (years.size > 1) return null;
+  }
+  return null;
+}
+
 // Never invents a date the source does not give: an open-ended period keeps end_date null (DIMO reads it as
 // "from start_date onwards"), and a period without a start stays START_UNSPECIFIED.
-function periodDates(start, end, sourceTexts = []) {
+// Exception (owner decision 10/12/2026, Bước 12f): a CONTRACT_VALIDITY or SEASON period stating only a single
+// year N with no dates applies 01/01/N–31/12/N temporarily instead of blocking as TBA.
+function periodDates(start, end, sourceTexts = [], { kind = null } = {}) {
   const sOk = typeof start === 'string' && DATE_RE.test(start);
   const eOk = typeof end === 'string' && DATE_RE.test(end);
   if (sOk && eOk) {
@@ -723,6 +745,21 @@ function periodDates(start, end, sourceTexts = []) {
   }
   if (eOk) {
     return { start_date: null, end_date: end, date_status: 'START_UNSPECIFIED', raw_text: `Đến ${formatDateVi(end)}`, note: 'Nguồn chưa ghi ngày bắt đầu.', conflict: false };
+  }
+  if (kind === 'CONTRACT_VALIDITY' || kind === 'SEASON') {
+    const yr = extractSingleYearPeriod(sourceTexts);
+    if (yr) {
+      const decisionNote = yearOnlyPeriodDecisionNote(yr.year);
+      return {
+        start_date: `${yr.year}-01-01`,
+        end_date: `${yr.year}-12-31`,
+        date_status: 'EXACT',
+        raw_text: yr.rawText,
+        note: decisionNote,
+        conflict: false,
+        yearOnlyNote: decisionNote,
+      };
+    }
   }
   return { start_date: null, end_date: null, date_status: 'TBA', raw_text: 'Chưa ghi rõ ngày áp dụng', note: 'Nguồn chưa ghi rõ khoảng ngày áp dụng.', conflict: false };
 }
@@ -945,9 +982,10 @@ function buildHotelRecords(db, property, options = {}) {
   // Periods map: groupCode -> { recordId, payload }
   const periodEntries = new Map();
   const conflictedPeriodGroups = new Map();
+  const yearOnlyPeriodNotes = new Map();
   const reviewDrafts = [];
   const ensurePeriod = ({ kind, start, end, label, sourceRef, pageRef, excerpt, sourceTexts = [] }) => {
-    const pd = periodDates(start, end, [label, excerpt, ...sourceTexts]);
+    const pd = periodDates(start, end, [label, ...sourceTexts, excerpt], { kind });
     const kindPrefix = kind === 'BOOKING_WINDOW' ? 'BOOK'
       : kind === 'HOLIDAY' ? 'HOL'
       : kind === 'PROMOTION_STAY' ? 'PROMO'
@@ -963,7 +1001,17 @@ function buildHotelRecords(db, property, options = {}) {
         ? `${pd.start_date.replace(/-/gu, '')}_${pd.end_date.replace(/-/gu, '')}${split.kind === 'unresolved' ? `_U${sha256(`${kind}|${label}`).slice(0, 6)}` : ''}`
         : `${pd.date_status}_${sha256(`${kind}|${label ?? ''}|${start ?? ''}|${end ?? ''}`).slice(0, 8)}`;
     const groupCode = `${kindPrefix}_${keyBody}`.toUpperCase().slice(0, 48);
-    if (periodEntries.has(groupCode)) return groupCode;
+    if (periodEntries.has(groupCode)) {
+      const existing = periodEntries.get(groupCode);
+      if (label && !existing._hasExplicitLabel && split.kind === 'none' && existing.payload) {
+        existing.payload.label = cleanText(label, 200) || existing.payload.label;
+        existing.payload.raw_text = pd.raw_text;
+        existing.payload.source_excerpt = cleanText(excerpt || pd.raw_text, 2000);
+        existing.payload.note = pd.note;
+        existing._hasExplicitLabel = true;
+      }
+      return groupCode;
+    }
     const recordId = makeRecordId('per', groupCode.toLowerCase());
     const periodLabel = cleanText(label, 200) || (kind === 'BOOKING_WINDOW'
       ? `Kỳ đặt phòng ${pd.raw_text}`
@@ -1016,7 +1064,8 @@ function buildHotelRecords(db, property, options = {}) {
       }
       return groupCode;
     }
-    periodEntries.set(groupCode, { recordId, payload });
+    periodEntries.set(groupCode, { recordId, payload, _hasExplicitLabel: Boolean(label) });
+    if (pd.yearOnlyNote) yearOnlyPeriodNotes.set(groupCode, pd.yearOnlyNote);
     if (split.kind === 'unresolved') {
       reviewDrafts.push({
         kind: 'AMBIGUITY',
@@ -1465,9 +1514,12 @@ function buildHotelRecords(db, property, options = {}) {
       if (!validPrice) {
         lineBlockedReasons.push('Không đọc được số tiền nguyên dương từ nguồn.');
       }
-      if (line.status === 'needs_review' || (line.issues?.length ?? 0) > 0) {
-        lineBlockedReasons.push(line.issues?.length
-          ? `Dòng giá cần kiểm tra (${line.issues.join(', ')}).`
+      const remainingLineIssues = (line.issues ?? []).filter(issue => !(issue === 'stay_period_missing' && yearOnlyPeriodNotes.has(periodGroup)));
+      const lineNeedsReview = remainingLineIssues.length > 0
+        || (line.status === 'needs_review' && !(yearOnlyPeriodNotes.has(periodGroup) && (line.issues ?? []).includes('stay_period_missing')));
+      if (lineNeedsReview) {
+        lineBlockedReasons.push(remainingLineIssues.length
+          ? `Dòng giá cần kiểm tra (${remainingLineIssues.join(', ')}).`
           : 'Dòng giá đang ở trạng thái cần duyệt.');
       }
 
@@ -1483,6 +1535,7 @@ function buildHotelRecords(db, property, options = {}) {
       const rateKind = line.day_type === 'holiday' ? 'HOLIDAY_REPLACEMENT' : 'BASE_SEASONAL';
       const holidayRule = detectHolidayRule(line.day_type, line.season, line.conditions?.blackout, sheet.conditions?.blackout, evidenceText, line.excerpt);
       const lineConditions = splitConditionNotes(line.conditions?.other);
+      const yearOnlyNote = yearOnlyPeriodNotes.get(periodGroup) ?? null;
       const occupancy = Number.isInteger(line.guests) && line.guests > 0
         ? `${line.guests} khách`
         : cleanText(line.occupancy, 100);
@@ -1534,7 +1587,7 @@ function buildHotelRecords(db, property, options = {}) {
         tax_status: lineTax.tax_status !== 'NOT_STATED' ? lineTax.tax_status : sheetTax.tax_status,
         service_charge_status: lineTax.service_charge_status !== 'NOT_STATED' ? lineTax.service_charge_status : sheetTax.service_charge_status,
         min_stay_nights: minStay,
-        conditions: cleanText(appendConditionNote(lineConditions.conditions, unspecifiedDayNote), 2000),
+        conditions: cleanText(appendConditionNote(appendConditionNote(lineConditions.conditions, unspecifiedDayNote), yearOnlyNote), 2000),
         effective_state: effectiveState,
         blocked_reason: blockedReason,
       };
@@ -1816,7 +1869,7 @@ function buildHotelRecords(db, property, options = {}) {
           tax_status: promoTax.tax_status,
           service_charge_status: promoTax.service_charge_status,
           min_stay_nights: Number.isInteger(promo.conditions?.min_nights) ? promo.conditions.min_nights : null,
-          conditions: cleanText(appendConditionNote(rateConditions.conditions, promoUnspecifiedDayNote), 2000),
+          conditions: cleanText(appendConditionNote(appendConditionNote(rateConditions.conditions, promoUnspecifiedDayNote), yearOnlyPeriodNotes.get(ratePeriod) ?? null), 2000),
           effective_state: eff,
           blocked_reason: blockedReason,
         };

@@ -1984,3 +1984,114 @@ test('Buoc 12e: WEEKDAY/WEEKEND rates missing explicit days export as CANDIDATE 
   assert.equal(reps[0].old_record_id, '28.f1.rm.dkob.m1wd.r12c');
   assert.equal(reps[0].new_record_id, '28.f1.rm.dkob.m1wd.r12e');
 });
+
+test('Buoc 12f: year-only contract period ("Hợp đồng 2026") exports 2026-01-01..2026-12-31 as EXACT with decision note and CANDIDATE rates, while undated without year stays TBA and BLOCKED', async t => {
+  const { root, dirs, db } = makeStore(t);
+  const expectedNote = 'Hợp đồng chỉ ghi năm 2026, không ghi thời hạn; DIMO tạm áp dụng 01/01/2026–31/12/2026 theo quyết định ngày 10/12/2026.';
+
+  // Case A: Year-only contract ("Hợp đồng 2026 (không ghi thời hạn); không áp dụng Lễ, Tết, lễ hội địa phương")
+  const docxYear = wordFile([
+    'HỢP ĐỒNG PHỤC VỤ KHÁCH LƯU TRÚ 2026 - KHÁCH SẠN SƠN CA NINH BÌNH',
+    'Hợp đồng 2026 (không ghi thời hạn); không áp dụng Lễ, Tết, lễ hội địa phương.',
+    'Đơn vị tính: VNĐ/phòng/đêm, đã gồm buffet sáng; chưa gồm VAT.',
+  ], [
+    ['Hạng phòng', 'Ngày', 'Giá'],
+    ['Superior Twin', 'Trong tuần (CN-T5)', '700.000'],
+  ]);
+  importDocx(db, dirs, root, { key: 'm-y2026', name: 'HD-SonCa-2026.docx', bytes: docxYear, body: 'Khách sạn Sơn Ca Ninh Bình' });
+  const [fA] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, fA.mail_file_id);
+
+  const savedA = saveRateSheet(db, {
+    source: { mailFileId: fA.mail_file_id },
+    property: { name: 'Khách sạn Sơn Ca Ninh Bình', province_city: 'Ninh Bình' },
+    rate_type: 'TA', title: 'Hợp đồng phục vụ khách lưu trú 2026', currency: 'VND',
+    stay_start: null, stay_end: null,
+    sheet_excerpts: [
+      'Hợp đồng 2026 (không ghi thời hạn); không áp dụng Lễ, Tết, lễ hội địa phương.',
+      'Đơn vị tính: VNĐ/phòng/đêm, đã gồm buffet sáng; chưa gồm VAT.',
+    ],
+    conditions: { inclusions: 'Gồm buffet sáng', taxes_fees: 'Chưa gồm VAT' },
+    lines: [
+      {
+        room: 'Superior Twin', guests: 2, meal_plan: 'BB', price: 700000, unit: 'phòng/đêm',
+        stay_start: null, stay_end: null,
+        season: 'Hợp đồng 2026 (không ghi thời hạn); không áp dụng Lễ, Tết, lễ hội địa phương',
+        day_type: 'weekday', days: 'CN-T5',
+        conditions: { other: 'Chưa gồm VAT; không áp dụng Lễ, Tết, lễ hội địa phương.' },
+        excerpt: 'Superior Twin | Trong tuần (CN-T5) | 700.000',
+      },
+    ],
+  }, { engine: 'codex' });
+  const propA = db.prepare('SELECT property_key FROM properties WHERE id=?').get(savedA.property_id);
+  linkHotel(db, propA.property_key, '64');
+
+  const expA = exportHotelV3Csv(db, savedA.property_id, { targetHotelId: '64', expectedName: 'Khách sạn Sơn Ca Ninh Bình' });
+  assert.equal(expA.ok, true, JSON.stringify({ issues: expA.validation.issues, warnings: expA.validation.warnings }));
+  assert.equal(expA.validation.issues.length, 0);
+  assert.equal(expA.validation.warnings.length, 0);
+  const parsedA = validateCsvText(expA.csv);
+  const periodsA = parsedA.records.filter(r => r.record_type === 'PERIOD' && r.payload.kind === 'SEASON');
+  assert.equal(periodsA.length, 1);
+  assert.equal(periodsA[0].payload.start_date, '2026-01-01');
+  assert.equal(periodsA[0].payload.end_date, '2026-12-31');
+  assert.equal(periodsA[0].payload.date_status, 'EXACT');
+  assert.equal(periodsA[0].payload.raw_text, 'Hợp đồng 2026 (không ghi thời hạn); không áp dụng Lễ, Tết, lễ hội địa phương');
+  assert.equal(periodsA[0].payload.note, expectedNote);
+
+  const ratesA = parsedA.records.filter(r => r.record_type === 'ROOM_RATE');
+  assert.equal(ratesA.length, 1);
+  assert.equal(ratesA[0].payload.effective_state, 'CANDIDATE');
+  assert.equal(ratesA[0].payload.blocked_reason, null);
+  assert.equal(ratesA[0].payload.holiday_rule, 'EXCLUDES_HOLIDAYS');
+  assert.ok(ratesA[0].payload.conditions.includes('Chưa gồm VAT; không áp dụng Lễ, Tết, lễ hội địa phương.'));
+  assert.ok(ratesA[0].payload.conditions.includes(expectedNote));
+
+  const python = detectPython();
+  if (python) {
+    const [pyRes] = runVendorValidator(python, [{ name: 'buoc12f-year-only', csv: expA.csv }]);
+    assert.deepEqual(pyRes.issues, []);
+  }
+
+  // Case B: Undated period without a year stays TBA and the rate stays BLOCKED
+  const { root: rootB, dirs: dirsB, db: dbB } = makeStore(t);
+  const docxUndated = wordFile([
+    'BẢNG GIÁ NỘI ĐỊA - KHÁCH SẠN KHÔNG NĂM',
+    'Chưa ghi thời hạn áp dụng. Đơn vị tính: VNĐ/phòng/đêm, đã gồm ăn sáng và VAT.',
+  ], [
+    ['Hạng phòng', 'Kỳ', 'Giá'],
+    ['Deluxe', 'Chưa ghi thời hạn', '1.200.000'],
+  ]);
+  importDocx(dbB, dirsB, rootB, { key: 'm-noyear', name: 'BG-KhongNam.docx', bytes: docxUndated, body: 'Khách sạn Không Năm' });
+  const [fB] = claimMailFiles(dbB).files;
+  await readMailFile(dbB, dirsB, fB.mail_file_id);
+
+  const savedB = saveRateSheet(dbB, {
+    source: { mailFileId: fB.mail_file_id },
+    property: { name: 'Khách sạn Không Năm', province_city: 'Đà Nẵng' },
+    rate_type: 'TA', title: 'Bảng giá nội địa', currency: 'VND',
+    stay_start: null, stay_end: null,
+    sheet_excerpts: ['Chưa ghi thời hạn áp dụng. Đơn vị tính: VNĐ/phòng/đêm, đã gồm ăn sáng và VAT.'],
+    conditions: { inclusions: 'Ăn sáng', taxes_fees: 'Đã gồm VAT' },
+    lines: [
+      {
+        room: 'Deluxe', guests: 2, meal_plan: 'BB', price: 1200000, unit: 'phòng/đêm',
+        stay_start: null, stay_end: null,
+        season: 'Chưa ghi thời hạn',
+        day_type: 'all',
+        excerpt: 'Deluxe | Chưa ghi thời hạn | 1.200.000',
+      },
+    ],
+  }, { engine: 'codex' });
+  const propB = dbB.prepare('SELECT property_key FROM properties WHERE id=?').get(savedB.property_id);
+  linkHotel(dbB, propB.property_key, '998');
+
+  const expB = exportHotelV3Csv(dbB, savedB.property_id, { targetHotelId: '998', expectedName: 'Khách sạn Không Năm' });
+  assert.equal(expB.ok, true, JSON.stringify({ issues: expB.validation.issues, warnings: expB.validation.warnings }));
+  const parsedB = validateCsvText(expB.csv);
+  const periodsB = parsedB.records.filter(r => r.record_type === 'PERIOD');
+  assert.ok(periodsB.every(p => p.payload.date_status === 'TBA' && p.payload.start_date === null && p.payload.end_date === null));
+  const ratesB = parsedB.records.filter(r => r.record_type === 'ROOM_RATE');
+  assert.equal(ratesB.length, 1);
+  assert.equal(ratesB[0].payload.effective_state, 'BLOCKED');
+});
