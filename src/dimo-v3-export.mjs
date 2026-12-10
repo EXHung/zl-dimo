@@ -2373,9 +2373,15 @@ export function formatReplacementsMarkdown(
     bulkRejectNote = null,
   } = {},
 ) {
-  const list = Array.isArray(replacements) ? replacements : [];
+  // Rows the caller lists as dropped on purpose are never shown as replaced, even if matching paired them.
+  const explicitUnmatchedIds = new Set(
+    (Array.isArray(unmatchedItems) ? unmatchedItems : []).filter(u => u?.old_record_id && !u.omit).map(u => u.old_record_id),
+  );
+  const list = (Array.isArray(replacements) ? replacements : []).filter(x => !explicitUnmatchedIds.has(x.old_record_id));
   const curr = parseRecordsInput(currentRecords);
   const prev = parseRecordsInput(previousRecords);
+  // Old rows re-sent with the same record_id are kept (DIMO skips them), so they are never "rejected without replacement".
+  const currIds = new Set(curr.map(r => r.record_id));
 
   const TARGET_TYPES = new Set(['ROOM_RATE', 'CHARGE', 'POLICY']);
   const prevDocs = prev.filter(r => r.record_type === 'SOURCE_DOCUMENT');
@@ -2391,7 +2397,7 @@ export function formatReplacementsMarkdown(
   }
 
   let rejectedDocsList = [];
-  if (Array.isArray(rejectedSources) && rejectedSources.length) {
+  if (Array.isArray(rejectedSources)) {
     rejectedDocsList = rejectedSources.map(item => {
       if (typeof item === 'string') {
         const bareId = item.includes(':') ? item.split(':').slice(1).join(':') : item;
@@ -2516,6 +2522,7 @@ export function formatReplacementsMarkdown(
     for (const oldRec of prev) {
       if (!TARGET_TYPES.has(oldRec.record_type)) continue;
       if (matchedOldIds.has(oldRec.record_id)) continue;
+      if (currIds.has(oldRec.record_id)) continue;
       if (!rejectedDocIds.has(oldRec.payload?.source_ref)) continue;
       const custom = customUnmatchedById.get(oldRec.record_id);
       if (custom?.omit) continue;

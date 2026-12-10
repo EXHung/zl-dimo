@@ -1776,4 +1776,32 @@ test('assignPolicyGroupCodes uses hotel period year fallback, and replacement ma
   });
   assert.match(md, /## Dòng cũ bị từ chối theo tài liệu cũ \(không có dòng thay thế\) \(2\)/u);
   assert.doesNotMatch(md, /\| — \| `[^`]+` \| `—`/u, 'all unmatched rows must be hydrated with type, source_id, and summary');
+
+  // 3. Rows re-sent with the same record_id are kept, never "rejected without replacement"; an explicit empty
+  // rejectedSources list means no document is bulk-rejected; rows listed as dropped never appear as replaced.
+  const keptMd = formatReplacementsMarkdown([], {
+    csvFilename: 'dimo-v3-520-keep.csv',
+    currentRecords: prevCsv,
+    previousRecords: prevCsv,
+    rejectedSources: ['520:520.f1.src'],
+  });
+  assert.match(keptMd, /## Dòng cũ bị từ chối theo tài liệu cũ \(không có dòng thay thế\) \(0\)/u);
+  const noBulkMd = formatReplacementsMarkdown(reps, {
+    csvFilename: 'dimo-v3-520.csv',
+    currentRecords: currCsv,
+    previousRecords: prevCsv,
+    rejectedSources: [],
+  });
+  assert.match(noBulkMd, /## Tài liệu cũ cần từ chối \(0\)/u);
+  assert.match(noBulkMd, /## Dòng cũ bị từ chối theo tài liệu cũ \(không có dòng thay thế\) \(0\)/u);
+  const forcedPair = [...reps, { ...reps[0], old_record_id: '520.f2.pol.pay' }];
+  const droppedMd = formatReplacementsMarkdown(forcedPair, {
+    csvFilename: 'dimo-v3-520.csv',
+    currentRecords: currCsv,
+    previousRecords: prevCsv,
+    rejectedSources: ['520:520.f1.src', '520:520.f2.src'],
+    unmatchedItems: [{ old_record_id: '520.f2.pol.pay', reason: 'Chính sách trùng lặp, gộp về f1.' }],
+  });
+  assert.match(droppedMd, new RegExp(`Số dòng cần đối chiếu thay thế: \\*\\*${reps.length}\\*\\*`, 'u'));
+  assert.doesNotMatch(droppedMd.split('## Bảng đối chiếu chi tiết theo mã bản ghi')[1] ?? '', /`520\.f2\.pol\.pay`/u);
 });
