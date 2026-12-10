@@ -488,6 +488,23 @@ export function parseCancellationClauses(text) {
 
 export function assignPolicyGroupCodes(policies, periodEntries = null) {
   if (!Array.isArray(policies) || !policies.length) return policies;
+  const yearCounts = new Map();
+  if (periodEntries?.values) {
+    for (const entry of periodEntries.values()) {
+      const sample = entry?.segments?.[0] ?? entry;
+      const dt = sample?.payload?.start_date || sample?.payload?.end_date || '';
+      const ym = /^(\d{4})-/u.exec(dt);
+      if (ym) yearCounts.set(ym[1], (yearCounts.get(ym[1]) ?? 0) + 1);
+    }
+  }
+  let defaultHotelYear = null;
+  let bestCount = 0;
+  for (const [yr, count] of yearCounts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      defaultHotelYear = yr;
+    }
+  }
   const periodYear = periodGroup => {
     if (periodGroup && periodEntries?.has?.(periodGroup)) {
       const entry = periodEntries.get(periodGroup);
@@ -497,7 +514,7 @@ export function assignPolicyGroupCodes(policies, periodEntries = null) {
       if (ym) return ym[1];
     }
     const gm = /\b(20\d{2})\b/u.exec(String(periodGroup ?? ''));
-    return gm ? gm[1] : null;
+    return gm ? gm[1] : defaultHotelYear;
   };
   const buckets = new Map();
   for (const item of policies) {
@@ -2046,6 +2063,7 @@ function collectReplacementMeta(list) {
   const periodIntervals = new Map();
   const periodKinds = new Map();
   const splitGroups = new Set();
+  const periodLabelSets = new Map();
   for (const r of list) {
     if (r.record_type === 'HOTEL_LINK') {
       if (r.payload?.expected_name) hotelNames.set(r.hotel_ref, r.payload.expected_name);
@@ -2063,7 +2081,19 @@ function collectReplacementMeta(list) {
       // A period split into rows of one group_code reads as its parts: "01/11/2026 – 23/12/2026; 25/12/2026 – 30/12/2026".
       const key = `${r.hotel_ref}\u0000${r.payload.group_code}`;
       const prev = splitGroups.has(key) ? periodMap.get(key) : null;
-      periodMap.set(key, prev ? { ...prev, label: `${prev.label}; ${r.payload.label}`, start_date: null, end_date: null } : r.payload);
+      let labelSet = periodLabelSets.get(key);
+      if (!labelSet) {
+        labelSet = new Set();
+        periodLabelSets.set(key, labelSet);
+      }
+      const lbl = r.payload.label ?? null;
+      if (prev) {
+        const nextLabel = (lbl && !labelSet.has(lbl)) ? `${prev.label}; ${lbl}` : prev.label;
+        periodMap.set(key, { ...prev, label: nextLabel, start_date: null, end_date: null });
+      } else {
+        periodMap.set(key, r.payload);
+      }
+      if (lbl) labelSet.add(lbl);
       splitGroups.add(key);
       if (r.payload.kind) periodKinds.set(key, r.payload.kind);
       if (r.payload.start_date || r.payload.end_date) {
@@ -2088,6 +2118,13 @@ function intervalsOverlap(aList, bList) {
   return false;
 }
 
+function isBlockedRackRate(rec) {
+  if (rec?.record_type !== 'ROOM_RATE') return false;
+  const p = rec.payload ?? {};
+  return p.effective_state === 'BLOCKED'
+    && /\b(?:công bố|rack|niêm yết)\b/iu.test(p.blocked_reason ?? p.conditions ?? p.source_excerpt ?? '');
+}
+
 function semanticMatches(oldRec, currRec, prevMeta, currMeta) {
   if (oldRec.record_type !== currRec.record_type) return false;
   const oldTarget = prevMeta.hotelTargets.get(oldRec.hotel_ref);
@@ -2100,11 +2137,20 @@ function semanticMatches(oldRec, currRec, prevMeta, currMeta) {
   const op = oldRec.payload ?? {};
   const np = currRec.payload ?? {};
   if (oldRec.record_type === 'ROOM_RATE') {
+    if (isBlockedRackRate(oldRec) && np.effective_state === 'CANDIDATE') return false;
     const oldCanon = prevMeta.roomCanonicals.get(`${oldRec.hotel_ref}\u0000${op.room_ref}`) ?? '';
     const newCanon = currMeta.roomCanonicals.get(`${currRec.hotel_ref}\u0000${np.room_ref}`) ?? '';
     if (!oldCanon || oldCanon !== newCanon) return false;
     if ((op.meal_basis ?? 'UNSPECIFIED') !== (np.meal_basis ?? 'UNSPECIFIED')) return false;
-    if ((op.rate_kind ?? 'BASE_SEASONAL') !== (np.rate_kind ?? 'BASE_SEASONAL')) return false;
+    const oldKindRate = op.rate_kind ?? 'BASE_SEASONAL';
+    const newKindRate = np.rate_kind ?? 'BASE_SEASONAL';
+    const compatibleKind = oldKindRate === newKindRate
+      || (oldKindRate === 'HOLIDAY_REPLACEMENT' && (newKindRate === 'BASE_SEASONAL' || newKindRate === 'PROMOTIONAL'))
+      || (newKindRate === 'HOLIDAY_REPLACEMENT' && (oldKindRate === 'BASE_SEASONAL' || oldKindRate === 'PROMOTIONAL'));
+    if (!compatibleKind) return false;
+    const oldMarket = op.market_scope ?? 'UNSPECIFIED';
+    const newMarket = np.market_scope ?? 'UNSPECIFIED';
+    if (oldMarket !== 'UNSPECIFIED' && newMarket !== 'UNSPECIFIED' && oldMarket !== newMarket) return false;
     if ((op.day_applicability ?? 'ALL_DAYS') !== (np.day_applicability ?? 'ALL_DAYS')) return false;
     if ((op.days_of_week ?? null) !== (np.days_of_week ?? null)) return false;
     if (op.occupancy && np.occupancy && op.occupancy !== np.occupancy) return false;
@@ -2171,13 +2217,20 @@ export function buildReplacementList(previousInput, currentInput) {
     const key = replacementScopeKey(currRec);
     const bucket = key ? removedByScope.get(key) : null;
     if (!bucket || !bucket.length) continue;
-    const avail = bucket.filter(oldRec => !consumedPrev.has(idKey(oldRec)));
+    const isCandidate = currRec.payload?.effective_state === 'CANDIDATE';
+    const avail = bucket.filter(oldRec => !consumedPrev.has(idKey(oldRec)) && !(isCandidate && isBlockedRackRate(oldRec)));
     if (!avail.length) continue;
+    const pick = avail.find(oldRec => (oldRec.payload?.effective_state ?? null) === (currRec.payload?.effective_state ?? null)
+        && currRec.record_id.startsWith(oldRec.record_id))
+      ?? avail.find(oldRec => currRec.record_id.startsWith(oldRec.record_id))
+      ?? avail.find(oldRec => (oldRec.payload?.effective_state ?? null) === (currRec.payload?.effective_state ?? null)
+        && oldRec.payload?.source_ref && currRec.payload?.source_ref?.startsWith(oldRec.payload.source_ref))
+      ?? avail.find(oldRec => oldRec.payload?.source_ref && currRec.payload?.source_ref?.startsWith(oldRec.payload.source_ref))
+      ?? avail.find(oldRec => (oldRec.payload?.effective_state ?? null) === (currRec.payload?.effective_state ?? null))
+      ?? avail[0];
     matchedCurr.add(idKey(currRec));
-    for (const oldRec of avail) {
-      consumedPrev.add(idKey(oldRec));
-      pairs.push([oldRec, currRec]);
-    }
+    consumedPrev.add(idKey(pick));
+    pairs.push([pick, currRec]);
   }
 
   // Fallback for CHARGE/POLICY whose threshold/boundary changed (e.g., cancellation days or child age band)
@@ -2215,7 +2268,8 @@ export function buildReplacementList(previousInput, currentInput) {
     if (consumedPrev.has(idKey(oldRec))) continue;
     const candidates = addedList.filter(currRec => semanticMatches(oldRec, currRec, prevMeta, currMeta));
     if (!candidates.length) continue;
-    const pick = candidates.find(currRec => !matchedCurr.has(idKey(currRec))) ?? candidates[0];
+    const pick = candidates.find(currRec => !matchedCurr.has(idKey(currRec)));
+    if (!pick) continue;
     consumedPrev.add(idKey(oldRec));
     matchedCurr.add(idKey(pick));
     pairs.push([oldRec, pick]);
@@ -2414,56 +2468,64 @@ export function formatReplacementsMarkdown(
     }
   }
 
+  const prevById = new Map(prev.map(r => [r.record_id, r]));
+  const prevMeta = prev.length ? collectReplacementMeta(prev) : null;
+  const currReviews = [...currReviewsById.values()];
+  const guessReviewRef = oldRec => {
+    const p = oldRec.payload ?? {};
+    if (p.policy_type === 'RATE_ADJUSTMENT' || /\b(early\s*bird|eb|last\s*minute|stay\s*\d+|long\s*stay|giảm|khuyến\s*mãi|ưu\s*đãi)\b/iu.test(p.normalized_rule_vi ?? '')) {
+      const hit = currReviews.find(rv => rv.payload?.kind === 'MISSING' && /ưu đãi|early\s*bird|chưa nhập/iu.test(rv.payload?.subject ?? ''));
+      if (hit) return `\`${hit.record_id}\` (${hit.payload.kind}: ${hit.payload.subject})`;
+    }
+    if (p.effective_state === 'BLOCKED' && /\b(công bố|rack|niêm yết)\b/iu.test(p.blocked_reason ?? p.conditions ?? p.source_excerpt ?? '')) {
+      return 'Không có `REVIEW_ITEM` (không nhập giá công bố/rack theo quy tắc bước 11)';
+    }
+    return 'Không có `REVIEW_ITEM` tương ứng';
+  };
+  const guessReason = oldRec => {
+    const p = oldRec.payload ?? {};
+    if (oldRec.record_type === 'POLICY' && p.policy_type === 'RATE_ADJUSTMENT') {
+      return 'Ưu đãi giảm giá / điều chỉnh giá không xuất thành dòng chính sách cạnh tranh; chuyển thành `REVIEW_ITEM` `MISSING`.';
+    }
+    if (p.effective_state === 'BLOCKED') {
+      return cleanText(p.blocked_reason, 220) || 'Dòng đang bị chặn ở bản cũ, không nhập lại.';
+    }
+    return 'Không xuất lại trong tệp mới; bị từ chối khi từ chối cả tài liệu cũ.';
+  };
+  const hydrateUnmatched = (u, oldRec) => {
+    if (!oldRec) return u;
+    const doc = prevDocById.get(oldRec.payload?.source_ref);
+    const roomTxt = prevMeta ? replacementRoomOnDimo(oldRec, prevMeta.originalRoomNames) : null;
+    const periodTxt = prevMeta ? replacementPeriodOnDimo(oldRec, prevMeta.periodMap) : null;
+    const priceTxt = replacementPriceOnDimo(oldRec);
+    const rvObj = u?.review_item_id ? currReviewsById.get(u.review_item_id) : null;
+    const reviewNote = u?.review_item_note
+      ?? (rvObj ? `\`${rvObj.record_id}\` (${rvObj.payload?.kind}: ${rvObj.payload?.subject})` : guessReviewRef(oldRec));
+    return {
+      record_type_label: u?.record_type_label ?? (REPLACEMENT_TYPE_LABELS_VI[oldRec.record_type] || oldRec.record_type),
+      old_record_id: u?.old_record_id ?? oldRec.record_id,
+      source_id: u?.source_id ?? (doc ? formatSourceId(doc) : oldRec.payload?.source_ref ?? '—'),
+      summary: u?.summary ?? [roomTxt, periodTxt, priceTxt].filter(Boolean).join(' · '),
+      reason: u?.reason ?? guessReason(oldRec),
+      review_item_note: reviewNote,
+    };
+  };
+
   let autoUnmatched = [];
   if (prev.length && rejectedDocIds.size) {
-    const prevMeta = collectReplacementMeta(prev);
-    const currReviews = [...currReviewsById.values()];
-    const guessReviewRef = oldRec => {
-      const p = oldRec.payload ?? {};
-      if (p.policy_type === 'RATE_ADJUSTMENT' || /\b(early\s*bird|eb|last\s*minute|stay\s*\d+|long\s*stay|giảm|khuyến\s*mãi|ưu\s*đãi)\b/iu.test(p.normalized_rule_vi ?? '')) {
-        const hit = currReviews.find(rv => rv.payload?.kind === 'MISSING' && /ưu đãi|early\s*bird|chưa nhập/iu.test(rv.payload?.subject ?? ''));
-        if (hit) return `\`${hit.record_id}\` (${hit.payload.kind}: ${hit.payload.subject})`;
-      }
-      if (p.effective_state === 'BLOCKED' && /\b(công bố|rack|niêm yết)\b/iu.test(p.blocked_reason ?? p.conditions ?? p.source_excerpt ?? '')) {
-        return 'Không có `REVIEW_ITEM` (không nhập giá công bố/rack theo quy tắc bước 11)';
-      }
-      return 'Không có `REVIEW_ITEM` tương ứng';
-    };
-    const guessReason = oldRec => {
-      const p = oldRec.payload ?? {};
-      if (oldRec.record_type === 'POLICY' && p.policy_type === 'RATE_ADJUSTMENT') {
-        return 'Ưu đãi giảm giá / điều chỉnh giá không xuất thành dòng chính sách cạnh tranh; chuyển thành `REVIEW_ITEM` `MISSING`.';
-      }
-      if (p.effective_state === 'BLOCKED') {
-        return cleanText(p.blocked_reason, 220) || 'Dòng đang bị chặn ở bản cũ, không nhập lại.';
-      }
-      return 'Không xuất lại trong tệp mới; bị từ chối khi từ chối cả tài liệu cũ.';
-    };
     for (const oldRec of prev) {
       if (!TARGET_TYPES.has(oldRec.record_type)) continue;
       if (matchedOldIds.has(oldRec.record_id)) continue;
       if (!rejectedDocIds.has(oldRec.payload?.source_ref)) continue;
       const custom = customUnmatchedById.get(oldRec.record_id);
       if (custom?.omit) continue;
-      const doc = prevDocById.get(oldRec.payload?.source_ref);
-      const roomTxt = replacementRoomOnDimo(oldRec, prevMeta.originalRoomNames);
-      const periodTxt = replacementPeriodOnDimo(oldRec, prevMeta.periodMap);
-      const priceTxt = replacementPriceOnDimo(oldRec);
-      const rvObj = custom?.review_item_id ? currReviewsById.get(custom.review_item_id) : null;
-      const reviewNote = custom?.review_item_note
-        ?? (rvObj ? `\`${rvObj.record_id}\` (${rvObj.payload?.kind}: ${rvObj.payload?.subject})` : guessReviewRef(oldRec));
-      autoUnmatched.push({
-        record_type_label: custom?.record_type_label ?? (REPLACEMENT_TYPE_LABELS_VI[oldRec.record_type] || oldRec.record_type),
-        old_record_id: oldRec.record_id,
-        source_id: custom?.source_id ?? (doc ? formatSourceId(doc) : oldRec.payload?.source_ref ?? '—'),
-        summary: custom?.summary ?? [roomTxt, periodTxt, priceTxt].filter(Boolean).join(' · '),
-        reason: custom?.reason ?? guessReason(oldRec),
-        review_item_note: reviewNote,
-      });
+      autoUnmatched.push(hydrateUnmatched(custom, oldRec));
       customUnmatchedById.delete(oldRec.record_id);
     }
   }
-  const extraUnmatched = [...customUnmatchedById.values()].filter(u => !u?.omit);
+  const extraUnmatched = [...customUnmatchedById.values()]
+    .filter(u => !u?.omit)
+    .map(u => hydrateUnmatched(u, prevById.get(u.old_record_id)));
   const unmatchedList = [...autoUnmatched, ...extraUnmatched];
 
   if (!list.length && !curr.length && !unmatchedList.length && !rejectedDocsList.length) return null;

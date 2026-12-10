@@ -1703,3 +1703,77 @@ test('Rule 3B: formatReplacementsMarkdown puts rejected source docs, unreplaced 
   assert.match(md, /`20:20\.f2\.src`/u);
   assert.ok(md.indexOf('## Tài liệu cũ cần từ chối') < md.indexOf('## Bảng dòng mới'));
 });
+
+test('assignPolicyGroupCodes uses hotel period year fallback, and replacement matching handles holiday kind transition, unmerged rack/duplicate drops, and deduplicated split period labels', () => {
+  // 1. Hotel-level year fallback when POLICY.period_group is null
+  const fitGitPolicies = [
+    { payload: { policy_type: 'CANCELLATION', period_group: null, rate_plan_ref: null, booking_segment: 'FIT', day_applicability: 'ALL_DAYS', group_code: null } },
+    { payload: { policy_type: 'CANCELLATION', period_group: null, rate_plan_ref: null, booking_segment: 'FIT', day_applicability: 'ALL_DAYS', group_code: null } },
+    { payload: { policy_type: 'CANCELLATION', period_group: null, rate_plan_ref: null, booking_segment: 'GIT', day_applicability: 'ALL_DAYS', group_code: null } },
+    { payload: { policy_type: 'CANCELLATION', period_group: null, rate_plan_ref: null, booking_segment: 'GIT', day_applicability: 'ALL_DAYS', group_code: null } },
+  ];
+  const periodEntries = new Map([
+    ['LO', { payload: { start_date: '2026-01-01', end_date: '2026-05-31' } }],
+  ]);
+  assignPolicyGroupCodes(fitGitPolicies, periodEntries);
+  assert.equal(fitGitPolicies[0].payload.group_code, 'cancellation_fit_2026');
+  assert.equal(fitGitPolicies[1].payload.group_code, 'cancellation_fit_2026');
+  assert.equal(fitGitPolicies[2].payload.group_code, 'cancellation_git_2026');
+  assert.equal(fitGitPolicies[3].payload.group_code, 'cancellation_git_2026');
+
+  // 2. Replacement matching & hydration + deduplicated PERIOD labels under one group_code
+  const prevCsv = serializeCsvRows([
+    HEADER,
+    ['3.0.0', 'HOTEL_LINK', 'h.link', '520', 'LINK', dumpsPayload({ target_hotel_id: '520', expected_name: 'Hotel Test', source_url: 'https://dimotravel.vn/admin/hotels/520', identity_evidence: 'Khớp' })],
+    ['3.0.0', 'SOURCE_DOCUMENT', '520.f1.src', '520', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://1', filename: 'file_1.pdf', sha256: 'a'.repeat(64), media_type: 'application/pdf', page_count: 1, document_kind: 'CONTRACT', title: 'HD 2026', market_scope: 'DOMESTIC_VN', market_note: null, language: 'vi', issue_date: null, stay_from: '2026-01-01', stay_to: '2026-12-31', booking_from: null, booking_to: null, validity_note: '2026', signed_status: 'UNKNOWN', inclusion: 'IMPORTABLE', exclusion_reason: null, sequence_no: 1 })],
+    ['3.0.0', 'SOURCE_DOCUMENT', '520.f2.src', '520', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://2', filename: 'file_2.pdf', sha256: 'b'.repeat(64), media_type: 'application/pdf', page_count: 1, document_kind: 'CONTRACT', title: 'HD 2026 B', market_scope: 'DOMESTIC_VN', market_note: null, language: 'vi', issue_date: null, stay_from: '2026-01-01', stay_to: '2026-12-31', booking_from: null, booking_to: null, validity_note: '2026', signed_status: 'UNKNOWN', inclusion: 'IMPORTABLE', exclusion_reason: null, sequence_no: 2 })],
+    ['3.0.0', 'ROOM_CATEGORY', '520.f1.rm.dlx', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: 'Deluxe', original_name: 'DELUXE', normalized_name: 'Deluxe', bed_config: null, size_m2: null, room_count: null, max_adults: null, max_children: null, max_occupancy: null, view_note: null, features: null, same_category_as: null, alias_evidence: null })],
+    ['3.0.0', 'RATE_PLAN', '520.f1.plan.BB', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: 'BB', code: 'BB', name: 'BB', meal_basis: 'BB', inclusions: null, package_conditions: null })],
+    ['3.0.0', 'PERIOD', '520.f1.per.LO_1', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: 'Thấp điểm', group_code: 'LO', label: 'Thấp điểm 2026', kind: 'SEASON', start_date: '2026-01-01', end_date: '2026-05-31', raw_text: '01/01/2026 – 31/05/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'PERIOD', '520.f1.per.LO_2', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: 'Thấp điểm', group_code: 'LO', label: 'Thấp điểm 2026', kind: 'SEASON', start_date: '2026-09-01', end_date: '2026-12-31', raw_text: '01/09/2026 – 31/12/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'PERIOD', '520.f1.per.HOL', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: 'Lễ', group_code: 'HOL', label: 'Lễ 02/09/2026', kind: 'HOLIDAY', start_date: '2026-09-02', end_date: '2026-09-02', raw_text: '02/09/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'ROOM_RATE', '520.f1.rm.dlx.ta', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: '1,200,000', room_ref: '520.f1.rm.dlx', rate_plan_ref: '520.f1.plan.BB', period_group: 'LO', rate_kind: 'BASE_SEASONAL', market_scope: 'DOMESTIC_VN', booking_segment: 'UNSPECIFIED', segment_rule: null, booking_window_group: null, day_applicability: 'ALL_DAYS', days_of_week: null, holiday_rule: 'EXCLUDES_HOLIDAYS', occupancy: null, meal_basis: 'BB', currency: 'VND', amount: '1200000', raw_amount_text: '1,200,000', charge_unit: 'ROOM_NIGHT', tax_status: 'NOT_STATED', service_charge_status: 'NOT_STATED', min_stay_nights: null, conditions: null, effective_state: 'CANDIDATE', blocked_reason: null })],
+    ['3.0.0', 'ROOM_RATE', '520.f1.rm.dlx.pub', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: 'Rack 2,000,000', room_ref: '520.f1.rm.dlx', rate_plan_ref: '520.f1.plan.BB', period_group: 'LO', rate_kind: 'BASE_SEASONAL', market_scope: 'DOMESTIC_VN', booking_segment: 'UNSPECIFIED', segment_rule: null, booking_window_group: null, day_applicability: 'ALL_DAYS', days_of_week: null, holiday_rule: 'EXCLUDES_HOLIDAYS', occupancy: null, meal_basis: 'BB', currency: 'VND', amount: '2000000', raw_amount_text: '2,000,000', charge_unit: 'ROOM_NIGHT', tax_status: 'NOT_STATED', service_charge_status: 'NOT_STATED', min_stay_nights: null, conditions: 'Giá công bố', effective_state: 'BLOCKED', blocked_reason: 'Giá Công Bố / rack không nhập.' })],
+    ['3.0.0', 'ROOM_RATE', '520.f1.rm.dlx.hol', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: '1,800,000', room_ref: '520.f1.rm.dlx', rate_plan_ref: '520.f1.plan.BB', period_group: 'HOL', rate_kind: 'BASE_SEASONAL', market_scope: 'DOMESTIC_VN', booking_segment: 'UNSPECIFIED', segment_rule: null, booking_window_group: null, day_applicability: 'ALL_DAYS', days_of_week: null, holiday_rule: 'HOLIDAYS_ONLY', occupancy: null, meal_basis: 'BB', currency: 'VND', amount: '1800000', raw_amount_text: '1,800,000', charge_unit: 'ROOM_NIGHT', tax_status: 'NOT_STATED', service_charge_status: 'NOT_STATED', min_stay_nights: null, conditions: null, effective_state: 'CANDIDATE', blocked_reason: null })],
+    ['3.0.0', 'POLICY', '520.f1.pol.pay', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src', page_ref: 'p1', source_excerpt: 'TT trước 7 ngày', policy_type: 'PAYMENT', group_code: null, rate_plan_ref: null, period_group: null, booking_segment: 'UNSPECIFIED', day_applicability: 'ALL_DAYS', days_before_min: null, days_before_max: null, penalty_percent: null, penalty_basis: 'NOT_STATED', flat_fee: null, time_value: null, age_min: null, age_max: null, normalized_rule_vi: 'Thanh toán trước 7 ngày', boundary_flags: [], effective_state: 'CANDIDATE', blocked_reason: null })],
+    ['3.0.0', 'POLICY', '520.f2.pol.pay', '520', 'CREATE', dumpsPayload({ source_ref: '520.f2.src', page_ref: 'p1', source_excerpt: 'TT trước 7 ngày', policy_type: 'PAYMENT', group_code: null, rate_plan_ref: null, period_group: null, booking_segment: 'UNSPECIFIED', day_applicability: 'ALL_DAYS', days_before_min: null, days_before_max: null, penalty_percent: null, penalty_basis: 'NOT_STATED', flat_fee: null, time_value: null, age_min: null, age_max: null, normalized_rule_vi: 'Thanh toán trước 7 ngày', boundary_flags: [], effective_state: 'CANDIDATE', blocked_reason: null })],
+  ]);
+
+  const currCsv = serializeCsvRows([
+    HEADER,
+    ['3.0.0', 'HOTEL_LINK', 'h.link.r12c', '520', 'LINK', dumpsPayload({ target_hotel_id: '520', expected_name: 'Hotel Test', source_url: 'https://dimotravel.vn/admin/hotels/520', identity_evidence: 'Khớp' })],
+    ['3.0.0', 'SOURCE_DOCUMENT', '520.f1.src.r12c', '520', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://1', filename: 'file_1.pdf', sha256: 'a'.repeat(64), media_type: 'application/pdf', page_count: 1, document_kind: 'CONTRACT', title: 'HD 2026', market_scope: 'DOMESTIC_VN', market_note: null, language: 'vi', issue_date: null, stay_from: '2026-01-01', stay_to: '2026-12-31', booking_from: null, booking_to: null, validity_note: '2026', signed_status: 'UNKNOWN', inclusion: 'IMPORTABLE', exclusion_reason: null, sequence_no: 1 })],
+    ['3.0.0', 'ROOM_CATEGORY', '520.f1.rm.dlx.r12c', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src.r12c', page_ref: 'p1', source_excerpt: 'Deluxe', original_name: 'DELUXE', normalized_name: 'Deluxe', bed_config: null, size_m2: null, room_count: null, max_adults: null, max_children: null, max_occupancy: null, view_note: null, features: null, same_category_as: null, alias_evidence: null })],
+    ['3.0.0', 'RATE_PLAN', '520.f1.plan.BB.r12c', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src.r12c', page_ref: 'p1', source_excerpt: 'BB', code: 'BB', name: 'BB', meal_basis: 'BB', inclusions: null, package_conditions: null })],
+    ['3.0.0', 'PERIOD', '520.f1.per.LO_1.r12c', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src.r12c', page_ref: 'p1', source_excerpt: 'Thấp điểm', group_code: 'LO', label: 'Thấp điểm 2026', kind: 'SEASON', start_date: '2026-01-01', end_date: '2026-05-31', raw_text: '01/01/2026 – 31/05/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'PERIOD', '520.f1.per.LO_2.r12c', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src.r12c', page_ref: 'p1', source_excerpt: 'Thấp điểm', group_code: 'LO', label: 'Thấp điểm 2026', kind: 'SEASON', start_date: '2026-09-01', end_date: '2026-12-31', raw_text: '01/09/2026 – 31/12/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'PERIOD', '520.f1.per.HOL.r12c', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src.r12c', page_ref: 'p1', source_excerpt: 'Lễ', group_code: 'HOL', label: 'Lễ 02/09/2026', kind: 'HOLIDAY', start_date: '2026-09-02', end_date: '2026-09-02', raw_text: '02/09/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'ROOM_RATE', '520.f1.rm.dlx.ta.r12c', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src.r12c', page_ref: 'p1', source_excerpt: '1,200,000', room_ref: '520.f1.rm.dlx.r12c', rate_plan_ref: '520.f1.plan.BB.r12c', period_group: 'LO', rate_kind: 'BASE_SEASONAL', market_scope: 'DOMESTIC_VN', booking_segment: 'UNSPECIFIED', segment_rule: null, booking_window_group: null, day_applicability: 'ALL_DAYS', days_of_week: null, holiday_rule: 'EXCLUDES_HOLIDAYS', occupancy: null, meal_basis: 'BB', currency: 'VND', amount: '1200000', raw_amount_text: '1,200,000', charge_unit: 'ROOM_NIGHT', tax_status: 'NOT_STATED', service_charge_status: 'NOT_STATED', min_stay_nights: null, conditions: null, effective_state: 'CANDIDATE', blocked_reason: null })],
+    ['3.0.0', 'ROOM_RATE', '520.f1.rm.dlx.hol.r12c', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src.r12c', page_ref: 'p1', source_excerpt: '1,800,000', room_ref: '520.f1.rm.dlx.r12c', rate_plan_ref: '520.f1.plan.BB.r12c', period_group: 'HOL', rate_kind: 'HOLIDAY_REPLACEMENT', market_scope: 'DOMESTIC_VN', booking_segment: 'UNSPECIFIED', segment_rule: null, booking_window_group: null, day_applicability: 'ALL_DAYS', days_of_week: null, holiday_rule: 'HOLIDAYS_ONLY', occupancy: null, meal_basis: 'BB', currency: 'VND', amount: '1800000', raw_amount_text: '1,800,000', charge_unit: 'ROOM_NIGHT', tax_status: 'NOT_STATED', service_charge_status: 'NOT_STATED', min_stay_nights: null, conditions: null, effective_state: 'CANDIDATE', blocked_reason: null })],
+    ['3.0.0', 'POLICY', '520.f1.pol.pay.r12c', '520', 'CREATE', dumpsPayload({ source_ref: '520.f1.src.r12c', page_ref: 'p1', source_excerpt: 'TT trước 7 ngày', policy_type: 'PAYMENT', group_code: null, rate_plan_ref: null, period_group: null, booking_segment: 'UNSPECIFIED', day_applicability: 'ALL_DAYS', days_before_min: null, days_before_max: null, penalty_percent: null, penalty_basis: 'NOT_STATED', flat_fee: null, time_value: null, age_min: null, age_max: null, normalized_rule_vi: 'Thanh toán trước 7 ngày', boundary_flags: [], effective_state: 'CANDIDATE', blocked_reason: null })],
+  ]);
+
+  const reps = buildReplacementList(prevCsv, currCsv);
+  const matchedOldIds = new Set(reps.map(r => r.old_record_id));
+  assert.ok(matchedOldIds.has('520.f1.rm.dlx.ta'), 'TA rate should match');
+  assert.ok(matchedOldIds.has('520.f1.rm.dlx.hol'), 'HOL rate transitioning BASE_SEASONAL -> HOLIDAY_REPLACEMENT must match');
+  assert.ok(matchedOldIds.has('520.f1.pol.pay'), 'kept f1 policy must match');
+  assert.ok(!matchedOldIds.has('520.f1.rm.dlx.pub'), 'dropped BLOCKED rack rate must NOT match TA rate');
+  assert.ok(!matchedOldIds.has('520.f2.pol.pay'), 'dropped duplicate f2 policy must NOT match kept f1 policy');
+
+  const taRep = reps.find(r => r.old_record_id === '520.f1.rm.dlx.ta');
+  assert.equal(taRep.new_line.period, 'Thấp điểm 2026', 'duplicate PERIOD labels under LO must not repeat');
+
+  const md = formatReplacementsMarkdown(reps, {
+    csvFilename: 'dimo-v3-520.csv',
+    currentRecords: currCsv,
+    previousRecords: prevCsv,
+    rejectedSources: ['520:520.f1.src', '520:520.f2.src'],
+    unmatchedItems: [
+      { old_record_id: '520.f1.rm.dlx.pub', reason: 'Giá công bố không nhập.' },
+      { old_record_id: '520.f2.pol.pay', reason: 'Chính sách trùng lặp, gộp về f1.' },
+    ],
+  });
+  assert.match(md, /## Dòng cũ bị từ chối theo tài liệu cũ \(không có dòng thay thế\) \(2\)/u);
+  assert.doesNotMatch(md, /\| — \| `[^`]+` \| `—`/u, 'all unmatched rows must be hydrated with type, source_id, and summary');
+});
