@@ -1396,7 +1396,9 @@ function buildHotelRecords(db, property, options = {}) {
       };
       // If a previous CSV export is supplied and this exact ROOM_RATE payload already existed in it,
       // preserve its prior record_id so DIMO SKIPs unchanged rates and only CREATEs changed lines.
-      const prevExactId = options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(ratePayload)}`) ?? null;
+      const prevExactId = !options.replaceRevision
+        ? (options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(ratePayload)}`) ?? null)
+        : null;
       const finalRecordId = prevExactId ?? recordId;
       if (effectiveState === 'CANDIDATE') {
         const scopeKey = JSON.stringify([
@@ -1651,7 +1653,9 @@ function buildHotelRecords(db, property, options = {}) {
           effective_state: eff,
           blocked_reason: blockedReason,
         };
-        const prevExactPromoId = options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(promoRatePayload)}`) ?? null;
+        const prevExactPromoId = !options.replaceRevision
+          ? (options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(promoRatePayload)}`) ?? null)
+          : null;
         const finalPromoId = prevExactPromoId ?? recordId;
         if (eff === 'CANDIDATE') {
           const scopeKey = JSON.stringify([
@@ -1793,6 +1797,54 @@ function buildHotelRecords(db, property, options = {}) {
     'POLICY: check-in/check-out time_value, điều kiện rút ngắn kỳ ở (SHORTENED_STAY), hoàn tiền (REFUND) và giới hạn phân phối (DISTRIBUTION_RESTRICTION) nếu nằm rải rác ngoài trường conditions.',
     'GEO & HOTEL_CORRECTION: zl-dimo chưa thu thập khẳng định hướng biển/khoảng cách biển có chứng cứ theo schema GEO hoặc đề xuất sửa trường DIMO theo HOTEL_CORRECTION.',
   ];
+
+  if (options.replaceRevision || options.prevByHotelAndId || options.prevSourceIds) {
+    const hotelKey = String(targetHotelId || hotelRef);
+    const usedPrevIds = options.prevByHotelAndId?.get(hotelKey) ?? new Map();
+    const prevSourceIds = options.prevSourceIds ?? new Map();
+    const usedNewIds = new Set();
+    const idRemap = new Map();
+    const remapRef = id => idRemap.get(id) ?? id;
+    const isTaken = cand => usedPrevIds.has(cand) || prevSourceIds.has(`${hotelRef}:${cand}`) || usedNewIds.has(cand);
+    const mintFreshId = (baseId, payloadJson) => {
+      const baseSuffix = options.replaceRevision ? `.${options.replaceRevision}` : `_r${sha256(payloadJson).slice(0, 6)}`;
+      let candidate = `${baseId.slice(0, 80 - baseSuffix.length)}${baseSuffix}`;
+      if (isTaken(candidate)) {
+        let seq = 2;
+        while (true) {
+          const seqSuffix = `${baseSuffix}_${seq}`;
+          const next = `${baseId.slice(0, 80 - seqSuffix.length)}${seqSuffix}`;
+          if (!isTaken(next)) { candidate = next; break; }
+          seq++;
+        }
+      }
+      return candidate;
+    };
+    for (let idx = 0; idx < rows.length; idx++) {
+      const [ver, recordType, oldId, hRef, op, payloadStr] = rows[idx];
+      const payload = JSON.parse(payloadStr);
+      if (payload.source_ref) payload.source_ref = remapRef(payload.source_ref);
+      if (payload.same_category_as) payload.same_category_as = remapRef(payload.same_category_as);
+      if (payload.room_ref) payload.room_ref = remapRef(payload.room_ref);
+      if (payload.rate_plan_ref) payload.rate_plan_ref = remapRef(payload.rate_plan_ref);
+      if (payload.from_room_ref) payload.from_room_ref = remapRef(payload.from_room_ref);
+      if (payload.to_room_ref) payload.to_room_ref = remapRef(payload.to_room_ref);
+      if (Array.isArray(payload.applies_to_rooms)) {
+        payload.applies_to_rooms = payload.applies_to_rooms.map(r => (r === 'ALL' ? r : remapRef(r)));
+      }
+      if (Array.isArray(payload.related_records)) {
+        payload.related_records = payload.related_records.map(remapRef);
+      }
+      const payloadJson = dumpsPayload(payload);
+      const prevHit = usedPrevIds.get(oldId) ?? prevSourceIds.get(`${hRef}:${oldId}`) ?? null;
+      const identical = Boolean(prevHit && prevHit.hotel_ref === hRef && prevHit.record_type === recordType && prevHit.payloadJson === payloadJson);
+      const mustMintNew = Boolean(options.replaceRevision || (prevHit && !identical) || usedNewIds.has(oldId));
+      const finalId = mustMintNew ? mintFreshId(oldId, payloadJson) : oldId;
+      if (finalId !== oldId) idRemap.set(oldId, finalId);
+      usedNewIds.add(finalId);
+      rows[idx] = [ver, recordType, finalId, hRef, op, payloadJson];
+    }
+  }
 
   return { preErrors: [], rows, hotelRef, targetHotelId, expectedName, gaps };
 }
@@ -2267,13 +2319,99 @@ export function formatReplacementsMarkdown(replacements, { csvFilename = null, c
   return lines.join('\n');
 }
 
-export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, includePromotions = true, includeSupplierUpdates = true, previousCsv = null } = {}) {
+function hotelKeyMap(records) {
+  const map = new Map();
+  for (const r of records) {
+    if (r.record_type === 'HOTEL_LINK' && r.payload?.target_hotel_id !== undefined && r.payload?.target_hotel_id !== null) {
+      const tid = String(r.payload.target_hotel_id).trim();
+      if (tid) map.set(r.hotel_ref, tid);
+    }
+  }
+  return map;
+}
+
+function collectPreviousIdIndex(prevRecords) {
+  const prevTargets = hotelKeyMap(prevRecords);
+  const byHotelAndId = new Map();
+  const bySourceId = new Map();
+  for (const r of prevRecords) {
+    const hotelKey = prevTargets.get(r.hotel_ref) ?? r.hotel_ref;
+    const payloadJson = dumpsPayload(r.payload ?? {});
+    const info = { hotel_ref: r.hotel_ref, hotel_key: hotelKey, record_type: r.record_type, payloadJson };
+    let bucket = byHotelAndId.get(hotelKey);
+    if (!bucket) { bucket = new Map(); byHotelAndId.set(hotelKey, bucket); }
+    bucket.set(r.record_id, info);
+    bySourceId.set(`${r.hotel_ref}:${r.record_id}`, info);
+  }
+  return { byHotelAndId, bySourceId };
+}
+
+export function findPreviousIdCollisions(previousInput, currentInput, { allowIdenticalUnchanged = false } = {}) {
+  const prevRecords = parseRecordsInput(previousInput);
+  const currRecords = parseRecordsInput(currentInput);
+  if (!prevRecords.length || !currRecords.length) return [];
+  const { byHotelAndId, bySourceId } = collectPreviousIdIndex(prevRecords);
+  const currTargets = hotelKeyMap(currRecords);
+  const collisions = [];
+  for (const r of currRecords) {
+    const hotelKey = currTargets.get(r.hotel_ref) ?? r.hotel_ref;
+    const sourceId = `${r.hotel_ref}:${r.record_id}`;
+    const payloadJson = dumpsPayload(r.payload ?? {});
+    const prevById = byHotelAndId.get(hotelKey)?.get(r.record_id) ?? null;
+    const prevBySrc = bySourceId.get(sourceId) ?? null;
+    const hit = prevById || prevBySrc;
+    if (!hit) continue;
+    const identical = hit.hotel_ref === r.hotel_ref && hit.record_type === r.record_type && hit.payloadJson === payloadJson;
+    if (allowIdenticalUnchanged && identical) continue;
+    collisions.push({
+      hotel_key: hotelKey,
+      record_type: r.record_type,
+      record_id: r.record_id,
+      source_id: sourceId,
+      reason: prevById && prevBySrc ? 'record_id_and_source_id_exist' : prevById ? 'record_id_exists' : 'source_id_exists',
+    });
+  }
+  return collisions;
+}
+
+export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, includePromotions = true, includeSupplierUpdates = true, previousCsv = null, replaceRevision = null } = {}) {
+  const rev = (replaceRevision === null || replaceRevision === undefined || replaceRevision === '')
+    ? null
+    : String(replaceRevision).trim();
+  if (rev !== null && !/^[A-Za-z0-9_-]{1,12}$/u.test(rev)) {
+    return {
+      ok: false,
+      csv: null,
+      filename: null,
+      validation: {
+        ok: false,
+        recordCount: 0,
+        issues: [{
+          row_number: 0,
+          record_id: '',
+          message: 'invalid replaceRevision',
+          message_vi: 'Mã đợt thay thế chỉ được gồm 1–12 ký tự chữ, số, dấu gạch dưới hoặc gạch ngang.',
+        }],
+        warnings: [],
+      },
+      summary: null,
+      replacements: [],
+      replacementsFilename: null,
+      replacementsMarkdown: null,
+      gaps: [],
+    };
+  }
   const prevRateByPayload = new Map();
   const prevMetaByKey = new Map();
   let prevParsedRecords = [];
+  let prevByHotelAndId = null;
+  let prevSourceIds = null;
   if (typeof previousCsv === 'string' && previousCsv.trim()) {
     const prev = parseRows(parseCsvText(previousCsv.replace(/^\uFEFF/u, '')));
     prevParsedRecords = prev.records;
+    const idx = collectPreviousIdIndex(prev.records);
+    prevByHotelAndId = idx.byHotelAndId;
+    prevSourceIds = idx.bySourceId;
     for (const rec of prev.records) {
       if (rec.record_type === 'ROOM_RATE') {
         prevRateByPayload.set(`${rec.hotel_ref}\u0000${dumpsPayload(rec.payload)}`, rec.record_id);
@@ -2332,6 +2470,9 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
       includeSupplierUpdates,
       prevRateByPayload,
       prevMetaByKey,
+      prevByHotelAndId,
+      prevSourceIds,
+      replaceRevision: rev,
     });
     if (built.preErrors.length) {
       preErrors.push(...built.preErrors);

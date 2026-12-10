@@ -20,8 +20,8 @@ import {
   serializeCsvRows, validateCsvText, validateForZlDimoExport,
 } from '../src/dimo-v3-validate.mjs';
 import {
-  buildReplacementList, exportHotelsV3Csv, exportHotelV3Csv, formatReplacementsMarkdown, listV3ExportCandidates,
-  replacementsFilenameFor,
+  buildReplacementList, exportHotelsV3Csv, exportHotelV3Csv, findPreviousIdCollisions,
+  formatReplacementsMarkdown, listV3ExportCandidates, replacementsFilenameFor,
 } from '../src/dimo-v3-export.mjs';
 
 const VENDOR_PY = join(project, 'vendor', 'dimo', 'hotel_contract_v3.py');
@@ -1304,6 +1304,94 @@ test('buildReplacementList detects versioned ROOM_RATE, CHARGE, and POLICY repla
   assert.match(crossMd, /1\.050\.000 ₫/u);
   assert.match(crossMd, /## Các REVIEW_ITEM mới \(1\)/u);
   assert.match(crossMd, /Ưu đãi chưa nhập: Early bird/u);
+  assert.deepEqual(findPreviousIdCollisions(serializeCsvRows(crossPrev), serializeCsvRows(crossCurr)), []);
+});
+
+test('replacement CSV never collides with old record_id or source_id of the same hotel', async t => {
+  const { root, dirs, db } = makeStore(t);
+  const bytes = wordFile([
+    'BẢNG GIÁ TA 2027 - KHÁCH SẠN SÓNG BẠC (NỘI ĐỊA)',
+    'Mùa thường 01/01/2027 – 31/12/2027 (trừ ngày lễ).',
+    'Đơn vị tính: VNĐ, giá phòng/đêm, đã bao gồm ăn sáng, VAT và phí phục vụ.',
+  ], [
+    ['Hạng phòng', 'Mùa', 'Giá'],
+    ['Deluxe', 'Cả năm', '1.800.000'],
+  ]);
+  importDocx(db, dirs, root, { key: 'm-coll', name: 'BangGia-SongBac-2027.docx', bytes, body: 'Khách sạn Sóng Bạc' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+  const saved = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id },
+    property: { name: 'Khách sạn Sóng Bạc', province_city: 'Đà Nẵng' },
+    rate_type: 'TA', title: 'Bảng giá TA 2027', currency: 'VND',
+    stay_start: '2027-01-01', stay_end: '2027-12-31',
+    sheet_excerpts: ['Mùa thường 01/01/2027 – 31/12/2027 (trừ ngày lễ).'],
+    conditions: { inclusions: 'Đã bao gồm ăn sáng', taxes_fees: 'Đã bao gồm VAT và phí phục vụ' },
+    lines: [
+      {
+        room: 'Deluxe', guests: 2, meal_plan: 'BB', price: 1800000, unit: 'phòng/đêm',
+        stay_start: '2027-01-01', stay_end: '2027-12-31', season: 'Cả năm 2027',
+        conditions: { other: 'Áp dụng khách lẻ FIT.' },
+        excerpt: 'Deluxe | Cả năm | 1.800.000',
+      },
+    ],
+  }, { engine: 'codex' });
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(saved.property_id);
+  linkHotel(db, prop.property_key, '20');
+
+  const round1 = exportHotelV3Csv(db, saved.property_id);
+  assert.equal(round1.ok, true, JSON.stringify(round1.validation.issues));
+
+  // Case A: Re-export same version=1 after a rule/conditions change with previousCsv: changed row gets a fresh record_id
+  const parsed1 = validateCsvText(round1.csv);
+  const mutatedOldRows = parseCsvText(round1.csv).map((row, idx) => {
+    if (idx === 0 || row[1] !== 'ROOM_RATE') return row;
+    const p = JSON.parse(row[5]);
+    return [...row.slice(0, 5), dumpsPayload({ ...p, conditions: 'Cột CONTRACT RATE; Áp dụng khách lẻ FIT.' })];
+  });
+  const simulatedOldCsv = serializeCsvRows(mutatedOldRows);
+  const sameVerReplace = exportHotelV3Csv(db, saved.property_id, { previousCsv: simulatedOldCsv });
+  assert.equal(sameVerReplace.ok, true, JSON.stringify(sameVerReplace.validation.issues));
+  assert.deepEqual(
+    findPreviousIdCollisions(simulatedOldCsv, sameVerReplace.csv, { allowIdenticalUnchanged: true }),
+    [],
+    'changed record_id must differ from previousCsv even on version 1',
+  );
+  assert.equal(sameVerReplace.replacements.length, 1);
+  assert.notEqual(sameVerReplace.replacements[0].old_record_id, sameVerReplace.replacements[0].new_record_id);
+
+  // Case B: Full replacement with replaceRevision: every single record_id and source_id is brand-new (0 collisions even without allowIdenticalUnchanged)
+  const fullRev = exportHotelV3Csv(db, saved.property_id, { previousCsv: round1.csv, replaceRevision: 'r12' });
+  assert.equal(fullRev.ok, true, JSON.stringify(fullRev.validation.issues));
+  assert.deepEqual(
+    findPreviousIdCollisions(round1.csv, fullRev.csv, { allowIdenticalUnchanged: false }),
+    [],
+    'replaceRevision must prevent ANY record_id or source_id collision across all rows of the hotel',
+  );
+  const revRecords = validateCsvText(fullRev.csv).records;
+  for (const r of revRecords) {
+    assert.match(r.record_id, /\.r12$/u, `${r.record_type} ${r.record_id} carries .r12 suffix`);
+  }
+
+  // Case C: Cross-source collision guard remaps matching legacy IDs (e.g., 20.f1.rm.r0 or link) so old rows are never skipped
+  const legacyPrev = serializeCsvRows([
+    HEADER,
+    ['3.0.0', 'HOTEL_LINK', 'link', '20', 'LINK', dumpsPayload({ target_hotel_id: '20', expected_name: 'Khách sạn Sóng Bạc', source_url: 'https://dimotravel.vn/admin/hotels/20', identity_evidence: 'Khớp' })],
+    ...parsed1.records.slice(1).map(r => [SCHEMA_VERSION, r.record_type, r.record_id, '20', r.operation, dumpsPayload({ ...r.payload })]),
+  ]);
+  const againstLegacy = exportHotelV3Csv(db, saved.property_id, { previousCsv: legacyPrev, replaceRevision: 'r12' });
+  assert.equal(againstLegacy.ok, true);
+  assert.deepEqual(findPreviousIdCollisions(legacyPrev, againstLegacy.csv, { allowIdenticalUnchanged: false }), []);
+
+  const python = detectPython();
+  if (python) {
+    const pyRes = runPythonParity(python, [
+      { name: 'same_ver_replace', csv: sameVerReplace.csv },
+      { name: 'full_rev', csv: fullRev.csv },
+      { name: 'against_legacy', csv: againstLegacy.csv },
+    ]);
+    for (const r of pyRes) assert.equal(r.issues.length, 0, `${r.name}: ${JSON.stringify(r.issues)}`);
+  }
 });
 
 test('v3 export and dashboard markup distinguish ROH/group (GIT) rates from travel agent (FIT) rates', async t => {
