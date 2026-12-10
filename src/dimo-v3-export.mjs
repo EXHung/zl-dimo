@@ -395,12 +395,32 @@ function detectSurchargeType(clause) {
   return 'OTHER_SERVICE';
 }
 
-function parseCancellationClauses(text) {
+const POLICY_CONTEXT_LABEL_RE = /(?:mua|cao\s*diem|thap\s*diem|dinh\s*diem|binh\s*thuong|le|tet|peak|high|low|normal|shoulder|fit|git|khach\s*le|khach\s*doan|\bphong\b|chuong\s*trinh|goi)/u;
+const POLICY_RULE_TOKEN_RE = /(?:\d+\s*(?:ngay|days?)|%|phat|mien\s*phi|\bno[\s-]*show\b)/u;
+const POLICY_SELF_SCOPED_START_RE = /^(?:no[\s-]*show|khong\s+den|mua\s+|cao\s+diem|thap\s+diem|dinh\s+diem|ngay\s+le|le\s*[,/&]?\s*tet|holiday|fit\b|git\b|khach\s+(?:le|doan))/u;
+
+export function parseCancellationClauses(text) {
   const clauses = String(text ?? '').split(/[;\n]+/u).map(s => s.trim()).filter(Boolean);
   const out = [];
-  for (const clause of clauses) {
+  let activePrefix = null;
+  for (const rawClause of clauses) {
+    let clause = rawClause;
+    const colonMatch = /^([^:]{2,80}?):\s*(.+)$/u.exec(clause);
+    if (colonMatch) {
+      const labelFold = fold(colonMatch[1]);
+      if (POLICY_CONTEXT_LABEL_RE.test(labelFold) && !POLICY_RULE_TOKEN_RE.test(labelFold)) {
+        activePrefix = cleanText(colonMatch[1], 120);
+      } else if (POLICY_SELF_SCOPED_START_RE.test(fold(clause))) {
+        activePrefix = null;
+      }
+    } else if (POLICY_SELF_SCOPED_START_RE.test(fold(clause))) {
+      activePrefix = null;
+    } else if (activePrefix) {
+      clause = `${activePrefix}: ${clause}`;
+    }
+
     const f = fold(clause);
-    // Extract days before arrival
+    // Extract days before arrival (only when explicitly stated; reversed ranges like "13-07 ngày" normalize to 7..13)
     let daysMin = null;
     let daysMax = null;
     let m = /(?:trong\s+vong|duoi|it\s+hon|within|<)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f);
@@ -408,11 +428,15 @@ function parseCancellationClauses(text) {
       const n = Number(m[1]);
       daysMin = 0;
       daysMax = Math.max(0, n - 1);
-    } else if ((m = /(?:tu\s*)?(\d{1,3})\s*(?:[-–—]|den|to)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
+    } else if ((m = /(?:tu\s*)?(\d{1,3})\s*(?:[-–—]|den|toi|to)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
       const a = Number(m[1]);
       const b = Number(m[2]);
-      if (a <= b) { daysMin = a; daysMax = b; }
-    } else if ((m = /(?:truoc|>=|tren)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
+      daysMin = Math.min(a, b);
+      daysMax = Math.max(a, b);
+    } else if ((m = /(?:truoc\s+tren|tren|>)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
+      daysMin = Number(m[1]) + 1;
+      daysMax = null;
+    } else if ((m = /(?:truoc(?:\s+it\s+nhat)?|>=|it\s+nhat)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
       daysMin = Number(m[1]);
       daysMax = null;
     }
@@ -420,7 +444,7 @@ function parseCancellationClauses(text) {
     let penaltyPercent = null;
     let penaltyBasis = 'NOT_STATED';
     let flatFee = null;
-    if (/(?:mien\s+phi|khong\s+mat\s+phi|free\s+cancel)/u.test(f)) {
+    if (/(?:mien\s+phi|khong\s+(?:mat|tinh)\s+phi|free\s+cancel)/u.test(f)) {
       penaltyPercent = '0';
       penaltyBasis = 'TOTAL_BOOKING';
     } else {
@@ -432,7 +456,7 @@ function parseCancellationClauses(text) {
       if (/(?:1\s*dem|mot\s+dem|dem\s+dau|one\s+night|first\s+night)/u.test(f)) {
         penaltyBasis = 'ONE_NIGHT';
         if (penaltyPercent === null) penaltyPercent = '100';
-      } else if (/(?:toan\s+bo\s+ky\s+o|full\s+stay|100%\s+tien\s+phong)/u.test(f)) {
+      } else if (/(?:toan\s+bo\s+(?:ky\s+o|thoi\s+gian\s+o|gia\s+tri)|full\s+stay|100%\s+tien\s+phong)/u.test(f)) {
         penaltyBasis = 'FULL_STAY';
         if (penaltyPercent === null) penaltyPercent = '100';
       } else if (/(?:tong\s+(?:gia\s+tri\s+)?booking|total\s+booking|tong\s+don)/u.test(f)) {
@@ -460,6 +484,70 @@ function parseCancellationClauses(text) {
     });
   }
   return out;
+}
+
+export function assignPolicyGroupCodes(policies, periodEntries = null) {
+  if (!Array.isArray(policies) || !policies.length) return policies;
+  const periodYear = periodGroup => {
+    if (periodGroup && periodEntries?.has?.(periodGroup)) {
+      const entry = periodEntries.get(periodGroup);
+      const sample = entry?.segments?.[0] ?? entry;
+      const dt = sample?.payload?.start_date || sample?.payload?.end_date || '';
+      const ym = /^(\d{4})-/u.exec(dt);
+      if (ym) return ym[1];
+    }
+    const gm = /\b(20\d{2})\b/u.exec(String(periodGroup ?? ''));
+    return gm ? gm[1] : null;
+  };
+  const buckets = new Map();
+  for (const item of policies) {
+    const p = item?.payload ?? {};
+    const scopeKey = JSON.stringify([
+      p.policy_type ?? null,
+      p.period_group ?? null,
+      p.rate_plan_ref ?? null,
+      p.booking_segment ?? 'UNSPECIFIED',
+      p.day_applicability ?? 'ALL_DAYS',
+    ]);
+    let list = buckets.get(scopeKey);
+    if (!list) {
+      list = [];
+      buckets.set(scopeKey, list);
+    }
+    list.push(item);
+  }
+  const usedByType = new Map();
+  for (const list of buckets.values()) {
+    if (list.length < 2) continue;
+    const sample = list[0].payload;
+    const pType = String(sample.policy_type || 'policy').toLowerCase();
+    let seenTypes = usedByType.get(pType);
+    if (!seenTypes) {
+      seenTypes = new Set();
+      usedByType.set(pType, seenTypes);
+    }
+    const existingCodes = [...new Set(list.map(it => cleanText(it.payload?.group_code, 80)).filter(Boolean))];
+    let code = existingCodes.length === 1 && !seenTypes.has(existingCodes[0]) ? existingCodes[0] : null;
+    if (!code) {
+      const yr = periodYear(sample.period_group) ?? 'group';
+      const segTag = (sample.booking_segment === 'FIT' || sample.booking_segment === 'GIT')
+        ? `_${sample.booking_segment.toLowerCase()}`
+        : '';
+      const base = `${pType}${segTag}_${yr}`;
+      if (!seenTypes.has(base)) {
+        code = base;
+      } else {
+        const perPart = sample.period_group ? slug(sample.period_group, 14) : null;
+        code = perPart ? `${pType}${segTag}_${perPart}_${yr}` : `${base}_${seenTypes.size + 1}`;
+        if (seenTypes.has(code)) code = `${base}_${seenTypes.size + 1}`;
+      }
+    }
+    seenTypes.add(code);
+    for (const item of list) {
+      item.payload.group_code = code;
+    }
+  }
+  return policies;
 }
 
 function pageCountFromText(text, fallbackMaxPage = 1) {
@@ -1766,6 +1854,7 @@ function buildHotelRecords(db, property, options = {}) {
   }
   for (const item of roomRates) pushRow('ROOM_RATE', item.recordId, 'CREATE', item.payload);
   for (const item of charges) pushRow('CHARGE', item.recordId, 'CREATE', item.payload);
+  assignPolicyGroupCodes(policies, periodEntries);
   for (const item of policies) pushRow('POLICY', item.recordId, 'CREATE', item.payload);
 
   // Emit REVIEW_ITEM records with stable deterministic IDs
@@ -2218,19 +2307,221 @@ function mdCell(value) {
   return String(value ?? '—').replace(/\|/gu, '\\|').replace(/\r?\n/gu, ' ');
 }
 
-export function formatReplacementsMarkdown(replacements, { csvFilename = null, currentRecords = null } = {}) {
+export function formatReplacementsMarkdown(
+  replacements,
+  {
+    csvFilename = null,
+    currentRecords = null,
+    previousRecords = null,
+    rejectedSources = null,
+    untouchedSources = null,
+    unmatchedItems = null,
+    bulkRejectNote = null,
+  } = {},
+) {
   const list = Array.isArray(replacements) ? replacements : [];
-  const curr = Array.isArray(currentRecords) ? currentRecords : [];
-  if (!list.length && !curr.length) return null;
+  const curr = parseRecordsInput(currentRecords);
+  const prev = parseRecordsInput(previousRecords);
+
+  const TARGET_TYPES = new Set(['ROOM_RATE', 'CHARGE', 'POLICY']);
+  const prevDocs = prev.filter(r => r.record_type === 'SOURCE_DOCUMENT');
+  const prevDocById = new Map(prevDocs.map(d => [d.record_id, d]));
+  const formatSourceId = doc => `${doc.hotel_ref}:${doc.record_id}`;
+
+  const matchedOldIds = new Set(list.map(x => x.old_record_id).filter(Boolean));
+  const matchedOldSourceRefs = new Set();
+  for (const rec of prev) {
+    if (matchedOldIds.has(rec.record_id) && rec.payload?.source_ref) {
+      matchedOldSourceRefs.add(rec.payload.source_ref);
+    }
+  }
+
+  let rejectedDocsList = [];
+  if (Array.isArray(rejectedSources) && rejectedSources.length) {
+    rejectedDocsList = rejectedSources.map(item => {
+      if (typeof item === 'string') {
+        const bareId = item.includes(':') ? item.split(':').slice(1).join(':') : item;
+        const doc = prevDocById.get(bareId);
+        return {
+          record_id: doc?.record_id ?? bareId,
+          source_id: doc ? formatSourceId(doc) : item,
+          filename: doc?.payload?.filename ?? '—',
+          document_kind: doc?.payload?.document_kind ?? '—',
+          reason: null,
+        };
+      }
+      const doc = item.record_id ? prevDocById.get(item.record_id) : null;
+      return {
+        record_id: item.record_id ?? doc?.record_id ?? null,
+        source_id: item.source_id ?? (doc ? formatSourceId(doc) : item.record_id ?? '—'),
+        filename: item.filename ?? doc?.payload?.filename ?? '—',
+        document_kind: item.document_kind ?? doc?.payload?.document_kind ?? '—',
+        reason: item.reason ?? null,
+      };
+    });
+  } else if (prevDocs.length && matchedOldSourceRefs.size) {
+    rejectedDocsList = prevDocs
+      .filter(d => matchedOldSourceRefs.has(d.record_id))
+      .map(d => ({
+        record_id: d.record_id,
+        source_id: formatSourceId(d),
+        filename: d.payload?.filename ?? '—',
+        document_kind: d.payload?.document_kind ?? '—',
+        reason: null,
+      }));
+  }
+  const rejectedDocIds = new Set(rejectedDocsList.map(d => d.record_id).filter(Boolean));
+
+  let untouchedDocsList = [];
+  if (Array.isArray(untouchedSources)) {
+    untouchedDocsList = untouchedSources.map(item => {
+      if (typeof item === 'string') {
+        const bareId = item.includes(':') ? item.split(':').slice(1).join(':') : item;
+        const doc = prevDocById.get(bareId);
+        return {
+          source_id: doc ? formatSourceId(doc) : item,
+          filename: doc?.payload?.filename ?? '—',
+          inclusion: doc?.payload?.inclusion ?? '—',
+          note: doc?.payload?.exclusion_reason ?? 'Không thuộc phạm vi thay thế đợt này.',
+        };
+      }
+      const doc = item.record_id ? prevDocById.get(item.record_id) : null;
+      return {
+        source_id: item.source_id ?? (doc ? formatSourceId(doc) : item.record_id ?? '—'),
+        filename: item.filename ?? doc?.payload?.filename ?? '—',
+        inclusion: item.inclusion ?? doc?.payload?.inclusion ?? '—',
+        note: item.note ?? doc?.payload?.exclusion_reason ?? 'Không thuộc phạm vi thay thế đợt này.',
+      };
+    });
+  } else if (prevDocs.length && rejectedDocIds.size) {
+    untouchedDocsList = prevDocs
+      .filter(d => !rejectedDocIds.has(d.record_id))
+      .map(d => ({
+        source_id: formatSourceId(d),
+        filename: d.payload?.filename ?? '—',
+        inclusion: d.payload?.inclusion ?? '—',
+        note: d.payload?.exclusion_reason ?? 'Giữ nguyên, không từ chối tài liệu này.',
+      }));
+  }
+
+  const currReviewsById = new Map(
+    curr.filter(r => r.record_type === 'REVIEW_ITEM').map(r => [r.record_id, r]),
+  );
+  const customUnmatchedById = new Map();
+  if (Array.isArray(unmatchedItems)) {
+    for (const u of unmatchedItems) {
+      if (u?.old_record_id) customUnmatchedById.set(u.old_record_id, u);
+    }
+  }
+
+  let autoUnmatched = [];
+  if (prev.length && rejectedDocIds.size) {
+    const prevMeta = collectReplacementMeta(prev);
+    const currReviews = [...currReviewsById.values()];
+    const guessReviewRef = oldRec => {
+      const p = oldRec.payload ?? {};
+      if (p.policy_type === 'RATE_ADJUSTMENT' || /\b(early\s*bird|eb|last\s*minute|stay\s*\d+|long\s*stay|giảm|khuyến\s*mãi|ưu\s*đãi)\b/iu.test(p.normalized_rule_vi ?? '')) {
+        const hit = currReviews.find(rv => rv.payload?.kind === 'MISSING' && /ưu đãi|early\s*bird|chưa nhập/iu.test(rv.payload?.subject ?? ''));
+        if (hit) return `\`${hit.record_id}\` (${hit.payload.kind}: ${hit.payload.subject})`;
+      }
+      if (p.effective_state === 'BLOCKED' && /\b(công bố|rack|niêm yết)\b/iu.test(p.blocked_reason ?? p.conditions ?? p.source_excerpt ?? '')) {
+        return 'Không có `REVIEW_ITEM` (không nhập giá công bố/rack theo quy tắc bước 11)';
+      }
+      return 'Không có `REVIEW_ITEM` tương ứng';
+    };
+    const guessReason = oldRec => {
+      const p = oldRec.payload ?? {};
+      if (oldRec.record_type === 'POLICY' && p.policy_type === 'RATE_ADJUSTMENT') {
+        return 'Ưu đãi giảm giá / điều chỉnh giá không xuất thành dòng chính sách cạnh tranh; chuyển thành `REVIEW_ITEM` `MISSING`.';
+      }
+      if (p.effective_state === 'BLOCKED') {
+        return cleanText(p.blocked_reason, 220) || 'Dòng đang bị chặn ở bản cũ, không nhập lại.';
+      }
+      return 'Không xuất lại trong tệp mới; bị từ chối khi từ chối cả tài liệu cũ.';
+    };
+    for (const oldRec of prev) {
+      if (!TARGET_TYPES.has(oldRec.record_type)) continue;
+      if (matchedOldIds.has(oldRec.record_id)) continue;
+      if (!rejectedDocIds.has(oldRec.payload?.source_ref)) continue;
+      const custom = customUnmatchedById.get(oldRec.record_id);
+      if (custom?.omit) continue;
+      const doc = prevDocById.get(oldRec.payload?.source_ref);
+      const roomTxt = replacementRoomOnDimo(oldRec, prevMeta.originalRoomNames);
+      const periodTxt = replacementPeriodOnDimo(oldRec, prevMeta.periodMap);
+      const priceTxt = replacementPriceOnDimo(oldRec);
+      const rvObj = custom?.review_item_id ? currReviewsById.get(custom.review_item_id) : null;
+      const reviewNote = custom?.review_item_note
+        ?? (rvObj ? `\`${rvObj.record_id}\` (${rvObj.payload?.kind}: ${rvObj.payload?.subject})` : guessReviewRef(oldRec));
+      autoUnmatched.push({
+        record_type_label: custom?.record_type_label ?? (REPLACEMENT_TYPE_LABELS_VI[oldRec.record_type] || oldRec.record_type),
+        old_record_id: oldRec.record_id,
+        source_id: custom?.source_id ?? (doc ? formatSourceId(doc) : oldRec.payload?.source_ref ?? '—'),
+        summary: custom?.summary ?? [roomTxt, periodTxt, priceTxt].filter(Boolean).join(' · '),
+        reason: custom?.reason ?? guessReason(oldRec),
+        review_item_note: reviewNote,
+      });
+      customUnmatchedById.delete(oldRec.record_id);
+    }
+  }
+  const extraUnmatched = [...customUnmatchedById.values()].filter(u => !u?.omit);
+  const unmatchedList = [...autoUnmatched, ...extraUnmatched];
+
+  if (!list.length && !curr.length && !unmatchedList.length && !rejectedDocsList.length) return null;
+
   const lines = [
     '# Dòng cũ cần từ chối trên DIMO',
     '',
   ];
   if (csvFilename) lines.push(`- Tệp CSV mới: \`${csvFilename}\``);
-  lines.push(`- Số dòng cần từ chối thủ công sau khi duyệt dòng mới: **${list.length}**`);
+  else lines.push('- Tệp CSV mới: **Không xuất tệp CSV thay thế** (chỉ từ chối dữ liệu cũ)');
+  lines.push(`- Số dòng cần đối chiếu thay thế: **${list.length}**`);
+  if (rejectedDocsList.length || prev.length) {
+    lines.push(`- Số dòng cũ bị từ chối theo tài liệu cũ (không có dòng thay thế): **${unmatchedList.length}**`);
+  }
   lines.push('');
-  lines.push('> Lưu ý: CSV v3 không tự vô hiệu hóa dòng cũ đã duyệt trên DIMO. Sau khi áp dụng tệp CSV mới và duyệt dòng mới, người duyệt cần mở từng dòng cũ bên dưới trên DIMO và bấm **Từ chối** để tránh trùng phạm vi có hiệu lực.');
+  lines.push(bulkRejectNote
+    ? `> Lưu ý: ${bulkRejectNote}`
+    : '> Lưu ý: Sau khi nhập tệp CSV mới và duyệt đủ dòng giá hợp lệ mới trên DIMO, dùng nút **"Từ chối cả tài liệu này"** cho các tài liệu cũ bên dưới (chỉ bấm sau khi đã duyệt giá mới). Riêng hạng phòng cũ còn được tài liệu khác sử dụng sẽ được DIMO tự giữ lại.');
   lines.push('');
+
+  if (rejectedDocsList.length || prev.length) {
+    lines.push(`## Tài liệu cũ cần từ chối (${rejectedDocsList.length})`);
+    lines.push('');
+    if (rejectedDocsList.length) {
+      lines.push('| STT | `source_id` | Tên tệp gốc | Loại tài liệu | Ghi chú |');
+      lines.push('| --- | --- | --- | --- | --- |');
+      rejectedDocsList.forEach((doc, idx) => {
+        lines.push(`| ${idx + 1} | \`${mdCell(doc.source_id)}\` | ${mdCell(doc.filename)} | ${mdCell(doc.document_kind)} | ${mdCell(doc.reason || 'Từ chối cả tài liệu này sau khi duyệt tệp mới')} |`);
+      });
+    } else {
+      lines.push('Không có tài liệu cũ cần từ chối.');
+    }
+    lines.push('');
+
+    lines.push(`## Dòng cũ bị từ chối theo tài liệu cũ (không có dòng thay thế) (${unmatchedList.length})`);
+    lines.push('');
+    if (unmatchedList.length) {
+      lines.push('| STT | Loại | Mã bản ghi cũ | `source_id` cũ | Nội dung cũ | Lý do không thay thế | `REVIEW_ITEM` tương ứng trong tệp mới |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+      unmatchedList.forEach((u, idx) => {
+        lines.push(`| ${idx + 1} | ${mdCell(u.record_type_label)} | \`${mdCell(u.old_record_id)}\` | \`${mdCell(u.source_id)}\` | ${mdCell(u.summary)} | ${mdCell(u.reason)} | ${mdCell(u.review_item_note)} |`);
+      });
+    } else {
+      lines.push('Không có dòng cũ nào bị từ chối mà không có dòng thay thế.');
+    }
+    lines.push('');
+
+    if (untouchedDocsList.length) {
+      lines.push(`## Tài liệu khác của cùng khách sạn không đụng tới (${untouchedDocsList.length})`);
+      lines.push('');
+      lines.push('| STT | `source_id` | Tên tệp gốc | Trạng thái (`inclusion`) | Ghi chú |');
+      lines.push('| --- | --- | --- | --- | --- |');
+      untouchedDocsList.forEach((doc, idx) => {
+        lines.push(`| ${idx + 1} | \`${mdCell(doc.source_id)}\` | ${mdCell(doc.filename)} | ${mdCell(doc.inclusion)} | ${mdCell(doc.note)} |`);
+      });
+      lines.push('');
+    }
+  }
 
   if (curr.length) {
     const currMeta = collectReplacementMeta(curr);
@@ -2550,7 +2841,11 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
   const replacements = prevParsedRecords.length ? buildReplacementList(prevParsedRecords, parsed.records) : [];
   const replacementsFilename = replacements.length ? replacementsFilenameFor(baseName) : null;
   const replacementsMarkdown = replacements.length
-    ? formatReplacementsMarkdown(replacements, { csvFilename: baseName, currentRecords: parsed.records })
+    ? formatReplacementsMarkdown(replacements, {
+        csvFilename: baseName,
+        currentRecords: parsed.records,
+        previousRecords: prevParsedRecords,
+      })
     : null;
   return {
     ok: true,

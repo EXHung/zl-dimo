@@ -16,12 +16,12 @@ import { claimMailFiles, listRateSheets, readMailFile, saveRateSheet, setMailAi 
 import { ensureProperty, propertyRef } from '../src/properties.mjs';
 import { paths, project } from '../src/runtime.mjs';
 import {
-  HEADER, SCHEMA_VERSION, VENDOR_SPEC_SHA256, checkZlDimoWarnings, dumpsPayload, parseCsvText, parseRows,
-  serializeCsvRows, validateCsvText, validateForZlDimoExport,
+  HEADER, SCHEMA_VERSION, VENDOR_SPEC_SHA256, checkPolicyGroupConsistency, checkZlDimoWarnings, dumpsPayload,
+  parseCsvText, parseRows, serializeCsvRows, validateCsvText, validateForZlDimoExport,
 } from '../src/dimo-v3-validate.mjs';
 import {
-  buildReplacementList, exportHotelsV3Csv, exportHotelV3Csv, findPreviousIdCollisions,
-  formatReplacementsMarkdown, listV3ExportCandidates, replacementsFilenameFor,
+  assignPolicyGroupCodes, buildReplacementList, exportHotelsV3Csv, exportHotelV3Csv, findPreviousIdCollisions,
+  formatReplacementsMarkdown, listV3ExportCandidates, parseCancellationClauses, replacementsFilenameFor,
 } from '../src/dimo-v3-export.mjs';
 
 const VENDOR_PY = join(project, 'vendor', 'dimo', 'hotel_contract_v3.py');
@@ -1554,4 +1554,152 @@ test('zl-dimo guard flags an END_UNSPECIFIED period that carries an end_date or 
   assert.equal(guard(p => { p.date_status = 'END_UNSPECIFIED'; p.start_date = '2027-01-01'; p.end_date = '2027-12-31'; }).length, 1);
   assert.equal(guard(p => { p.date_status = 'END_UNSPECIFIED'; p.start_date = null; p.end_date = null; }).length, 1);
   assert.equal(guard(p => { p.date_status = 'START_UNSPECIFIED'; p.start_date = null; p.end_date = '2027-04-30'; }).length, 0);
+});
+
+test('Rule 3A: multi-clause policies of same scope share group_code, keep standalone season labels, and fail consistency check if ungrouped or split', async t => {
+  // 1. parseCancellationClauses propagates season prefixes & reversed day ranges like "13-07 ngày"
+  const clauses = parseCancellationClauses(
+    'Mùa thường: trước 14 ngày miễn phí; 13-07 ngày phạt 50%; dưới 07 ngày phạt 100%; Mùa đỉnh điểm: trước 21 ngày miễn phí; dưới 21 ngày phạt 100%',
+  );
+  assert.equal(clauses.length, 5);
+  assert.deepEqual(
+    clauses.map(c => ({ rule: c.normalized_rule_vi, min: c.days_before_min, max: c.days_before_max, pct: c.penalty_percent })),
+    [
+      { rule: 'Mùa thường: trước 14 ngày miễn phí', min: 14, max: null, pct: '0' },
+      { rule: 'Mùa thường: 13-07 ngày phạt 50%', min: 7, max: 13, pct: '50' },
+      { rule: 'Mùa thường: dưới 07 ngày phạt 100%', min: 0, max: 6, pct: '100' },
+      { rule: 'Mùa đỉnh điểm: trước 21 ngày miễn phí', min: 21, max: null, pct: '0' },
+      { rule: 'Mùa đỉnh điểm: dưới 21 ngày phạt 100%', min: 0, max: 20, pct: '100' },
+    ],
+  );
+
+  // 2. End-to-end export groups the 5 CANCELLATION rows under one group_code while single-row PAYMENT/TAX_SERVICE keep null
+  const { root, dirs, db } = makeStore(t);
+  const bytes = wordFile([
+    'BẢNG GIÁ HỢP ĐỒNG 2026 - KHÁCH SẠN SÔNG HƯƠNG',
+    'Hiệu lực: 01/01/2026 – 31/12/2026. Giá phòng/đêm gồm ăn sáng, 5% phí phục vụ và 10% VAT.',
+  ], [
+    ['Hạng phòng', 'Giá'],
+    ['Superior', '850.000'],
+  ]);
+  importDocx(db, dirs, root, { key: 'm-pol3a', name: 'BangGia-SongHuong-2026.docx', bytes, body: 'Khách sạn Sông Hương' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+  const saved = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id },
+    property: { name: 'Khách sạn Sông Hương', province_city: 'Huế' },
+    rate_type: 'CONTRACT', title: 'Hợp đồng 2026 - Sông Hương', currency: 'VND',
+    stay_start: '2026-01-01', stay_end: '2026-12-31',
+    sheet_excerpts: ['Hiệu lực: 01/01/2026 – 31/12/2026. Giá phòng/đêm gồm ăn sáng, 5% phí phục vụ và 10% VAT.'],
+    conditions: {
+      inclusions: 'Ăn sáng',
+      taxes_fees: 'Đã gồm 5% phí phục vụ và 10% VAT',
+      payment: 'Thanh toán 100% trước 07 ngày',
+      cancellation: 'Mùa thường: trước 14 ngày miễn phí; 13-07 ngày phạt 50%; dưới 07 ngày phạt 100%; Mùa đỉnh điểm: trước 21 ngày miễn phí; dưới 21 ngày phạt 100%',
+    },
+    lines: [
+      { room: 'Superior', guests: 2, meal_plan: 'BB', price: 850000, unit: 'phòng/đêm', stay_start: '2026-01-01', stay_end: '2026-12-31', excerpt: 'Superior | 850.000' },
+    ],
+  }, { engine: 'codex' });
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(saved.property_id);
+  linkHotel(db, prop.property_key, '24');
+
+  const exp = exportHotelV3Csv(db, saved.property_id);
+  assert.equal(exp.ok, true, JSON.stringify(exp.validation));
+  assert.equal(exp.validation.warnings.length, 0);
+  const res = validateForZlDimoExport(exp.csv);
+  assert.equal(res.canExport, true);
+  const cancelPols = res.records.filter(r => r.record_type === 'POLICY' && r.payload.policy_type === 'CANCELLATION');
+  assert.equal(cancelPols.length, 5);
+  assert.ok(cancelPols.every(p => p.payload.group_code === 'cancellation_2026'));
+  assert.ok(cancelPols.slice(0, 3).every(p => p.payload.normalized_rule_vi.startsWith('Mùa thường:')));
+  assert.ok(cancelPols.slice(3).every(p => p.payload.normalized_rule_vi.startsWith('Mùa đỉnh điểm:')));
+  const singlePols = res.records.filter(r => r.record_type === 'POLICY' && r.payload.policy_type !== 'CANCELLATION');
+  assert.equal(singlePols.length, 2);
+  assert.ok(singlePols.every(p => p.payload.group_code === null));
+
+  // 3. Rule 3A.4 guard rejects ungrouped or split-group policies sharing scope, while permitting distinct booking_segment scopes
+  const rawRows = parseCsvText(exp.csv);
+  const cloneAndEdit = fn => {
+    const copy = rawRows.map(r => [...r]);
+    fn(copy);
+    return validateForZlDimoExport(serializeCsvRows(copy));
+  };
+  const missingGroup = cloneAndEdit(rows => {
+    const idx = rows.findIndex((r, i) => i > 0 && r[1] === 'POLICY' && JSON.parse(r[5]).policy_type === 'CANCELLATION');
+    const p = JSON.parse(rows[idx][5]);
+    rows[idx][5] = dumpsPayload({ ...p, group_code: null });
+  });
+  assert.equal(missingGroup.canExport, false);
+  assert.ok(missingGroup.warnings.some(w => w.code === 'POLICY_GROUP_CODE_MISSING'));
+
+  const splitGroup = cloneAndEdit(rows => {
+    const idxs = rows.map((r, i) => (i > 0 && r[1] === 'POLICY' && JSON.parse(r[5]).policy_type === 'CANCELLATION') ? i : -1).filter(i => i > 0);
+    const p = JSON.parse(rows[idxs[3]][5]);
+    rows[idxs[3]][5] = dumpsPayload({ ...p, group_code: 'cancellation_peak_2026' });
+  });
+  assert.equal(splitGroup.canExport, false);
+  assert.ok(splitGroup.warnings.some(w => w.code === 'POLICY_GROUP_CODE_MISMATCH'));
+
+  // Distinct scopes (FIT vs GIT) with separate group_codes pass checkPolicyGroupConsistency
+  const fitGitPolicies = [
+    { payload: { policy_type: 'CANCELLATION', period_group: 'P1', rate_plan_ref: null, booking_segment: 'FIT', day_applicability: 'ALL_DAYS', group_code: null } },
+    { payload: { policy_type: 'CANCELLATION', period_group: 'P1', rate_plan_ref: null, booking_segment: 'FIT', day_applicability: 'ALL_DAYS', group_code: null } },
+    { payload: { policy_type: 'CANCELLATION', period_group: 'P1', rate_plan_ref: null, booking_segment: 'GIT', day_applicability: 'ALL_DAYS', group_code: null } },
+    { payload: { policy_type: 'CANCELLATION', period_group: 'P1', rate_plan_ref: null, booking_segment: 'GIT', day_applicability: 'ALL_DAYS', group_code: null } },
+  ];
+  assignPolicyGroupCodes(fitGitPolicies);
+  assert.equal(fitGitPolicies[0].payload.group_code, fitGitPolicies[1].payload.group_code);
+  assert.equal(fitGitPolicies[2].payload.group_code, fitGitPolicies[3].payload.group_code);
+  assert.notEqual(fitGitPolicies[0].payload.group_code, fitGitPolicies[2].payload.group_code);
+  assert.equal(
+    checkPolicyGroupConsistency(fitGitPolicies.map((it, idx) => ({ row_number: idx + 2, record_id: `p${idx}`, hotel_ref: 'h1', record_type: 'POLICY', payload: it.payload }))).length,
+    0,
+  );
+
+  const python = detectPython();
+  if (python) {
+    const [pyRes] = runPythonParity(python, [{ name: 'pol3a', csv: exp.csv }]);
+    assert.equal(pyRes.issues.length, 0, JSON.stringify(pyRes.issues));
+  }
+});
+
+test('Rule 3B: formatReplacementsMarkdown puts rejected source docs, unreplaced old records with REVIEW_ITEM links, and untouched docs at the top', () => {
+  const prevCsv = serializeCsvRows([
+    HEADER,
+    ['3.0.0', 'HOTEL_LINK', '20.link', '20', 'LINK', dumpsPayload({ target_hotel_id: '20', expected_name: 'Diamond Bay', source_url: 'https://dimotravel.vn/admin/hotels/20', identity_evidence: 'Khớp' })],
+    ['3.0.0', 'SOURCE_DOCUMENT', '20.f1.src', '20', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://1', filename: 'file_1.pdf', sha256: 'a'.repeat(64), media_type: 'application/pdf', page_count: 2, document_kind: 'PROMOTION', title: 'KM 2026', market_scope: 'UNSPECIFIED', market_note: null, language: 'vi', issue_date: null, stay_from: '2026-01-01', stay_to: '2026-12-31', booking_from: null, booking_to: null, validity_note: '2026', signed_status: 'UNKNOWN', inclusion: 'IMPORTABLE', exclusion_reason: null, sequence_no: 1 })],
+    ['3.0.0', 'SOURCE_DOCUMENT', '20.f2.src', '20', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://2', filename: 'file_2.pdf', sha256: 'b'.repeat(64), media_type: 'application/pdf', page_count: 1, document_kind: 'OTHER', title: 'Team building', market_scope: 'UNSPECIFIED', market_note: null, language: 'vi', issue_date: null, stay_from: null, stay_to: null, booking_from: null, booking_to: null, validity_note: 'N/A', signed_status: 'NOT_A_CONTRACT', inclusion: 'EXCLUDED_OTHER', exclusion_reason: 'Vé team building', sequence_no: 2 })],
+    ['3.0.0', 'ROOM_CATEGORY', '20.f1.rm.r0', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', page_ref: 'p1', source_excerpt: 'Sup', original_name: 'GARDEN SUPERIOR', normalized_name: 'Garden Superior', bed_config: null, size_m2: null, room_count: null, max_adults: null, max_children: null, max_occupancy: null, view_note: null, features: null, same_category_as: null, alias_evidence: null })],
+    ['3.0.0', 'RATE_PLAN', '20.f1.plan.BB', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', page_ref: 'p1', source_excerpt: 'BB', code: 'BB', name: 'BB', meal_basis: 'BB', inclusions: null, package_conditions: null })],
+    ['3.0.0', 'PERIOD', '20.f1.per.Y', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', page_ref: 'p1', source_excerpt: '2026', group_code: 'Y', label: '2026', kind: 'SEASON', start_date: '2026-01-01', end_date: '2026-12-31', raw_text: '01/01/2026 – 31/12/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'ROOM_RATE', '20.f1.rm.r0.BB', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', page_ref: 'p1', source_excerpt: '1,700,000', room_ref: '20.f1.rm.r0', rate_plan_ref: '20.f1.plan.BB', period_group: 'Y', rate_kind: 'BASE_SEASONAL', market_scope: 'UNSPECIFIED', booking_segment: 'UNSPECIFIED', segment_rule: null, booking_window_group: null, day_applicability: 'ALL_DAYS', days_of_week: null, holiday_rule: 'NOT_STATED', occupancy: null, meal_basis: 'BB', currency: 'VND', amount: '1700000', raw_amount_text: '1,700,000', charge_unit: 'ROOM_NIGHT', tax_status: 'NOT_STATED', service_charge_status: 'NOT_STATED', min_stay_nights: null, conditions: 'Cột CONTRACT RATE', effective_state: 'CANDIDATE', blocked_reason: null })],
+    ['3.0.0', 'POLICY', '20.f1.pol.disc', '20', 'CREATE', dumpsPayload({ source_ref: '20.f1.src', page_ref: 'p1', source_excerpt: 'Early bird', policy_type: 'RATE_ADJUSTMENT', group_code: null, rate_plan_ref: null, period_group: null, booking_segment: 'UNSPECIFIED', day_applicability: 'ALL_DAYS', days_before_min: null, days_before_max: null, penalty_percent: null, penalty_basis: 'NOT_STATED', flat_fee: null, time_value: null, age_min: null, age_max: null, normalized_rule_vi: 'Early bird, Last minute', boundary_flags: [], effective_state: 'CANDIDATE', blocked_reason: null })],
+  ]);
+  const currCsv = serializeCsvRows([
+    HEADER,
+    ['3.0.0', 'HOTEL_LINK', 'link', 'h20', 'LINK', dumpsPayload({ target_hotel_id: '20', expected_name: 'Diamond Bay', source_url: 'zl-dimo://20', identity_evidence: 'Khớp' })],
+    ['3.0.0', 'SOURCE_DOCUMENT', 'src_new', 'h20', 'CREATE', dumpsPayload({ source_url: 'zl-dimo://1', filename: 'hotel_20_file_1.pdf', sha256: 'a'.repeat(64), media_type: 'application/pdf', page_count: 2, document_kind: 'CONTRACT', title: 'KM 2026', market_scope: 'UNSPECIFIED', market_note: null, language: 'vi', issue_date: null, stay_from: '2026-01-01', stay_to: '2026-12-31', booking_from: null, booking_to: null, validity_note: '2026', signed_status: 'UNKNOWN', inclusion: 'IMPORTABLE', exclusion_reason: null, sequence_no: 1 })],
+    ['3.0.0', 'ROOM_CATEGORY', 'room_sup', 'h20', 'CREATE', dumpsPayload({ source_ref: 'src_new', page_ref: 'p1', source_excerpt: 'Sup', original_name: 'GARDEN SUPERIOR', normalized_name: 'Garden Superior', bed_config: null, size_m2: null, room_count: null, max_adults: null, max_children: null, max_occupancy: null, view_note: null, features: null, same_category_as: null, alias_evidence: null })],
+    ['3.0.0', 'RATE_PLAN', 'plan_bb', 'h20', 'CREATE', dumpsPayload({ source_ref: 'src_new', page_ref: 'p1', source_excerpt: 'BB', code: 'BB', name: 'BB', meal_basis: 'BB', inclusions: null, package_conditions: null })],
+    ['3.0.0', 'PERIOD', 'per_y', 'h20', 'CREATE', dumpsPayload({ source_ref: 'src_new', page_ref: 'p1', source_excerpt: '2026', group_code: 'Y2026', label: '2026', kind: 'SEASON', start_date: '2026-01-01', end_date: '2026-12-31', raw_text: '01/01/2026 – 31/12/2026', date_status: 'EXACT', note: null })],
+    ['3.0.0', 'ROOM_RATE', 'rate_new', 'h20', 'CREATE', dumpsPayload({ source_ref: 'src_new', page_ref: 'p1', source_excerpt: '1,700,000', room_ref: 'room_sup', rate_plan_ref: 'plan_bb', period_group: 'Y2026', rate_kind: 'BASE_SEASONAL', market_scope: 'UNSPECIFIED', booking_segment: 'UNSPECIFIED', segment_rule: null, booking_window_group: null, day_applicability: 'ALL_DAYS', days_of_week: null, holiday_rule: 'NOT_STATED', occupancy: null, meal_basis: 'BB', currency: 'VND', amount: '1700000', raw_amount_text: '1,700,000', charge_unit: 'ROOM_NIGHT', tax_status: 'NOT_STATED', service_charge_status: 'NOT_STATED', min_stay_nights: null, conditions: null, effective_state: 'CANDIDATE', blocked_reason: null })],
+    ['3.0.0', 'REVIEW_ITEM', 'rv_missing_eb', 'h20', 'CREATE', dumpsPayload({ kind: 'MISSING', severity: 'WARNING', related_records: ['src_new', 'rate_new'], subject: 'Tệp có giá hoặc ưu đãi chưa nhập: Early bird', description_vi: 'Cần xem tệp gốc.', source_values: 'Early bird', source_ref: 'src_new', page_ref: 'p1' })],
+  ]);
+
+  const list = buildReplacementList(prevCsv, currCsv);
+  const md = formatReplacementsMarkdown(list, {
+    csvFilename: 'dimo-v3-20.csv',
+    currentRecords: currCsv,
+    previousRecords: prevCsv,
+  });
+  assert.match(md, /## Tài liệu cũ cần từ chối \(1\)/u);
+  assert.match(md, /`20:20\.f1\.src`/u);
+  assert.match(md, /file_1\.pdf/u);
+  assert.match(md, /## Dòng cũ bị từ chối theo tài liệu cũ \(không có dòng thay thế\) \(1\)/u);
+  assert.match(md, /`20\.f1\.pol\.disc`/u);
+  assert.match(md, /`rv_missing_eb`/u);
+  assert.match(md, /## Tài liệu khác của cùng khách sạn không đụng tới \(1\)/u);
+  assert.match(md, /`20:20\.f2\.src`/u);
+  assert.ok(md.indexOf('## Tài liệu cũ cần từ chối') < md.indexOf('## Bảng dòng mới'));
 });

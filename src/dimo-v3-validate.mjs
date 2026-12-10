@@ -650,6 +650,69 @@ const SHARED_TYPE_LABELS_VI = Object.freeze({
   PERIOD: 'giai đoạn áp dụng',
 });
 
+export function policyScopeKey(record) {
+  const p = record?.payload ?? {};
+  return JSON.stringify([
+    record?.hotel_ref ?? '',
+    p.policy_type ?? null,
+    p.period_group ?? null,
+    p.rate_plan_ref ?? null,
+    p.booking_segment ?? 'UNSPECIFIED',
+    p.day_applicability ?? 'ALL_DAYS',
+  ]);
+}
+
+export function checkPolicyGroupConsistency(records) {
+  const warnings = [];
+  const buckets = new Map();
+  for (const r of records) {
+    if (r.record_type !== 'POLICY') continue;
+    const key = policyScopeKey(r);
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(r);
+  }
+  for (const list of buckets.values()) {
+    if (list.length < 2) continue;
+    const groupCodes = new Set();
+    for (const r of list) {
+      const gc = typeof r.payload?.group_code === 'string' ? r.payload.group_code.trim() : '';
+      if (!gc) {
+        warnings.push({
+          code: 'POLICY_GROUP_CODE_MISSING',
+          row_number: r.row_number,
+          record_id: r.record_id,
+          policy_type: r.payload?.policy_type ?? null,
+          message: `POLICY '${r.record_id}' (${r.payload?.policy_type}) shares scope with ${list.length - 1} other row(s) but lacks group_code`,
+          message_vi: `Chính sách "${r.payload?.normalized_rule_vi ?? r.record_id}" có ${list.length} dòng cùng loại và cùng phạm vi nhưng chưa gom nhóm chung một mã nhóm (group_code).`,
+        });
+      } else {
+        groupCodes.add(gc);
+      }
+    }
+    if (groupCodes.size > 1) {
+      const sorted = [...groupCodes].sort().join(', ');
+      for (const r of list) {
+        const gc = typeof r.payload?.group_code === 'string' ? r.payload.group_code.trim() : '';
+        if (!gc) continue;
+        warnings.push({
+          code: 'POLICY_GROUP_CODE_MISMATCH',
+          row_number: r.row_number,
+          record_id: r.record_id,
+          policy_type: r.payload?.policy_type ?? null,
+          group_code: gc,
+          message: `POLICY '${r.record_id}' (${r.payload?.policy_type}) uses differing group_code values (${sorted}) for the same scope`,
+          message_vi: `Chính sách "${r.payload?.normalized_rule_vi ?? r.record_id}" có ${list.length} dòng cùng loại và cùng phạm vi nhưng đang tách nhiều mã nhóm khác nhau (${sorted}).`,
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
 export function checkZlDimoWarnings(records) {
   const warnings = [];
   const byHotel = new Map();
@@ -698,6 +761,7 @@ export function checkZlDimoWarnings(records) {
       });
     }
   }
+  warnings.push(...checkPolicyGroupConsistency(records));
   return warnings;
 }
 
