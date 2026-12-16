@@ -335,3 +335,71 @@ export function segmentLabel({ start, end }) {
   if (start) return `Từ ${viDate(start)}`;
   return `Đến ${viDate(end)}`;
 }
+
+// ---------- days of the week ----------
+
+const WEEKDAY_ORDER = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+function parseSingleDayToken(token) {
+  const f = fold(token).replace(/\./gu, '').trim();
+  if (/^(?:cn|chu\s*nhat|sun|sunday)$/u.test(f)) return 0;
+  if (/^(?:t2|thu\s*2|thu\s*hai|mon|monday)$/u.test(f)) return 1;
+  if (/^(?:t3|thu\s*3|thu\s*ba|tue|tues|tuesday)$/u.test(f)) return 2;
+  if (/^(?:t4|thu\s*4|thu\s*tu|wed|wednesday)$/u.test(f)) return 3;
+  if (/^(?:t5|thu\s*5|thu\s*nam|thu|thur|thurs|thursday)$/u.test(f)) return 4;
+  if (/^(?:t6|thu\s*6|thu\s*sau|fri|friday)$/u.test(f)) return 5;
+  if (/^(?:t7|thu\s*7|thu\s*bay|sat|saturday)$/u.test(f)) return 6;
+  return -1;
+}
+
+export function normalizeDaysOfWeek(raw) {
+  if (!raw) return null;
+  let text = String(raw).trim();
+  // Extract parenthetical day list if present, e.g. "Đầu tuần (CN-T5)"
+  const paren = /\(([^)]+)\)/u.exec(text);
+  if (paren) text = paren[1].trim();
+  const segments = text.split(/[,;&+/]|\bvà\b/iu).map(s => s.trim()).filter(Boolean);
+  const out = [];
+  // "Thứ 6, 7" and "T2-5" write the prefix once: a lone 2–7 after a "T"/"Thứ" day is a day too, unless the text has dates.
+  const hasDates = /\d\s*\/\s*\d/u.test(text);
+  let prefixed = false;
+  const dayIndex = token => {
+    const idx = parseSingleDayToken(token);
+    if (idx >= 0) {
+      if (/^t(?:hu\s*)?\s*\d$/u.test(fold(token).replace(/\./gu, '').trim())) prefixed = true;
+      return idx;
+    }
+    return prefixed && !hasDates && /^[2-7]$/u.test(token.trim()) ? Number(token.trim()) - 1 : -1;
+  };
+  for (const seg of segments) {
+    const rangeMatch = /^(.+?)\s*(?:[-–—~]|đến|den|to)\s*(.+)$/iu.exec(seg);
+    if (rangeMatch) {
+      const a = dayIndex(rangeMatch[1]);
+      const b = dayIndex(rangeMatch[2]);
+      if (a >= 0 && b >= 0) {
+        let cur = a;
+        for (let step = 0; step < 7; step++) {
+          const code = WEEKDAY_ORDER[cur];
+          if (!out.includes(code)) out.push(code);
+          if (cur === b) break;
+          cur = (cur + 1) % 7;
+        }
+        continue;
+      }
+    }
+    const idx = dayIndex(seg);
+    if (idx >= 0) {
+      const code = WEEKDAY_ORDER[idx];
+      if (!out.includes(code)) out.push(code);
+    }
+  }
+  return out.length ? out.join(',') : null;
+}
+
+// "Trong tuần" next to a weekend the source spells out as Friday and Saturday. Only a person can say that it means
+// Sunday to Thursday; DIMO applies a rate without days to every night, the weekend included.
+export const SUN_TO_THU = 'SUN,MON,TUE,WED,THU';
+export function weekdayDaysUnclear(lines) {
+  const weekend = lines.filter(line => line.day_type === 'weekend').map(line => normalizeDaysOfWeek(line.days));
+  return weekend.length > 0 && weekend.every(days => days === 'FRI,SAT') &&
+    lines.some(line => line.day_type === 'weekday' && !normalizeDaysOfWeek(line.days));
+}

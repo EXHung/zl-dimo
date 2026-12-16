@@ -13,8 +13,14 @@ export const albumIssueLabels = {
   album_url_docs: 'Đây là link Google Docs, không phải thư mục Drive',
   album_url_photos: 'Đây là link Google Photos, không phải thư mục Drive',
   album_url_not_drive: 'Không phải link Google Drive',
+  album_url_not_supported: 'Chỉ hỗ trợ link thư mục Google Drive hoặc SharePoint công khai',
   album_url_not_folder: 'Link Drive này không trỏ tới một thư mục',
 };
+
+const sharepointHost = /^[a-z0-9-]+\.sharepoint\.com$/u;
+const sharepointFolderShare = /^\/:f:\/[a-z]\/.+$/iu;
+const sharepointFileShare = /^\/:[ibwxpvu]:\//iu;
+const sharepointParams = ['e', 'id', 'csf', 'web'];
 
 // Returns { url, folderId, resourceKey } for a folder link, or { issue } with a code from albumIssueLabels.
 export function parseAlbumUrl(value) {
@@ -43,3 +49,32 @@ export function parseAlbumUrl(value) {
 }
 
 export const albumUrlIssue = value => parseAlbumUrl(value).issue ?? null;
+
+// Accepts either a Google Drive folder link or a public SharePoint/OneDrive folder link for local room-photo scanning.
+export function parsePhotoAlbumUrl(value) {
+  const drive = parseAlbumUrl(value);
+  if (!drive.issue) return { provider: 'gdrive', ...drive };
+  if (drive.issue !== 'album_url_not_drive') return drive;
+  const raw = String(value ?? '').trim();
+  const url = new URL(raw);
+  const host = url.hostname.toLowerCase();
+  if (!sharepointHost.test(host)) return { issue: 'album_url_not_supported' };
+  if (sharepointFileShare.test(url.pathname)) return { issue: 'album_url_file' };
+  const isFolderShare = sharepointFolderShare.test(url.pathname);
+  const isOnedriveAspx = /\/_layouts\/15\/onedrive\.aspx$/iu.test(url.pathname);
+  const idParam = url.searchParams.get('id');
+  if (!isFolderShare && !(isOnedriveAspx && idParam && idParam.startsWith('/'))) {
+    return { issue: 'album_url_not_folder' };
+  }
+  const kept = new URLSearchParams();
+  for (const key of sharepointParams) {
+    const val = url.searchParams.get(key);
+    if (val !== null && val !== '') kept.set(key, val);
+  }
+  const query = kept.toString();
+  const canonicalUrl = url.origin + url.pathname + (query ? '?' + query : '');
+  const spFolderId = ('sp:' + host + ':' + (isOnedriveAspx ? idParam : url.pathname)).slice(0, 200);
+  return { provider: 'sharepoint', url: canonicalUrl, folderId: spFolderId, resourceKey: null };
+}
+
+export const photoAlbumUrlIssue = value => parsePhotoAlbumUrl(value).issue ?? null;

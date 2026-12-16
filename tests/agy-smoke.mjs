@@ -50,8 +50,9 @@ try {
   const status = Object.fromEntries(db.prepare('SELECT source_id, processing_status FROM messages').all().map(row => [row.source_id, row.processing_status]));
   const runs = db.prepare('SELECT extractor, status FROM processing_runs').all();
   const promotions = db.prepare('SELECT COUNT(*) AS count FROM promotions').get().count;
+  const offerPosts = db.prepare('SELECT COUNT(*) AS count FROM offer_posts').get().count;
   const requests = db.prepare('SELECT m.source_id, q.requested_by, q.status, q.reason FROM image_requests q JOIN messages m ON m.id=q.message_id').all();
-  console.log(JSON.stringify({ seconds, ...report, status, runs, promotions, requests }, null, 2));
+  console.log(JSON.stringify({ seconds, ...report, status, runs, promotions, offerPosts, requests }, null, 2));
   assert.equal(report.error, null, report.error);
   assert.equal(report.stopReason, 'end_turn');
   assert.deepEqual(report.denied, [], 'the model must not try tools outside MCP dimo-zalo');
@@ -60,7 +61,8 @@ try {
     'Gemini settles text and readable OCR and leaves the picture-only price table waiting');
   assert.deepEqual(requests.map(row => [row.source_id, row.requested_by, row.status]), [['5', 'gemini', 'waiting']]);
   assert.ok(runs.length && runs.every(run => run.extractor === 'gemini'));
-  assert.ok(promotions >= 1, 'the synthetic promotion is saved');
+  assert.ok(offerPosts >= 1, 'the synthetic offer is kept as a verbatim post');
+  assert.equal(promotions, 0, 'no structured promotion is created');
   console.log('agy smoke passed');
 } finally {
   db?.close();

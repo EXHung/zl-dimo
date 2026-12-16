@@ -3,6 +3,7 @@ import { renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { systemStatus } from './collector.mjs';
 import { groups, readGaps } from './database.mjs';
+import { hasTable } from './properties.mjs';
 import { dateWindow, fold, json, localDate, parse, privateDirectory, timeZone } from './runtime.mjs';
 import { hasMailTables, mailScanSnapshot, mailValidity } from './supplier-mail.mjs';
 import { dateText, moneyText, promotionStatusText, timeText, verificationText } from '../frontend/friendly-text.mjs';
@@ -125,6 +126,9 @@ export function buildReport(db, { from = localDate(), through = from, groupId, p
   const reviews = db.prepare(`SELECT COUNT(*) AS n FROM review_items r JOIN messages m ON m.id=r.message_id
     JOIN groups g ON g.id=m.group_id WHERE ${where} AND r.created_at>=? AND r.created_at<?`)
     .get(...params, start, until).n;
+  // New offers are verbatim posts; the structured counts below only cover records stored before those were switched off.
+  const offerPosts = hasTable(db, 'offer_posts') ? db.prepare(`SELECT COUNT(*) AS n FROM offer_posts p JOIN groups g ON g.id=p.group_id
+    WHERE ${where} AND p.ai_label='offer_post' AND p.state<>'retracted' AND p.created_at>=? AND p.created_at<?`).get(...params, start, until).n : 0;
   const expirationFilter = `${promotionFilter}
     AND p.status IN ('active','unknown') AND p.booking_end>=? AND p.booking_end<=?`;
   const expiryArgs = [...promotionArgs, from, through];
@@ -152,7 +156,7 @@ export function buildReport(db, { from = localDate(), through = from, groupId, p
       ? 'possible_gaps' : 'no_gaps_recorded',
     monitoring: { state: health.collector, mode: health.source, last_collection: health.last_collection },
     counts: { groups: scopedGroups.length, collected: messageCount('collected_at'), processed,
-      ...counts, booking_deadlines: expiryCount, review_items: reviews },
+      offer_posts: offerPosts, ...counts, booking_deadlines: expiryCount, review_items: reviews },
     groups_with_incomplete_window: missingGroups.map(group => ({ id: group.id, name: group.name })),
     gap_limit_reached: gaps.length > 100,
     gaps: gaps.slice(0, 100).map(gap => ({ ...gap, group_name: groupName(gap.group_id) })),
@@ -261,6 +265,7 @@ export function renderReport(report, format) {
   const md = value => String(value ?? '').replace(/[\\|`*_\[\]<>]/g, '\\$&').replace(/\r?\n/g, ' ');
   const metrics = [
     ['Nhóm theo dõi', 'groups'], ['Tin thu thập', 'collected'], ['Tin đã xử lý', 'processed'],
+    ['Bài ưu đãi nguyên văn mới', 'offer_posts'],
     ['Khuyến mãi mới', 'new'], ['Khuyến mãi thay đổi', 'changed'], ['Đổi giá', 'price_changes'],
     ['Thông báo hủy hoặc hết hạn', 'cancelled_or_expired_notices'], ['Hạn đặt phòng', 'booking_deadlines'],
     ['Stop sell', 'stop_sell'], ['Mục cần xác minh', 'review_items'],

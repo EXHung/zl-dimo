@@ -11,7 +11,7 @@ Khi đối tác gửi một **ưu đãi**, không phải giá TA, giá net hay g
 3. Web hiển thị bài như lúc đối tác gửi. Phần thêm duy nhất là dòng **nguồn**: kênh, nhóm hoặc người gửi, thời điểm gửi.
 4. **Không cần người duyệt từng bài**, vì bài là bản sao nguyên văn. Vì vậy hệ thống cần các chốt tự động ở mục 4, và DIMO giữ quyền ẩn bài sau khi đăng.
 
-Luồng ưu đãi có cấu trúc hiện có vẫn giữ nguyên (`submit_promotions` → `promotions` có `review_status` trên DIMO), vì nó phục vụ tìm kiếm và so giá. Bài nguyên văn là một luồng song song: ưu đãi có cấu trúc chỉ gắn link tới bài gốc.
+**Từ ngày 11/12/2026 theo yêu cầu của DIMO, đây là đường duy nhất cho ưu đãi.** Bước trích xuất ưu đãi thành `promotions` đã tắt: MCP `submit_promotions` không nhận `promotions`, và `POST /sync/push` luôn gửi `promotions` rỗng. Khách sạn, hợp đồng và bảng giá trong `/sync/push` giữ như cũ. Ưu đãi có cấu trúc đã lưu trước đó vẫn xem được trên máy nhưng không gửi lại.
 
 ## 2. Hiện trạng
 
@@ -102,7 +102,7 @@ Backup và restore giữ nguyên cấu trúc: hai bảng nằm trong `dimo.sqlit
   - `reason` ngắn, `hotel_hints` (tối đa 5), `booking_to`, `stay_to`.
 
   Công cụ **không nhận chữ do AI viết**: zl-dimo ghép `text_verbatim` từ `messages.body` (chỉ chuẩn hóa xuống dòng thành `\n`).
-- `complete_processing_batch` lưu bài trong cùng giao dịch với ưu đãi có cấu trúc. Tin nằm trong bài được tính là có bằng chứng (`relevant`).
+- `complete_processing_batch` lưu bài trong cùng giao dịch với trạng thái xử lý tin. Tin nằm trong bài được tính là có bằng chứng (`relevant`).
 - Bài gửi lại có chung tin với bài đã có (ví dụ album ảnh tới ở batch sau) được gộp vào bài cũ.
 - `prompts/DAILY_EXTRACTION.md` có mục "Bài ưu đãi nguyên văn".
 

@@ -27,12 +27,15 @@ import { analysisState, requestAnalysisRun, runAnalysisJob } from './analysis-jo
 import { cachedQuota, refreshCodexQuota } from './codex-quota.mjs';
 import { createWeather, saveWeatherPrefs, weatherPrefsSchema } from './weather.mjs';
 import { getProperty, hasTable, listProperties, mergeProperties, propertyMergeSchema, updateProperty } from './properties.mjs';
-import { listRateSheets, verifyRateSheet } from './rate-sheets.mjs';
+import { listRateSheets, rateSheetMessage, verifyRateSheet } from './rate-sheets.mjs';
+import { answerHotelHold } from './hotel-names.mjs';
+import { hasNoRoomLines } from '../frontend/rate-line-kind.mjs';
 import { confirmPropertyLocation } from './property-maps.mjs';
-import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, rejectPropertyContract } from './property-contracts.mjs';
+import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, pendingReplyWithFiles, rejectPropertyContract, withPendingFiles } from './property-contracts.mjs';
 import { createDimoClient, DimoApiError, MAX_CONTRACT_BYTES } from './dimo-client.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
 import { createDriveClient, DriveError, driveSignIn, driveTokenProvider } from './gdrive.mjs';
+import { createSharePointClient } from './sharepoint.mjs';
 import { createImageWorker } from './photo-images.mjs';
 import { codexRoomClassifier } from './room-photo-ai.mjs';
 import { editRoomPhotoPlan, photoThumb, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
@@ -209,13 +212,11 @@ function data(db, dirs, params) {
       weekly: after || groupId ? [] : weeklyLocalOffers(db, { through: through ?? latestWeeklyScan(db, dirs)?.through, limit: 100 }) };
   }
   if (view === 'hotels') {
-    const page = listProperties(db, { term, offset: after, limit });
-    page.rows = page.rows.map(row => ({ ...row, contracts: listPropertyContracts(db, dirs, row.id),
-      rateSheets: listRateSheets(db, { propertyId: row.id, limit: 10 }) }));
     const all = listProperties(db, { limit: 1000 }).rows.map(({ id, name, province_city, promotion_count }) => ({
       id, name, province_city, promotion_count,
     }));
-    return { ...page, all, contractCandidates: listStoredContractCandidates(db, { limit: 60 }) };
+    return { ...hotelPage(db, dirs, params, { term, after, limit }), all,
+      contractCandidates: listStoredContractCandidates(db, { limit: 60 }) };
   }
   if (view === 'expired') {
     const archived = params.get('archived') === '1';
@@ -244,6 +245,53 @@ function data(db, dirs, params) {
   throw new Error('INVALID_ARGUMENTS');
 }
 
+const hotelReviewKinds = ['rates', 'contracts', 'maps'];
+const hotelDataTests = {
+  'has-rates': row => row.rateSheets.length > 0, 'no-rates': row => !row.rateSheets.length,
+  'no-contract': row => !row.contract_count, 'no-album': row => !row.gdrive_album_url,
+};
+const NO_PROVINCE = 'none';
+
+// "Khách sạn": the profiles matching every chosen filter. `review` counts what still waits for a person on each profile;
+// each option's count is taken with the other filters applied, so it is the number of hotels that choosing it would show.
+function hotelPage(db, dirs, params, { term, after, limit }) {
+  const province = z.string().max(200).parse(params.get('province') ?? '');
+  const review = z.enum(['any', 'done', ...hotelReviewKinds]).optional().parse(params.get('review') || undefined);
+  const has = z.enum(Object.keys(hotelDataTests)).optional().parse(params.get('has') || undefined);
+  const rows = listProperties(db, { term, limit: Number.MAX_SAFE_INTEGER }).rows.map(row => {
+    const contracts = listPropertyContracts(db, dirs, row.id);
+    const rateSheets = listRateSheets(db, { propertyId: row.id, limit: 1000 });
+    // A sheet with only combos or surcharges has no confirm button: it is never sent as room rates.
+    return { ...row, contracts, rateSheets, review: {
+      rates: rateSheets.filter(sheet => sheet.verification === 'needs_review' && !hasNoRoomLines(sheet)).length,
+      contracts: contracts.suggested.length, maps: row.maps_status === 'needs_review' ? 1 : 0,
+    } };
+  });
+  const waiting = row => hotelReviewKinds.some(kind => row.review[kind] > 0);
+  const provinceKey = row => row.province_city?.trim() || NO_PROVINCE;
+  const matchesReview = (row, value) => !value || (value === 'any' ? waiting(row) : value === 'done' ? !waiting(row) : row.review[value] > 0);
+  const matches = (row, skip) => (skip === 'province' || !province || provinceKey(row) === province) &&
+    (skip === 'review' || matchesReview(row, review)) && (skip === 'has' || !has || hotelDataTests[has](row));
+  const provinces = new Map();
+  for (const row of rows) {
+    const key = provinceKey(row);
+    provinces.set(key, (provinces.get(key) ?? 0) + (matches(row, 'province') ? 1 : 0));
+  }
+  const tally = (skip, values, test) => Object.fromEntries(values.map(value =>
+    [value, rows.filter(row => matches(row, skip) && test(row, value)).length]));
+  const found = rows.filter(row => matches(row));
+  return {
+    rows: found.slice(after, after + limit).map(row => ({ ...row, rateSheets: row.rateSheets.slice(0, 10).map(sheet => ({ ...sheet, message: rateSheetMessage(db, sheet) })) })),
+    next: found.length > after + limit ? after + limit : null, total: found.length,
+    facets: {
+      provinces: [...provinces].map(([value, count]) => ({ value, count }))
+        .sort((a, b) => (a.value === NO_PROVINCE) - (b.value === NO_PROVINCE) || a.value.localeCompare(b.value, 'vi')),
+      review: tally('review', ['any', 'done', ...hotelReviewKinds], matchesReview),
+      has: tally('has', Object.keys(hotelDataTests), (row, value) => hotelDataTests[value](row)),
+    },
+  };
+}
+
 const offerStates = ['ready', 'incomplete', 'blocked', 'stopped', 'published', 'retracting', 'retracted'];
 
 // "Bài ưu đãi": the verbatim posts, the conversations whose posts may go up by themselves, and the last DIMO sync.
@@ -263,7 +311,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
   visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null,
   sharedChrome = null, zaloScanOptions = {}, dimoSecretStore = null, dimoClientFactory = createDimoClient,
-  driveFactory = null, driveLogin = null, driveSecretStore = null, imageWorkerFactory = null, roomClassifierFactory = null } = {}) {
+  driveFactory = null, sharePointFactory = null, driveLogin = null, driveSecretStore = null, imageWorkerFactory = null, roomClassifierFactory = null } = {}) {
   const build = codeStamp();
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
@@ -286,6 +334,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   const photoFactories = {
     makeDrive: async () => driveFactory ? driveFactory() : createDriveClient({
       token: driveTokenProvider({ secretStore: driveStore }) }),
+    makeSharePoint: () => sharePointFactory ? sharePointFactory() : createSharePointClient(),
     makeImages: () => imageWorkerFactory ? imageWorkerFactory() : createImageWorker(),
     makeClient: () => dimoClient(db, secretStore, { clientFactory: dimoClientFactory }),
     makeClassifier: () => roomClassifierFactory ? roomClassifierFactory() : codexRoomClassifier(db),
@@ -706,7 +755,14 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         return send(200, JSON.stringify(result));
       }
       if (request.method === 'GET' && url.pathname === '/api/dimo/pending') {
-        return send(200, JSON.stringify(await fetchDimoPending(db, secretStore, { clientFactory: dimoClientFactory })));
+        return send(200, JSON.stringify(withPendingFiles(db, await fetchDimoPending(db, secretStore, { clientFactory: dimoClientFactory }))));
+      }
+      if (request.method === 'POST' && url.pathname === '/api/dimo/hotel-hold') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        const input = z.strictObject({ ref: z.string().min(1).max(200), hotelId: z.string().min(1).max(120).nullable(),
+          confirmed: z.literal(true) }).parse(await body(request, 4096));
+        if (input.hotelId) await checkTypedDimoHotels(db, secretStore, { chosen: { targetHotelId: input.hotelId } }, { clientFactory: dimoClientFactory });
+        return send(200, JSON.stringify(answerHotelHold(db, { ref: input.ref, hotelId: input.hotelId })));
       }
       if (request.method === 'POST' && url.pathname === '/api/dimo/decide') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
@@ -721,7 +777,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
         if (input.seenRowversion !== undefined && input.seenRowversion !== null) payload.seen_rowversion = input.seenRowversion;
         if (input.dimoHotelId) payload.dimo_hotel_id = input.dimoHotelId;
         const result = await decideDimoPending(db, dirs, secretStore, input.pendingId, payload, { clientFactory: dimoClientFactory });
-        return send(result.stale ? 409 : 200, JSON.stringify(result));
+        return send(result.stale ? 409 : 200, JSON.stringify(pendingReplyWithFiles(db, result)));
       }
       if (request.method === 'POST' && url.pathname === '/api/dimo/decide-batch') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
@@ -734,7 +790,7 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
           })).min(1).max(100),
           confirmed: z.literal(true),
         }).parse(await body(request, 65536));
-        return send(200, JSON.stringify(await decideDimoPendingBatch(db, dirs, secretStore, input.decisions, { clientFactory: dimoClientFactory })));
+        return send(200, JSON.stringify(pendingReplyWithFiles(db, await decideDimoPendingBatch(db, dirs, secretStore, input.decisions, { clientFactory: dimoClientFactory }))));
       }
       if (request.method === 'GET' && url.pathname === '/api/dimo/hotels') {
         const search = z.string().max(120).parse(url.searchParams.get('search') ?? '');

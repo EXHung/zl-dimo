@@ -976,8 +976,10 @@ test('exported fixture passes JS and Python, unreadable rate stays BLOCKED besid
   assert.equal(rows2.length, rows1.length);
   const unchanged = rows2.filter(r => rows1.includes(r));
   const added = rows2.filter(r => !rows1.includes(r));
-  assert.equal(unchanged.length, rows1.length - 1, 'every unchanged record must be byte-identical for SKIP');
-  assert.equal(added.length, 1, 'only the single changed ROOM_RATE should be new');
+  assert.equal(unchanged.length, rows1.length - 2, 'every unchanged record must be byte-identical for SKIP');
+  // The holiday note names the price rows it is about, so it follows the changed row.
+  assert.equal(added.length, 2, 'only the changed ROOM_RATE and the note that points at it should be new');
+  assert.match(added[1], /,REVIEW_ITEM,[\s\S]*_v2_l1/u);
   assert.match(added[0], /,ROOM_RATE,rate_[0-9a-f]+_v2_l1,/u);
   assert.match(added[0], /""amount"":""1950000""/u);
 
@@ -1965,7 +1967,7 @@ test('Buoc 12e: WEEKDAY/WEEKEND rates missing explicit days export as CANDIDATE 
   const srcId = parsed.records.find(r => r.record_type === 'SOURCE_DOCUMENT').record_id;
   const dowWarnings = reviews.filter(r => r.payload.kind === 'AMBIGUITY' && r.payload.severity === 'WARNING' && /chưa nêu thứ cụ thể/u.test(r.payload.subject));
   assert.equal(dowWarnings.length, 1);
-  assert.deepEqual(dowWarnings[0].payload.related_records, [srcId]);
+  assert.deepEqual(dowWarnings[0].payload.related_records, [srcId, wdUnspec.record_id, weUnspec.record_id]);
 
   // Replacement pairing matches legacy .r12c BLOCKED ('(không định nghĩa)') with .r12e CANDIDATE (null)
   const makePairCsv = ({ suffix, dow, eff, blockedReason, cond }) => serializeCsvRows([
@@ -2094,4 +2096,89 @@ test('Buoc 12f: year-only contract period ("Hợp đồng 2026") exports 2026-01
   const ratesB = parsedB.records.filter(r => r.record_type === 'ROOM_RATE');
   assert.equal(ratesB.length, 1);
   assert.equal(ratesB[0].payload.effective_state, 'BLOCKED');
+});
+
+test('Rule 15/12/2026: a room rate with no unit is per room per night with a note; a stated other unit still blocks', async t => {
+  const { root, dirs, db } = makeStore(t);
+  const bytes = wordFile([
+    'BẢNG GIÁ TA 2027 - KHÁCH SẠN SÔNG MẪU (NỘI ĐỊA)',
+    'Áp dụng 01/01/2027 - 31/12/2027. Giá đã bao gồm ăn sáng và VAT. Đơn vị tiền: VNĐ.',
+  ], [
+    ['Hạng phòng', 'Giá'],
+    ['Deluxe', '1.800.000'],
+    ['Suite cuối tuần', '2.500.000'],
+    ['Family Suite', '3.200.000 / tuần'],
+  ]);
+  importDocx(db, dirs, root, { key: 'm-unit', name: 'BangGia-SongMau-2027.docx', bytes, body: 'Khách sạn Sông Mẫu' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+  const saved = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id },
+    property: { name: 'Khách sạn Sông Mẫu', province_city: 'Ninh Bình' },
+    rate_type: 'TA', title: 'Bảng giá TA 2027 nội địa', currency: 'VND',
+    stay_start: '2027-01-01', stay_end: '2027-12-31',
+    sheet_excerpts: ['Áp dụng 01/01/2027 - 31/12/2027. Giá đã bao gồm ăn sáng và VAT. Đơn vị tiền: VNĐ.'],
+    conditions: { inclusions: 'Ăn sáng', taxes_fees: 'Đã gồm VAT' },
+    lines: [
+      { room: 'Deluxe', guests: 2, meal_plan: 'BB', price: 1800000, unit: 'phòng/đêm', excerpt: 'Deluxe | 1.800.000' },
+      { room: 'Suite', guests: 2, meal_plan: 'BB', price: 2500000, unit: 'phòng/đêm', day_type: 'weekend', days: 'Cuối tuần', excerpt: 'Suite cuối tuần | 2.500.000' },
+      { room: 'Family Suite', guests: 4, meal_plan: 'BB', price: 3200000, unit: 'phòng/tuần', excerpt: 'Family Suite | 3.200.000 / tuần' },
+    ],
+  }, { engine: 'codex' });
+  // As stored by an extraction that found no unit in the contract (573 such lines in the live store).
+  db.prepare("UPDATE rate_sheet_lines SET unit=NULL WHERE sheet_id=? AND room IN ('Deluxe','Suite')").run(saved.id);
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(saved.property_id);
+  linkHotel(db, prop.property_key, 'h_song_mau_nb');
+
+  const exp = exportHotelV3Csv(db, saved.property_id);
+  assert.equal(exp.ok, true, JSON.stringify(exp.validation));
+  const rates = validateForZlDimoExport(exp.csv).records.filter(r => r.record_type === 'ROOM_RATE');
+  const by = amount => rates.find(r => r.payload.amount === amount).payload;
+  for (const amount of ['1800000', '2500000']) {
+    assert.equal(by(amount).charge_unit, 'ROOM_NIGHT');
+    assert.equal(by(amount).effective_state, 'CANDIDATE', by(amount).blocked_reason);
+    assert.match(by(amount).conditions, /Hợp đồng không ghi đơn vị, mặc định phòng\/đêm\./u);
+  }
+  assert.equal(by('1800000').source_excerpt, 'Deluxe | 1.800.000', 'source wording kept');
+  assert.match(by('2500000').conditions, /cuối tuần/iu, 'the unnamed weekend days keep their wording too');
+  assert.equal(by('3200000').effective_state, 'BLOCKED');
+  assert.match(by('3200000').blocked_reason, /Đơn vị tính "phòng\/tuần"/u);
+  assert.doesNotMatch(by('3200000').conditions ?? '', /mặc định phòng\/đêm/u);
+});
+
+test('Rule 15/12/2026: a surcharge that states no unit is BLOCKED with its amount and wording kept; one with a unit stays CANDIDATE', async t => {
+  const { root, dirs, db } = makeStore(t);
+  const bytes = wordFile([
+    'BẢNG GIÁ TA 2027 - KHÁCH SẠN SÔNG MẪU (NỘI ĐỊA)',
+    'Áp dụng 01/01/2027 - 31/12/2027. Giá phòng/đêm, đã bao gồm ăn sáng và VAT. Đơn vị tiền: VNĐ.',
+    'Người lớn thứ 3 - kèm extrabed: 400k',
+    'Trẻ em từ 6-11 tuổi: 150.000 VNĐ/người/đêm',
+  ], [
+    ['Hạng phòng', 'Giá'],
+    ['Deluxe', '1.800.000'],
+  ]);
+  importDocx(db, dirs, root, { key: 'm-charge', name: 'BangGia-SongMau-PhuThu-2027.docx', bytes, body: 'Khách sạn Sông Mẫu' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+  const saved = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id },
+    property: { name: 'Khách sạn Sông Mẫu', province_city: 'Ninh Bình' },
+    rate_type: 'TA', title: 'Bảng giá TA 2027 nội địa', currency: 'VND',
+    stay_start: '2027-01-01', stay_end: '2027-12-31',
+    sheet_excerpts: ['Áp dụng 01/01/2027 - 31/12/2027. Giá phòng/đêm, đã bao gồm ăn sáng và VAT. Đơn vị tiền: VNĐ.'],
+    conditions: { inclusions: 'Ăn sáng', taxes_fees: 'Đã gồm VAT',
+      extra_bed: 'Người lớn thứ 3 - kèm extrabed: 400k', children: 'Trẻ em từ 6-11 tuổi: 150.000 VNĐ/người/đêm' },
+    lines: [{ room: 'Deluxe', guests: 2, meal_plan: 'BB', price: 1800000, unit: 'phòng/đêm', excerpt: 'Deluxe | 1.800.000' }],
+  }, { engine: 'codex' });
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(saved.property_id);
+  linkHotel(db, prop.property_key, 'h_song_mau_nb');
+  const exp = exportHotelV3Csv(db, saved.property_id);
+  assert.equal(exp.ok, true, JSON.stringify(exp.validation));
+  const charges = validateForZlDimoExport(exp.csv).records.filter(r => r.record_type === 'CHARGE').map(r => r.payload);
+  const bed = charges.find(c => c.amount === '400000');
+  const child = charges.find(c => c.amount === '150000');
+  assert.deepEqual([bed.charge_unit, bed.effective_state, bed.blocked_reason], ['UNSPECIFIED', 'BLOCKED', 'Phụ thu không ghi đơn vị']);
+  assert.match(bed.source_excerpt, /kèm extrabed: 400k/u);
+  assert.equal(bed.raw_amount_text, '400k');
+  assert.deepEqual([child.charge_unit, child.effective_state], ['PER_PERSON_PER_NIGHT', 'CANDIDATE']);
 });

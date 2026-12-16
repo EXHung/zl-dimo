@@ -2,12 +2,14 @@
 // DIMO's "Hotel contract CSV v3" format, strictly validated against src/dimo-v3-validate.mjs.
 
 import { listProperties, getProperty, hasColumn, hasTable, propertyRef } from './properties.mjs';
-import { listRateSheets } from './rate-sheets.mjs';
+import { listRateSheets, rateSheetMessage } from './rate-sheets.mjs';
+import { chosenDimoHotel, dimoHotelHold, dimoHotelName } from './hotel-names.mjs';
 import { rateLineKind } from '../frontend/rate-line-kind.mjs';
+import { rateIssueLabels } from '../frontend/dimo-ui.mjs';
 import { dateText, daysText, moneyText, statusText } from '../frontend/friendly-text.mjs';
 import { queryPromotions } from './extraction.mjs';
 import { fold, localDate, parse, sha256 } from './runtime.mjs';
-import { segmentLabel, splitConditionNotes, splitPeriodByLabel } from './dimo-v3-rules.mjs';
+import { normalizeDaysOfWeek, segmentLabel, splitConditionNotes, splitPeriodByLabel } from './dimo-v3-rules.mjs';
 import {
   HEADER, SCHEMA_VERSION, SINGLE_GROUP_POLICY_TYPES, dumpsPayload, parseCsvText, parseRows, serializeCsvRows,
 } from './dimo-v3-validate.mjs';
@@ -205,54 +207,14 @@ export function detectHolidayRule(dayType, ...texts) {
   return 'NOT_STATED';
 }
 
-const WEEKDAY_ORDER = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
-function parseSingleDayToken(token) {
-  const f = fold(token).replace(/\./gu, '').trim();
-  if (/^(?:cn|chu\s*nhat|sun|sunday)$/u.test(f)) return 0;
-  if (/^(?:t2|thu\s*2|thu\s*hai|mon|monday)$/u.test(f)) return 1;
-  if (/^(?:t3|thu\s*3|thu\s*ba|tue|tues|tuesday)$/u.test(f)) return 2;
-  if (/^(?:t4|thu\s*4|thu\s*tu|wed|wednesday)$/u.test(f)) return 3;
-  if (/^(?:t5|thu\s*5|thu\s*nam|thu|thur|thurs|thursday)$/u.test(f)) return 4;
-  if (/^(?:t6|thu\s*6|thu\s*sau|fri|friday)$/u.test(f)) return 5;
-  if (/^(?:t7|thu\s*7|thu\s*bay|sat|saturday)$/u.test(f)) return 6;
-  return -1;
-}
-
-export function normalizeDaysOfWeek(raw) {
-  if (!raw) return null;
-  let text = String(raw).trim();
-  // Extract parenthetical day list if present, e.g. "Đầu tuần (CN-T5)"
-  const paren = /\(([^)]+)\)/u.exec(text);
-  if (paren) text = paren[1].trim();
-  const segments = text.split(/[,;&+/]|\bvà\b/iu).map(s => s.trim()).filter(Boolean);
-  const out = [];
-  for (const seg of segments) {
-    const rangeMatch = /^(.+?)\s*(?:[-–—~]|đến|den|to)\s*(.+)$/iu.exec(seg);
-    if (rangeMatch) {
-      const a = parseSingleDayToken(rangeMatch[1]);
-      const b = parseSingleDayToken(rangeMatch[2]);
-      if (a >= 0 && b >= 0) {
-        let cur = a;
-        for (let step = 0; step < 7; step++) {
-          const code = WEEKDAY_ORDER[cur];
-          if (!out.includes(code)) out.push(code);
-          if (cur === b) break;
-          cur = (cur + 1) % 7;
-        }
-        continue;
-      }
-    }
-    const idx = parseSingleDayToken(seg);
-    if (idx >= 0) {
-      const code = WEEKDAY_ORDER[idx];
-      if (!out.includes(code)) out.push(code);
-    }
-  }
-  return out.length ? out.join(',') : null;
-}
-
 const UNSPECIFIED_DAY_PLACEHOLDER_RE = /^\(?.*(?:khong\s+dinh\s+nghia|chua\s+dinh\s+nghia|khong\s+ro|chua\s+ro).*\)?$/u;
 const SOURCE_DAY_PHRASE_RE = /(?:đầu\s+tuần(?:\s*\/\s*trong\s+tuần)?|trong\s+tuần(?:\s*\/\s*đầu\s+tuần)?|ngày\s+thường|cuối\s+tuần|weekdays?|weekends?)/iu;
+
+// What a person settles by comparing a sheet with its source and confirming it. A missing price, currency, unit or
+// period, two unlabeled prices and contradicting sources stay blocked: confirming the reading does not fill those in.
+const settledByReview = new Set(['unit_not_stated', 'currency_not_stated', 'price_not_in_excerpt', 'date_not_in_source',
+  'image_quote_not_in_ocr', 'image_text_not_confirmed', 'property_not_in_source', 'changed_after_verification']);
+const isSettledByReview = issue => settledByReview.has(issue) || issue.startsWith('ai: ');
 
 function unspecifiedDayConditionNote(rawDays, dayType, excerpt) {
   const cleanedRaw = cleanText(rawDays, 80);
@@ -267,10 +229,18 @@ function appendConditionNote(base, note) {
   const cleanBase = cleanText(base, 2000);
   if (!cleanBase) return note;
   const foldedBase = fold(cleanBase);
-  if (foldedBase.includes(fold(note)) || foldedBase.includes('khong ghi ro la nhung ngay nao')) return cleanBase;
+  // A source that already says the days are not named keeps its own wording instead of the day note.
+  if (foldedBase.includes(fold(note)) || (foldedBase.includes('khong ghi ro la nhung ngay nao') && note !== DEFAULT_ROOM_NIGHT_NOTE)) return cleanBase;
   const sep = /[.!?…;]\s*$/u.test(cleanBase) ? ' ' : '. ';
   return `${cleanBase}${sep}${note}`;
 }
+
+// DIMO's rule (15/12/2026): a room rate whose source (contract, rate sheet file or price message) states no unit is per
+// room per night, with this note kept in its conditions. A stated unit other than per room per night still blocks;
+// surcharges keep their own rule; structured promotions are not covered.
+const DEFAULT_ROOM_NIGHT_NOTE = 'Hợp đồng không ghi đơn vị, mặc định phòng/đêm.';
+const UNIT_NOT_IN_CONTRACT = new Set(['unit_missing', 'unit_not_stated']);
+const CHARGE_NO_UNIT = 'Phụ thu không ghi đơn vị';
 
 function classifyUnit(rawUnit) {
   if (!rawUnit) return { kind: 'missing', raw: null };
@@ -765,11 +735,13 @@ function periodDates(start, end, sourceTexts = [], { kind = null } = {}) {
 }
 
 function lookupDimoHotelLink(db, property) {
-  if (!hasTable(db, 'dimo_item_results')) return null;
   const ref = propertyRef(property.property_key);
+  const chosen = chosenDimoHotel(db, ref);
+  if (chosen) return { target_hotel_id: chosen, result: 'CHOSEN', message: null };
+  if (!hasTable(db, 'dimo_item_results')) return null;
   const row = db.prepare("SELECT dimo_id, result, message FROM dimo_item_results WHERE ref=? AND kind='hotel'").get(ref);
   if (!row?.dimo_id) return null;
-  return { target_hotel_id: String(row.dimo_id), expected_name: property.name, result: row.result, message: row.message ?? null };
+  return { target_hotel_id: String(row.dimo_id), result: row.result, message: row.message ?? null };
 }
 
 export function listV3ExportCandidates(db) {
@@ -837,8 +809,20 @@ function loadAttachmentMeta(db, attachmentId) {
 function buildHotelRecords(db, property, options = {}) {
   const link = lookupDimoHotelLink(db, property);
   const targetHotelId = cleanText(options.targetHotelId ?? link?.target_hotel_id, 120);
-  const expectedName = cleanText(options.expectedName ?? link?.expected_name ?? property.name, 200);
+  // HOTEL_LINK must carry the name DIMO shows, which can differ from the name in the partner's message.
+  const expectedName = cleanText(options.expectedName ?? (targetHotelId && dimoHotelName(db, targetHotelId)) ?? property.name, 200) ?? property.name;
   const preErrors = [];
+  const hold = dimoHotelHold(db, propertyRef(property.property_key));
+  if (hold && (!options.targetHotelId || String(options.targetHotelId) === hold.dimo_id)) {
+    const names = hold.similar.map(hotel => `${hotel.id} "${hotel.name}"`).join(', ');
+    preErrors.push({
+      row_number: 0,
+      record_id: 'link',
+      message: `hotel ${property.name} looks like another DIMO hotel and waits for the operator`,
+      message_vi: `Khách sạn "${property.name}" có tên gần giống khách sạn đã có trên DIMO: ${names}. Hãy chọn đúng khách sạn ở khung Đồng bộ DIMO trước khi xuất CSV v3.`,
+    });
+    return { preErrors, rows: [], records: [], gaps: [], summary: null };
+  }
   if (!targetHotelId) {
     preErrors.push({
       row_number: 0,
@@ -874,7 +858,7 @@ function buildHotelRecords(db, property, options = {}) {
   // Track emitted shared records within this hotel
   const sourceBySha = new Map(); // sha256 -> { recordId, info }
   let sourceSeq = 0;
-  const ensureSource = ({ sha, filename, mediaType, pageCount, documentKind, title, sourceUrl, stayFrom, stayTo, bookingFrom, bookingTo, textForDetection, signedStatus }) => {
+  const ensureSource = ({ sha, filename, mediaType, pageCount, documentKind, title, sourceUrl, stayFrom, stayTo, bookingFrom, bookingTo, textForDetection, signedStatus, noDatesNote }) => {
     const existing = sourceBySha.get(sha);
     if (existing) return existing;
     sourceSeq++;
@@ -883,7 +867,7 @@ function buildHotelRecords(db, property, options = {}) {
     const validityParts = [];
     if (stayFrom || stayTo) validityParts.push(`Lưu trú: ${stayFrom ?? '?'} đến ${stayTo ?? '?'}`);
     if (bookingFrom || bookingTo) validityParts.push(`Đặt phòng: ${bookingFrom ?? '?'} đến ${bookingTo ?? '?'}`);
-    const validityNote = cleanText(validityParts.join('; ') || 'Nguồn không ghi đầy đủ thời hạn áp dụng.', 2000);
+    const validityNote = cleanText(validityParts.join('; ') || noDatesNote || 'Nguồn không ghi đầy đủ thời hạn áp dụng.', 2000);
     const payload = {
       source_url: cleanText(sourceUrl, 500),
       filename: cleanText(filename, 500) || `source-${sha.slice(0, 8)}.txt`,
@@ -1163,6 +1147,11 @@ function buildHotelRecords(db, property, options = {}) {
       chargeIdx++;
       const recordId = makeRecordId('chg', `${sourceSlug}_${type.toLowerCase().slice(0, 12)}_${sha256(dedupeKey).slice(0, 8)}`);
       const unit = detectChargeUnit(text, type, Boolean(money?.percent && !money?.amount));
+      // DIMO (15/12/2026): a surcharge that states no unit stays blocked; amount and wording are kept for the operator.
+      if (unit === 'UNSPECIFIED') {
+        blockedReason = state === 'BLOCKED' && blockedReason ? `${blockedReason} ${CHARGE_NO_UNIT}` : CHARGE_NO_UNIT;
+        state = 'BLOCKED';
+      }
       const includes = /(?:da\s+(?:bao\s+)?gom|bao\s+gom|gom|included)\s+an\s+sang/iu.test(fold(text)) ? 'Ăn sáng' : null;
       charges.push({
         recordId,
@@ -1297,15 +1286,32 @@ function buildHotelRecords(db, property, options = {}) {
     const firstSource = sheet.sources?.[0] ?? null;
     const mailMeta = firstSource?.mail_file_id ? loadMailFileMeta(db, firstSource.mail_file_id) : null;
     const attMeta = firstSource?.attachment_id ? loadAttachmentMeta(db, firstSource.attachment_id) : null;
-    const docText = mailMeta?.analysis_text ?? attMeta?.doc_text ?? attMeta?.ocr_text ?? '';
+    const zaloMessage = rateSheetMessage(db, sheet);
+    const docText = mailMeta?.analysis_text ?? attMeta?.doc_text ?? attMeta?.ocr_text ?? zaloMessage?.text ?? '';
     const maxLinePage = Math.max(1, ...(sheet.lines ?? []).map(l => Number.isInteger(l.page) ? l.page : 1));
     const sourceUrl = firstSource?.mail_file_id
       ? `zl-dimo://mail-file/${firstSource.mail_file_id}`
       : firstSource?.attachment_id
         ? `zl-dimo://attachment/${firstSource.attachment_id}`
-        : `zl-dimo://rate-sheet/${sheet.id}`;
-    const docKind = sheet.rate_type === 'CONTRACT' ? 'CONTRACT' : 'RATE_SHEET';
+        : zaloMessage
+          ? `zl-dimo://message/${zaloMessage.id}`
+          : `zl-dimo://rate-sheet/${sheet.id}`;
     const evidenceText = (sheet.evidence ?? []).join(' ');
+    // DIMO takes prices from a message only as an ordinary price list, never as a contract or for foreign guests.
+    const docKind = sheet.rate_type === 'CONTRACT' && !zaloMessage ? 'CONTRACT' : 'RATE_SHEET';
+    if (zaloMessage && detectMarketScope(sheet.title, evidenceText, zaloMessage.text).market_scope === 'FOREIGN_MARKET') {
+      reviewDrafts.push({
+        kind: 'SCOPE',
+        severity: 'WARNING',
+        related_records: ['link'],
+        subject: 'Không xuất giá trong tin nhắn dành cho khách nước ngoài',
+        description_vi: `Tin nhắn "${sheet.title ?? sheet.file_name}" ghi giá cho thị trường khách nước ngoài nên không được xuất sang DIMO.`,
+        source_values: cleanText(evidenceText || sheet.file_name, 500),
+        source_ref: null,
+        page_ref: null,
+      });
+      continue;
+    }
     const sourceEntry = ensureSource({
       sha: sheet.file_sha256,
       filename: sheet.file_name,
@@ -1318,7 +1324,8 @@ function buildHotelRecords(db, property, options = {}) {
       stayTo: sheet.stay_end,
       bookingFrom: sheet.booking_start,
       bookingTo: sheet.booking_end,
-      textForDetection: [sheet.title, evidenceText, mailMeta?.body, attMeta?.message_body, JSON.stringify(sheet.conditions ?? {})].filter(Boolean).join(' '),
+      noDatesNote: zaloMessage ? 'Tin nhắn không ghi thời hạn' : null,
+      textForDetection: [sheet.title, evidenceText, mailMeta?.body, attMeta?.message_body, zaloMessage?.text, JSON.stringify(sheet.conditions ?? {})].filter(Boolean).join(' '),
     });
 
     const sheetSlug = sheet.sheet_key.slice(0, 12);
@@ -1364,6 +1371,7 @@ function buildHotelRecords(db, property, options = {}) {
     let sheetHasHolidayPeriod = false;
     const sheetUnspecifiedDayLabels = new Set();
     let sheetUnspecifiedDayCount = 0;
+    const sheetUnspecifiedDayIds = [];
     for (const line of sheet.lines ?? []) {
       const pageRef = Number.isInteger(line.page) && line.page > 0 ? `p${line.page}` : 'p1';
       const lineKind = rateLineKind(line);
@@ -1487,6 +1495,9 @@ function buildHotelRecords(db, property, options = {}) {
         const normalizedDays = normalizeDaysOfWeek(line.days);
         if (normalizedDays) {
           daysOfWeek = normalizedDays;
+        } else if (line.day_type === 'weekday' && sheet.weekday_days) {
+          daysOfWeek = sheet.weekday_days;
+          unspecifiedDayNote = 'Áp dụng từ chủ nhật đến thứ 5.';
         } else {
           // Owner decision (10/12/2026, Bước 12e): keep WEEKDAY/WEEKEND with null days_of_week as CANDIDATE
           // and preserve source wording in conditions instead of blocking.
@@ -1501,11 +1512,13 @@ function buildHotelRecords(db, property, options = {}) {
         }
       }
 
-      if (unitCheck.kind !== 'room_night') {
-        lineBlockedReasons.push(unitCheck.kind === 'missing'
-          ? 'Nguồn chưa ghi rõ đơn vị tính phòng/đêm.'
-          : `Đơn vị tính "${unitCheck.raw}" chưa khớp chuẩn ROOM_NIGHT.`);
+      if (unitCheck.kind === 'unknown') {
+        lineBlockedReasons.push(`Đơn vị tính "${unitCheck.raw}" chưa khớp chuẩn ROOM_NIGHT.`);
       }
+      // No unit in the source (file or Zalo message): none read, or one the reader put in that the source does not state.
+      const unitDefaulted = unitCheck.kind === 'missing'
+        || (unitCheck.kind === 'room_night' && (line.issues ?? []).some(issue => UNIT_NOT_IN_CONTRACT.has(issue)));
+      const defaultUnitNote = unitDefaulted ? DEFAULT_ROOM_NIGHT_NOTE : null;
       if (!lineCurrency) {
         lineBlockedReasons.push('Nguồn chưa ghi rõ đơn vị tiền tệ VND.');
       }
@@ -1514,9 +1527,12 @@ function buildHotelRecords(db, property, options = {}) {
       if (!validPrice) {
         lineBlockedReasons.push('Không đọc được số tiền nguyên dương từ nguồn.');
       }
-      const remainingLineIssues = (line.issues ?? []).filter(issue => !(issue === 'stay_period_missing' && yearOnlyPeriodNotes.has(periodGroup)));
+      const confirmed = sheet.verification === 'verified';
+      const remainingLineIssues = (line.issues ?? []).filter(issue => !(issue === 'stay_period_missing' && yearOnlyPeriodNotes.has(periodGroup)) &&
+        !(confirmed && isSettledByReview(issue)) && !(unitDefaulted && UNIT_NOT_IN_CONTRACT.has(issue)));
+      const onlyUnitIssues = unitDefaulted && (line.issues ?? []).length > 0 && line.issues.every(issue => UNIT_NOT_IN_CONTRACT.has(issue));
       const lineNeedsReview = remainingLineIssues.length > 0
-        || (line.status === 'needs_review' && !(yearOnlyPeriodNotes.has(periodGroup) && (line.issues ?? []).includes('stay_period_missing')));
+        || (!confirmed && line.status === 'needs_review' && !onlyUnitIssues && !(yearOnlyPeriodNotes.has(periodGroup) && (line.issues ?? []).includes('stay_period_missing')));
       if (lineNeedsReview) {
         lineBlockedReasons.push(remainingLineIssues.length
           ? `Dòng giá cần kiểm tra (${remainingLineIssues.join(', ')}).`
@@ -1587,7 +1603,7 @@ function buildHotelRecords(db, property, options = {}) {
         tax_status: lineTax.tax_status !== 'NOT_STATED' ? lineTax.tax_status : sheetTax.tax_status,
         service_charge_status: lineTax.service_charge_status !== 'NOT_STATED' ? lineTax.service_charge_status : sheetTax.service_charge_status,
         min_stay_nights: minStay,
-        conditions: cleanText(appendConditionNote(appendConditionNote(lineConditions.conditions, unspecifiedDayNote), yearOnlyNote), 2000),
+        conditions: cleanText(appendConditionNote(appendConditionNote(appendConditionNote(lineConditions.conditions, unspecifiedDayNote), yearOnlyNote), defaultUnitNote), 2000),
         effective_state: effectiveState,
         blocked_reason: blockedReason,
       };
@@ -1607,6 +1623,7 @@ function buildHotelRecords(db, property, options = {}) {
       roomRates.push({ recordId: finalRecordId, payload: ratePayload });
       sheetRateIds.push(finalRecordId);
       sheetNotes.add(lineConditions, finalRecordId);
+      if (dayApplicability !== 'ALL_DAYS' && !daysOfWeek) sheetUnspecifiedDayIds.push(finalRecordId);
       if (holidayRule === 'EXCLUDES_HOLIDAYS') sheetExcludesHolidayIds.push(finalRecordId);
 
       if (overlapPrevId) {
@@ -1636,11 +1653,27 @@ function buildHotelRecords(db, property, options = {}) {
 
     reviewDrafts.push(...sheetNotes.reviews(sourceEntry.recordId));
 
+    // DIMO still sees what the source itself did not prove and that a person confirmed it.
+    const settled = sheet.verification === 'verified' ? [...new Set([...(sheet.issues ?? []), ...lineIssueSet])].filter(isSettledByReview) : [];
+    if (settled.length && !excluded && sheetRateIds.length) {
+      reviewDrafts.push({
+        kind: 'AMBIGUITY',
+        severity: 'WARNING',
+        related_records: [sourceEntry.recordId, ...sheetRateIds],
+        subject: 'Giá do người vận hành xác nhận',
+        description_vi: cleanText('Người vận hành đã so bảng giá với nguồn và xác nhận. Điểm nguồn chưa chứng minh được bằng chữ: ' +
+          settled.map(issue => issue.startsWith('ai: ') ? issue.slice(4).replace(/[.\s]+$/u, '') : rateIssueLabels[issue] ?? issue).join('; ') + '.', 2000),
+        source_values: cleanText(sheet.evidence?.[0] ?? sheet.title ?? sheet.file_name, 500),
+        source_ref: sourceEntry.recordId,
+        page_ref: 'p1',
+      });
+    }
+
     if (sheetExcludesHolidayIds.length > 0 && !sheetHasHolidayPeriod) {
       reviewDrafts.push({
         kind: 'AMBIGUITY',
         severity: 'WARNING',
-        related_records: [sourceEntry.recordId],
+        related_records: [sourceEntry.recordId, ...sheetExcludesHolidayIds],
         subject: 'Ngày lễ chưa liệt kê cụ thể',
         description_vi: "Nguồn ghi 'không áp dụng ngày lễ' nhưng chưa liệt kê cụ thể các mốc ngày lễ.",
         source_values: cleanText(sheet.evidence?.find(e => /lễ|le|holiday/iu.test(e)) ?? 'Không áp dụng ngày lễ', 500),
@@ -1653,9 +1686,9 @@ function buildHotelRecords(db, property, options = {}) {
       reviewDrafts.push({
         kind: 'AMBIGUITY',
         severity: 'WARNING',
-        related_records: [sourceEntry.recordId],
+        related_records: [sourceEntry.recordId, ...sheetUnspecifiedDayIds],
         subject: 'Ngày trong tuần / cuối tuần chưa nêu thứ cụ thể',
-        description_vi: `Tài liệu có ${sheetUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn.`,
+        description_vi: `Tài liệu có ${sheetUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn. Khi days_of_week trống, DIMO áp dụng giá đó cho mọi đêm, kể cả cuối tuần.`,
         source_values: cleanText([...sheetUnspecifiedDayLabels].join(', '), 500),
         source_ref: sourceEntry.recordId,
         page_ref: 'p1',
@@ -1730,6 +1763,7 @@ function buildHotelRecords(db, property, options = {}) {
       const promoNotes = conditionNotesCollector();
       const promoUnspecifiedDayLabels = new Set();
       let promoUnspecifiedDayCount = 0;
+      const promoUnspecifiedDayIds = [];
       for (let i = 0; i < (promo.rates ?? []).length; i++) {
         const rate = promo.rates[i];
         const excerpt = cleanText(src?.excerpt || `${rate.room} ${rate.price ?? ''}`, 2000);
@@ -1886,6 +1920,7 @@ function buildHotelRecords(db, property, options = {}) {
         }
         roomRates.push({ recordId: finalPromoId, payload: promoRatePayload });
         promoNotes.add(rateConditions, finalPromoId);
+        if (dayApp !== 'ALL_DAYS' && !dow) promoUnspecifiedDayIds.push(finalPromoId);
         if (overlapPrevId) {
           reviewDrafts.push({
             kind: 'OVERLAP',
@@ -1915,9 +1950,9 @@ function buildHotelRecords(db, property, options = {}) {
         reviewDrafts.push({
           kind: 'AMBIGUITY',
           severity: 'WARNING',
-          related_records: [sourceEntry.recordId],
+          related_records: [sourceEntry.recordId, ...promoUnspecifiedDayIds],
           subject: 'Ngày trong tuần / cuối tuần chưa nêu thứ cụ thể',
-          description_vi: `Ưu đãi có ${promoUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn.`,
+          description_vi: `Ưu đãi có ${promoUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn. Khi days_of_week trống, DIMO áp dụng giá đó cho mọi đêm, kể cả cuối tuần.`,
           source_values: cleanText([...promoUnspecifiedDayLabels].join(', '), 500),
           source_ref: sourceEntry.recordId,
           page_ref: 'p1',

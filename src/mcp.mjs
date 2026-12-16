@@ -29,6 +29,9 @@ const runnerExtractor = () => /^[a-z][a-z0-9-]{0,39}$/.test(process.env.DIMO_EXT
 // The runner also says which queue this process works on: the normal backlog, or messages waiting for an image reader.
 const runnerQueue = () => process.env.DIMO_QUEUE === 'image' ? 'image' : 'pending';
 // An MCP client started without a runner (for example Codex opened by hand) keeps the previous behaviour: it can see images.
+// DIMO's decision of 2026-12-11: partner offers are kept and published only word for word (offer_posts). The structured
+// `promotions` of a submission are switched off here, at the only door the analysis has; older records stay readable.
+const batchSubmission = submissionSchema.omit({ promotions: true });
 const engine = () => runnerExtractor() ?? 'codex';
 const range = {
   from: dateSchema.optional(),
@@ -95,7 +98,7 @@ function definitions(db, dirs) {
       }),
     complete_mail_file: call('Close one leased email file: rate_sheet after save_rate_sheet succeeded, or promotion, policy_only, irrelevant or needs_review with a short Vietnamese reason.',
       completeMailFileInput, args => completeMailFile(db, args, { engine: engine() }), write),
-    save_rate_sheet: call('Save one TA, contract or net room-rate table read from a partner file, one row per price with its verbatim excerpt. The backend checks every row against the file and keeps unclear, unproven or contradicting rows in review, out of DIMO sync. Never save a promotion here.',
+    save_rate_sheet: call('Save one TA, contract or net room-rate table read from a partner file or typed in the text of a Zalo message (source with messageId only), one row per price with its verbatim excerpt. The backend checks every row against the file or message and keeps unclear, unproven or contradicting rows in review, out of DIMO sync. Never save a promotion here.',
       rateSheetInput, args => saveRateSheet(db, args, { vision: canSeeImages(engine()), engine: engine() }), write),
     get_rate_sheets: call('Read saved rate sheets of one hotel profile (rows, sources, review issues) to avoid duplicates and compare with a new file.',
       z.strictObject({ propertyId: idSchema, limit: z.number().int().min(1).max(10).default(5) }),
@@ -148,7 +151,7 @@ function definitions(db, dirs) {
           classifications:updates.flatMap(update=>update.classifications.map(row=>({...row,sourceDate:update.sourceDate}))),
         };
       }),
-    save_supplier_update: call('Save source-backed contract room rates and policies in separate backend records. Do not register them as promotions.',
+    save_supplier_update: call('Save the classification and policies of a supplier source in separate backend records. Room rates kept here do not reach DIMO: save them with save_rate_sheet. Do not register them as promotions.',
       supplierUpdate, args=>{
         const result=saveSupplierUpdate(db,dirs,args);
         if (result.rateSheets && dirs.mode==='live') publishRateCatalog(dirs);
@@ -186,7 +189,7 @@ function definitions(db, dirs) {
       }, write),
     search_messages: call('Search message body by case- and accent-insensitive literal text.',
       z.strictObject({ ...messageFilters, term: string }), args => list(args, { term: args.term })),
-    get_promotions: call('Query normalized promotions using group, property, location, status, currency or price.',
+    get_promotions: call('Query the structured promotions stored before they were switched off, by group, property, location, status, currency or price. New offers are in offer_posts only.',
       z.strictObject({ ...pagination, groupId: identifier.optional(), id: idSchema.optional(),
         property: string.optional(), location: string.optional(),
         status: promotionStatus.optional(), includeExpired: z.boolean().optional(), archived: z.boolean().optional(),
@@ -198,9 +201,9 @@ function definitions(db, dirs) {
       z.strictObject({ id: idSchema, beforeVersion: idSchema.optional(),
         limit: z.number().int().min(1).max(3).default(2) }),
       args => promotionHistory(db, args.id, args)),
-    submit_promotions: call('Validate and stage structured promotions and dispositions for every message in the leased batch. For every offer (not a TA, net or contract rate) also list its verbatim post in offer_posts: the message ids that form it as the partner sent it, attachments to leave out, label and confidence. Never put text of your own there; the backend copies the messages word for word.',
-      submissionSchema, args => submitBatch(db, args, { engine: runnerExtractor() }), write),
-    complete_processing_batch: call('Atomically persist staged proposals, evidence, versions and processing state.',
+    submit_promotions: call('Validate and stage the dispositions for every message in the leased batch and the verbatim offer posts in it. For every offer (not a TA, net or contract rate) list its post in offer_posts: the message ids that form it as the partner sent it, attachments to leave out, label and confidence. Never put text of your own there; the backend copies the messages word for word. Structured promotions are switched off.',
+      batchSubmission, args => submitBatch(db, { ...args, promotions: [] }, { engine: runnerExtractor() }), write),
+    complete_processing_batch: call('Atomically persist the staged offer posts and the processing state of every message.',
       z.strictObject({ batchId }), args => completeBatch(db, args.batchId, { engine: runnerExtractor() }), write),
     get_collection_gaps: call('Read periods that may have incomplete data.',
       z.strictObject({ ...range, ...pagination }), args => page(readGaps(db, {

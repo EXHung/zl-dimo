@@ -1,5 +1,5 @@
 // Pure UI markup helpers for DIMO sync, API key connection, pending confirmation queue and hotel contracts.
-import { albumIssueLabels, parseAlbumUrl } from './album-url.mjs';
+import { albumIssueLabels, parsePhotoAlbumUrl } from './album-url.mjs';
 import { looksLikeCode, statusText } from './friendly-text.mjs';
 import { hasNoRoomLines, rateLineKind } from './rate-line-kind.mjs';
 
@@ -177,6 +177,21 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
     lines.join('') + warningMarkup + typeNotes + detailItems + '</div>';
 }
 
+// Hotels kept out of the push and the CSV because DIMO already lists a hotel with almost the same name.
+export function dimoHotelHoldsMarkup(holds) {
+  if (!holds?.length) return '';
+  const button = (ref, id, text) => '<button type="button" class="button outline" data-dimo-action="hotel-hold" data-ref="' + escape(ref) +
+    '" data-hotel-id="' + escape(id) + '">' + escape(text) + '</button>';
+  return '<div class="notice warning"><strong>Gần giống khách sạn đã có trên DIMO (' + holds.length + ')</strong>' +
+    '<p>Chưa gửi thêm gì cho các khách sạn này cho tới khi bạn chọn.</p>' + holds.map(hold =>
+    '<p><strong>' + escape(hold.name) + '</strong>' + (hold.dimo_listed ? ' · đã có mã ' + escape(hold.dimo_id) + ' trên DIMO' : '') + '</p>' +
+    '<ul>' + hold.similar.map(hotel => '<li>' + escape(hotel.name) + ' (mã ' + escape(hotel.id) + ')' +
+      (hotel.province ? ' · ' + escape(hotel.province) : '') + (hotel.same_address ? ' · cùng địa chỉ' : '') + '</li>').join('') + '</ul>' +
+    (hold.dimo_listed ? '<p>Nếu trùng, hãy báo DIMO mã đúng để gộp, rồi bấm Xem trước để kiểm tra lại.</p>' : '') +
+    '<div class="actions">' + (hold.dimo_listed ? '' : hold.similar.map(hotel => button(hold.ref, hotel.id, 'Là mã ' + hotel.id)).join('')) +
+    button(hold.ref, '', 'Là khách sạn khác') + '</div>').join('') + '</div>';
+}
+
 export function dimoSyncPanelBody(status, lastPush, { pushing = false, progress = null, error = null, promoTypeLabels = {} } = {}) {
   const connected = Boolean(status?.connected);
   const progressText = progress?.stage === 'upload'
@@ -200,7 +215,7 @@ export function dimoSyncPanelBody(status, lastPush, { pushing = false, progress 
   const summary = dimoPushResultMarkup(lastPush ?? status?.lastRun, promoTypeLabels);
   const configFold = '<details class="fold"' + (!connected ? ' open' : '') + '><summary>Cấu hình khóa kết nối DIMO</summary>' +
     '<div class="dimo-inline-connect">' + dimoConnectMarkup(status, { compact: true }) + '</div></details>';
-  return statusLine + buttons + progressBox + errorBox + summary + configFold;
+  return statusLine + buttons + progressBox + errorBox + dimoHotelHoldsMarkup(status?.hotelHolds) + summary + configFold;
 }
 
 export function dimoOfferCell(item, promoTypeLabels = {}) {
@@ -250,6 +265,21 @@ function hotelDiffTable(diff) {
     '</tbody></table></div>';
 }
 
+// The file name of a pending contract or rate sheet as a link that opens the stored copy (PDF and images in a new tab,
+// other files download). Plain text when the tool has no stored copy of that file.
+function pendingFileLink(item, text) {
+  const file = item.local_file;
+  if (!file?.kind || !file?.id) return escape(text);
+  return '<button type="button" class="file-link" data-file-open data-file-kind="' + escape(file.kind) + '" data-file-id="' +
+    escape(file.id) + '" data-file-name="' + escape(file.name ?? text ?? '') + '" title="Mở tệp để đối chiếu">' + escape(text) + '</button>';
+}
+
+function pendingFileMissing(item, fileKind) {
+  return fileKind && !item.local_file
+    ? '<p class="subtle">Không tìm thấy bản lưu của tệp này trong máy, nên chưa mở được để đối chiếu.</p>'
+    : '';
+}
+
 function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) {
   const actions = Array.isArray(item.actions) ? item.actions : [];
   const batchAction = item.kind === 'hotel_album' ? null : actions.includes('OVERWRITE') ? 'OVERWRITE' : actions.includes('REPLACE') ? 'REPLACE' : null;
@@ -269,6 +299,8 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
     ? '<label class="pending-check"><input type="checkbox" data-pending-select="' + escape(item.pending_id) + '"' +
       (selectedIds.has(item.pending_id) ? ' checked' : '') + ' aria-label="Chọn ' + escape(title) + '"> </label>'
     : '';
+  // Contracts and rate sheets name a file: its name opens the stored copy so the operator can compare before deciding.
+  const fileKind = item.kind === 'contract' || (item.kind === 'rate_sheet' && item.incoming?.file);
   const waitingLine = item.waiting_items > 0
     ? '<p class="subtle">Kèm theo <strong>' + escape(item.waiting_items) + '</strong> ưu đãi / hợp đồng / bảng giá đang chờ khách sạn này.</p>'
     : '';
@@ -312,14 +344,16 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
     const inc = item.incoming ?? {};
     body += '<dl class="facts"><div><dt>Loại giá</dt><dd>' + escape(inc.rate_type ? rateTypeName[inc.rate_type] ?? 'Loại khác' : '—') + '</dd></div>' +
       '<div><dt>Kỳ ở</dt><dd>' + escape(range(inc.stay_from, inc.stay_to)) + '</dd></div>' +
-      '<div><dt>Số dòng giá</dt><dd>' + escape((inc.lines ?? []).length) + '</dd></div></dl>';
+      '<div><dt>Số dòng giá</dt><dd>' + escape((inc.lines ?? []).length) + '</dd></div>' +
+      (inc.file ? '<div><dt>Tệp bảng giá</dt><dd>' + pendingFileLink(item, inc.file.filename || 'Tệp bảng giá') + '</dd></div>' : '') +
+      '</dl>' + pendingFileMissing(item, fileKind);
   } else if (item.kind === 'promotion') {
     body += promotionCompareTable(item, promoTypeLabels);
   } else if (item.kind === 'contract') {
     const incoming = item.incoming ?? {};
     const existing = Array.isArray(item.existing_contracts) ? item.existing_contracts : [];
     body += '<dl class="facts">' +
-      '<div><dt>Tệp hợp đồng</dt><dd>' + escape(incoming.filename ?? 'Chưa có tên tệp') + '</dd></div>' +
+      '<div><dt>Tệp hợp đồng</dt><dd>' + pendingFileLink(item, incoming.filename ?? 'Chưa có tên tệp') + '</dd></div>' +
       (incoming.contract_number ? '<div><dt>Số hợp đồng</dt><dd>' + escape(incoming.contract_number) + '</dd></div>' : '') +
       (incoming.valid_from || incoming.valid_to ? '<div><dt>Hiệu lực</dt><dd>' + escape(range(incoming.valid_from, incoming.valid_to)) + '</dd></div>' : '') +
       '</dl>';
@@ -329,6 +363,7 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
           (c.valid_from || c.valid_to ? ' · ' + range(c.valid_from, c.valid_to) : '') +
           (c.status ? ' · ' + c.status : '')) + '</li>').join('') + '</ul></div>';
     }
+    body += pendingFileMissing(item, fileKind);
   }
 
   const actionButtons = actions.length
@@ -342,7 +377,7 @@ function pendingCardMarkup(item, { selectedIds, hotelSearch, promoTypeLabels }) 
     : '<p class="subtle">Tự xử lý sau khi bạn quyết định khách sạn tương ứng.</p>';
 
   return '<article class="entry pending-card" data-pending-id="' + escape(item.pending_id) + '" data-pending-kind="' + escape(item.kind) + '">' +
-    '<div class="entry-top"><h3>' + checkbox + escape(title) +
+    '<div class="entry-top"><h3>' + checkbox + (fileKind ? pendingFileLink(item, title) : escape(title)) +
     (dimoTarget ? ' <span class="subtle">' + escape(dimoTarget) + '</span>' : '') + '</h3>' +
     (item._stale ? badge('warning', 'Vừa cập nhật bản mới từ DIMO') : '') + '</div>' +
     '<p class="pending-question">' + escape(item.message) + '</p>' +
@@ -396,15 +431,15 @@ export function dimoPendingPageMarkup(data, { tab = 'hotel', selectedIds = new S
 const rateTypeName = { TA: 'Giá TA', CONTRACT: 'Giá hợp đồng', NET: 'Giá net', PUBLIC: 'Giá công bố', OTHER: 'Bảng giá khác' };
 export const rateIssueLabels = {
   unit_missing: 'Thiếu đơn vị tính',
-  unit_not_stated: 'Tệp không ghi rõ đơn vị tính',
+  unit_not_stated: 'Nguồn không ghi rõ đơn vị tính',
   currency_missing: 'Thiếu tiền tệ',
-  currency_not_stated: 'Tệp không ghi rõ tiền tệ',
+  currency_not_stated: 'Nguồn không ghi rõ tiền tệ',
   price_missing: 'Thiếu giá',
   price_not_in_excerpt: 'Giá không khớp với trích dẫn',
   stay_period_missing: 'Thiếu ngày bắt đầu kỳ ở',
-  date_not_in_source: 'Ngày áp dụng không có trong tệp',
+  date_not_in_source: 'Ngày áp dụng không có trong nguồn',
   rate_variant_unlabeled: 'Hai giá cùng hạng phòng chưa phân biệt',
-  conflicting_source: 'Mâu thuẫn với tệp khác',
+  conflicting_source: 'Mâu thuẫn với nguồn khác',
   image_quote_not_in_ocr: 'Trích dẫn từ ảnh chưa đối chiếu được bằng chữ',
   image_text_not_confirmed: 'Chữ trong ảnh chưa đọc chắc chắn',
   property_not_in_source: 'Tên khách sạn không có trong nguồn',
@@ -543,23 +578,39 @@ export function hotelRatesMarkup(property) {
     const source = sheet.sources?.[0];
     const origin = source ? (source.source_kind === 'mail_file' ? 'Email: ' + (source.subject ?? '') : 'Zalo: ' + (source.group_name ?? '')) : '';
     const scope = sheetScopeBadge(sheet);
-    const openBtn = openFileButton('rate_sheet', sheet.id, sheet.file_name);
+    // Prices typed in a Zalo message have no file to open: the message itself is shown to compare with.
+    const fromMessage = source?.source_kind === 'message';
+    const openBtn = fromMessage ? '' : openFileButton('rate_sheet', sheet.id, sheet.file_name);
+    const message = sheet.message
+      ? '<details class="fold" open><summary>Tin nhắn gốc</summary>' +
+        (sheet.message.recalled ? '<p class="notice warning">Đối tác đã thu hồi tin này.</p>'
+          : sheet.message.changed ? '<p class="notice warning">Tin đã được sửa sau khi lưu bảng giá.</p>' : '') +
+        '<p class="quote">' + escape(sheet.message.text) + '</p></details>' : '';
     const verify = !pkgSheet && sheet.verification !== 'verified'
       ? '<button type="button" class="button secondary" data-rate-action="verify" data-sheet-id="' + sheet.id + '" data-version="' + sheet.version +
-        '">Xác nhận đúng với tệp</button>' : '';
+        '">' + (fromMessage ? 'Xác nhận đúng với tin nhắn' : 'Xác nhận đúng với tệp') + '</button>' : '';
+    // DIMO applies a weekday price without days to every night, so ask what "trong tuần" means before it goes there.
+    const askWeekday = !pkgSheet && sheet.weekday_unclear && !sheet.weekday_days;
+    const weekday = askWeekday && sheet.verification === 'verified'
+      ? '<button type="button" class="button outline" data-rate-action="verify" data-weekday="1" data-sheet-id="' + sheet.id + '" data-version="' +
+        sheet.version + '">“Trong tuần” là chủ nhật đến thứ 5</button>'
+      : askWeekday ? '<label><input type="checkbox" data-weekday-answer> “Trong tuần” là chủ nhật đến thứ 5. Nếu chưa chắc thì để trống: ' +
+        'DIMO sẽ áp dụng giá trong tuần cho mọi đêm, kể cả cuối tuần.</label>' : '';
     const footNote = pkgSheet
       ? '<p class="subtle">Tệp này là gói combo / dịch vụ kèm theo khách (không phải bảng giá hạng phòng) nên chỉ lưu tham khảo cục bộ, không gửi vào bảng giá phòng DIMO.</p>'
       : sheet.verification === 'needs_review'
-        ? '<p class="subtle">Bảng này chưa được gửi lên DIMO. Hãy mở tệp gốc để so từng dòng trước khi xác nhận.</p>' : '';
+        ? '<p class="subtle">Bảng này chưa được gửi lên DIMO. Hãy ' + (fromMessage ? 'đọc tin nhắn gốc' : 'mở tệp gốc') + ' để so từng dòng trước khi xác nhận.</p>'
+        : fromMessage ? '<p class="subtle">Giá lấy từ tin nhắn nên không có tệp gốc: gửi DIMO bằng cách xuất CSV v3.</p>' : '';
     return '<div class="rate-sheet" data-rate-sheet="' + sheet.id + '">' +
       '<div class="contract-head"><strong>' + escape(sheet.rate_type_label ?? sheet.rate_type) + (sheet.title ? ' · ' + escape(sheet.title) : '') +
         '</strong> ' + sheetStatus(sheet) + (scope ? ' ' + scope : '') + (openBtn ? ' ' + openBtn : '') + '</div>' +
-      '<p class="subtle">' + escape(sheet.file_name) + (origin ? ' · ' + escape(origin) : '') + ' · phiên bản ' + sheet.version + '</p>' + issues +
+      '<p class="subtle">' + escape(sheet.file_name) + (origin ? ' · ' + escape(origin) : '') + ' · phiên bản ' + sheet.version + '</p>' + issues + message +
       '<div class="table-scroll" tabindex="0" aria-label="Bảng giá có thể cuộn"><table class="rate-lines"><thead><tr><th>' +
         (pkgSheet ? 'Gói combo / dịch vụ kèm' : 'Hạng phòng') + '</th><th>Khách</th><th>Giá</th><th>Đơn vị</th>' +
-        '<th>Kỳ ở</th><th>Kỳ đặt</th><th>Trích dẫn từ tệp</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+        '<th>Kỳ ở</th><th>Kỳ đặt</th><th>' + (fromMessage ? 'Trích dẫn từ tin' : 'Trích dẫn từ tệp') + '</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
       footNote +
-      (verify ? '<div class="actions">' + verify + '</div>' : '') + '</div>';
+      (sheet.weekday_days ? '<p class="subtle">“Trong tuần” đã được xác nhận là chủ nhật đến thứ 5.</p>' : '') +
+      (verify || weekday ? '<div class="actions">' + weekday + verify + '</div>' : '') + '</div>';
   }).join('');
   return '<details class="fold" open><summary>Bảng giá TA / hợp đồng (' + sheets.length + ')</summary>' + body + '</details>';
 }
@@ -594,11 +645,13 @@ const albumResultLabels = {
 };
 export function hotelAlbumMarkup(property) {
   const result = albumResultLabels[property.dimo?.album_result];
+  const parsed = property.gdrive_album_url ? parsePhotoAlbumUrl(property.gdrive_album_url) : null;
+  const linkLabel = parsed?.provider === 'sharepoint' ? 'Mở thư mục SharePoint' : 'Mở thư mục Drive';
   const link = property.gdrive_album_url
-    ? '<a href="' + escape(property.gdrive_album_url) + '" target="_blank" rel="noopener noreferrer">Mở thư mục Drive</a>' : 'Chưa có link';
+    ? '<a href="' + escape(property.gdrive_album_url) + '" target="_blank" rel="noopener noreferrer">' + linkLabel + '</a>' : 'Chưa có link';
   const form = '<form class="hotel-form" data-form="property-album" novalidate><input type="hidden" name="id" value="' + property.id + '">' +
-    '<label class="wide">Link album ảnh Google Drive<input name="gdrive_album_url" type="url" maxlength="4000" value="' +
-    escape(property.gdrive_album_url ?? '') + '" placeholder="https://drive.google.com/drive/folders/..." data-album-input></label>' +
+    '<label class="wide">Link album ảnh (Google Drive hoặc SharePoint)<input name="gdrive_album_url" type="url" maxlength="4000" value="' +
+    escape(property.gdrive_album_url ?? '') + '" placeholder="https://drive.google.com/drive/folders/... hoặc https://...sharepoint.com/:f:/..." data-album-input></label>' +
     '<p class="field-error" data-album-error role="alert" hidden></p>' +
     '<div class="actions"><button type="submit" class="button outline">Lưu link album</button></div></form>';
   return '<div class="hotel-album"><div class="contract-head"><strong>Album ảnh</strong> ' + (result ? badge(result[0], result[1]) : '') +
@@ -610,7 +663,7 @@ export function hotelAlbumMarkup(property) {
 // Message for the album field, or null when the link is fine (or empty: no album).
 export function albumFieldError(value) {
   if (!String(value ?? '').trim()) return null;
-  const issue = parseAlbumUrl(value).issue;
+  const issue = parsePhotoAlbumUrl(value).issue;
   return issue ? albumIssueLabels[issue] : null;
 }
 
@@ -626,7 +679,10 @@ const photoErrors = {
   PHOTO_IN_OTHER_ROOM: 'Ảnh đã nằm ở hạng phòng khác trên DIMO; xem lại rồi tự quyết', PENDING_FULL: 'Hàng chờ của hạng phòng đã đầy',
   PHOTO_REJECTED_BEFORE: 'DIMO đã từ chối ảnh này trước đây; không gửi lại', INVALID_IMAGE: 'DIMO báo ảnh hỏng hoặc sai định dạng',
   FILE_TOO_LARGE: 'Tệp quá lớn', STORAGE_FULL: 'Kho ảnh DIMO đầy', STORAGE_ERROR: 'DIMO lỗi lưu ảnh',
-  HOTEL_NOT_FOUND: 'DIMO không tìm thấy khách sạn', PHOTO_CACHE_MISSING: 'Tệp đã tải không còn; đọc lại thư mục Drive',
+  HOTEL_NOT_FOUND: 'DIMO không tìm thấy khách sạn', PHOTO_CACHE_MISSING: 'Tệp đã tải không còn; đọc lại thư mục nguồn',
+  SHAREPOINT_ACCESS_DENIED: 'Không có quyền truy cập link SharePoint công khai',
+  SHAREPOINT_NOT_FOUND: 'Không tìm thấy thư mục hoặc tệp trên SharePoint',
+  SHAREPOINT_NOT_FOLDER: 'Link SharePoint không trỏ tới thư mục chia sẻ',
 };
 const taskNames = { scan: 'Đọc thư mục Drive', classify: 'AI xếp ảnh', send: 'Gửi ảnh', refresh: 'Cập nhật trạng thái' };
 export const roomPhotoErrors = {
@@ -711,8 +767,10 @@ export function roomPhotosMarkup(state) {
   }
   const disabled = cond => cond || running ? ' disabled' : '';
   const sendable = chosen.length;
+  const scanLabel = state.gdrive_album_url && parsePhotoAlbumUrl(state.gdrive_album_url).provider === 'sharepoint'
+    ? 'Đọc thư mục SharePoint' : 'Đọc thư mục Drive';
   const buttons = '<div class="actions">' +
-    '<button type="button" class="button outline" data-photo-task="scan"' + disabled(!state.gdrive_album_url) + '>Đọc thư mục Drive</button>' +
+    '<button type="button" class="button outline" data-photo-task="scan"' + disabled(!state.gdrive_album_url) + '>' + scanLabel + '</button>' +
     '<button type="button" class="button outline" data-photo-task="classify"' + disabled(!state.hotel_id || !photos.length) + '>AI xếp ảnh</button>' +
     '<button type="button" class="button" data-photo-task="send"' + disabled(!state.hotel_id || state.can_send === false || !sendable) + '>Gửi ' + sendable + ' ảnh</button>' +
     '<button type="button" class="button outline" data-photo-task="refresh"' + disabled(!state.hotel_id || !sent.length) + '>Cập nhật trạng thái</button></div>';

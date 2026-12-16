@@ -78,8 +78,9 @@ export function createDriveClient({ token, fetchImpl = globalThis.fetch, sleep =
     }
   }
 
-  // Every image under the folder and its subfolders (at most three levels down), with the names of the folders above.
-  async function listImages(folderId, { resourceKey = null, signal } = {}) {
+  // The files `keep` accepts under the folder and its subfolders (at most three levels down), with the names of the
+  // folders above.
+  async function walk(folderId, keep, { resourceKey = null, signal } = {}) {
     // A folder the account cannot see answers the children query with an empty list, not an error: check it first so
     // a lost share is reported instead of looking like an empty album.
     const rootKeys = resourceKey ? folderId + '/' + resourceKey : null;
@@ -106,7 +107,7 @@ export function createDriveClient({ token, fetchImpl = globalThis.fetch, sleep =
         for (const file of data.files ?? []) {
           if (file.mimeType === folderMime) {
             if (folder.depth < DRIVE_MAX_DEPTH) queue.push({ id: file.id, path: [...folder.path, file.name], depth: folder.depth + 1, key: file.resourceKey ?? null });
-          } else if (String(file.mimeType ?? '').startsWith('image/')) {
+          } else if (keep(file)) {
             images.push({ id: file.id, name: file.name, mimeType: file.mimeType, size: file.size == null ? null : Number(file.size),
               md5Checksum: file.md5Checksum ?? null, modifiedTime: file.modifiedTime ?? null, resourceKey: file.resourceKey ?? null,
               folderPath: folder.path });
@@ -129,7 +130,23 @@ export function createDriveClient({ token, fetchImpl = globalThis.fetch, sleep =
     return bytes;
   }
 
-  return { listImages, download };
+  // Every image of an album.
+  const listImages = (folderId, options) => walk(folderId, file => String(file.mimeType ?? '').startsWith('image/'), options);
+  // Every file with original bytes (a partner's PDF, Word or Excel rate table); Google Docs and Sheets have none.
+  const listFiles = (folderId, options) => walk(folderId, file => !String(file.mimeType ?? '').startsWith('application/vnd.google-apps.'), options);
+
+  // The name, type and size of one shared file, for a link to a single file rather than a folder.
+  async function fileInfo(fileId, { resourceKey = null, signal } = {}) {
+    const info = await call(api + '/files/' + encodeURIComponent(fileId) +
+      '?fields=id,name,mimeType,size,md5Checksum,modifiedTime,resourceKey,trashed&supportsAllDrives=true',
+      { signal, resourceKeys: resourceKey ? fileId + '/' + resourceKey : null });
+    if (info?.trashed) throw new DriveError('DRIVE_NOT_FOUND', 404);
+    if (info?.mimeType === folderMime) throw new DriveError('DRIVE_NOT_FILE');
+    return { id: info.id ?? fileId, name: info.name ?? null, mimeType: info.mimeType ?? null, size: info.size == null ? null : Number(info.size),
+      md5Checksum: info.md5Checksum ?? null, modifiedTime: info.modifiedTime ?? null, resourceKey: info.resourceKey ?? resourceKey };
+  }
+
+  return { listImages, listFiles, fileInfo, download };
 }
 
 // Sign-in for a desktop OAuth client (PKCE, loopback redirect on 127.0.0.1 only). Opens the consent page in the default

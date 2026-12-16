@@ -218,6 +218,8 @@ function query(view, filters = {}) {
 }
 const read = async (view, filters) => (await request(query(view, filters))).json();
 const notices = {
+  HOTEL_HOLD_NOT_FOUND: 'Danh sách khách sạn gần giống tên đã thay đổi. Bấm Xem trước để kiểm tra lại.',
+  HOTEL_NEEDS_DIMO_MERGE: 'Khách sạn này đã có hai hồ sơ trên DIMO. Hãy báo DIMO mã đúng để gộp.',
   GEMINI_LOCKED_ON_MACOS: 'Gemini (lệnh agy) tạm khóa trên macOS. Hãy chọn Codex.',
   VISION_NOTHING_WAITING: 'Không còn tin nào chờ đọc ảnh gốc.',
   CODEX_QUOTA_EXHAUSTED: 'Codex đã hết quota 5 giờ hoặc 1 tuần. Tin chờ được giữ nguyên; bấm Tiếp tục khi quota mở lại.',
@@ -473,7 +475,13 @@ async function decideOnePending(pendingId, action, rowversion, dimoHotelId = nul
   if (response.status === 409 && reply.stale) {
     if (reply.pending && dimoState.pending?.items) {
       const idx = dimoState.pending.items.findIndex(item => item.pending_id === pendingId);
-      if (idx >= 0) dimoState.pending.items[idx] = { ...reply.pending, _stale: true };
+      if (idx >= 0) {
+        // The stored file the old copy pointed to still applies while DIMO's new copy names the same file.
+        const old = dimoState.pending.items[idx];
+        const hash = item => item?.incoming?.sha256 ?? item?.incoming?.file?.sha256 ?? null;
+        const sameFile = old.local_file && hash(old) && hash(old) === hash(reply.pending);
+        dimoState.pending.items[idx] = { ...reply.pending, ...(sameFile ? { local_file: old.local_file } : {}), _stale: true };
+      }
     }
     announce(reply.message || 'Dữ liệu DIMO vừa thay đổi. Xem lại bản so sánh mới rồi bấm lại.', 'warning');
     if (state.view === 'dimo-pending') renderPendingView();
@@ -1090,7 +1098,7 @@ function groupOptions() {
 
 function filters(fields, submit = 'Áp dụng') {
   const controls = {
-    term: '<label class="wide">' + ({ offers:'Tìm khách sạn',hotels:'Tìm khách sạn hoặc tỉnh thành',rates:'Tìm khách sạn hoặc nguồn' }[state.view] ?? 'Tìm trong nội dung') +
+    term: '<label class="wide">' + ({ offers:'Tìm khách sạn',rates:'Tìm khách sạn hoặc nguồn' }[state.view] ?? 'Tìm trong nội dung') +
       '<input type="search" name="term" maxlength="120" value="' + escape(state.filters.term ?? '') +
       '" placeholder="Nhập từ khóa"></label>',
     group: '<label>Nhóm<select name="group">' + groupOptions() + '</select></label>',
@@ -1493,8 +1501,7 @@ function gmailPanel(result) {
 }
 
 function reportPanel(result) {
-  const zalo = [['Số nhóm','groups'],['Tin thu được','collected'],['Tin đã xử lý','processed'],['Ưu đãi mới','new'],
-    ['Thay đổi giá','price_changes']].map(([label,key]) => cells(label, '<span class="numbers">' + escape(result.counts[key]) + '</span>')).join('');
+  const zalo = [['Số nhóm','groups'],['Tin thu được','collected'],['Tin đã xử lý','processed'],['Bài ưu đãi mới','offer_posts']].map(([label,key]) => cells(label, '<span class="numbers">' + escape(result.counts[key]) + '</span>')).join('');
   const mail = result.mail;
   const email = mail ? [['Email đã nhập','imported'],['Tệp đính kèm','files'],['Ưu đãi','promotions'],['Giá tham khảo','starting_prices'],
     ['Bảng giá TA','rate_sheets'],['Chính sách','policies'],['Lỗi đọc/tải','scan_issues']]
@@ -1562,7 +1569,7 @@ function noticeMessage(notice) {
     const dates = [item.booking ? '<i>' + escape(item.booking) + '</i>' : '', item.stay ? escape(item.stay) : ''].filter(Boolean).join(' · ');
     return line('<br>') +
       line('🏨 <b>' + escape(item.number + '. ' + item.property) + '</b>' + (item.title ? '<i> — ' + escape(item.title) + '</i>' : '')) +
-      line('💰 <b class="nm-price">' + escape(item.amount) + '</b>') + (dates ? line('📅 ' + dates) : '') + readOnly(item.sourceLine);
+      (item.amount ? line('💰 <b class="nm-price">' + escape(item.amount) + '</b>') : '') + (dates ? line('📅 ' + dates) : '') + readOnly(item.sourceLine);
   }).join('') + (notice.more ? line('<br>') + line('<i>' + escape('… và ' + notice.more + ' ưu đãi khác.') + '</i>') : '');
 }
 
@@ -1600,13 +1607,36 @@ function dailyNoticePanel(notice) {
     '</div>' + body + '</div>', 'major', 'daily-notice');
 }
 
+const hotelReviewLabels = { any:'Cần duyệt', rates:'Cần duyệt bảng giá', contracts:'Cần duyệt hợp đồng gợi ý', maps:'Cần duyệt Google Maps', done:'Không còn gì cần duyệt' };
+const hotelDataLabels = { 'has-rates':'Có bảng giá', 'no-rates':'Chưa có bảng giá', 'no-contract':'Chưa có hợp đồng', 'no-album':'Chưa có album ảnh' };
+const hotelFilterNames = ['term','province','review','has'];
+const hotelsFiltered = () => hotelFilterNames.some(name => state.filters[name]);
+
+function hotelFilters(facets = {}) {
+  const pick = (name, label, all, options) => '<label>' + label + '<select name="' + name + '"><option value="">' + all + '</option>' +
+    options.map(([value, text, count]) => '<option value="' + escape(value) + '"' + (state.filters[name] === value ? ' selected' : '') + '>' +
+      escape(text) + ' (' + (count ?? 0) + ')</option>').join('') + '</select></label>';
+  const provinces = (facets.provinces ?? []).map(({ value, count }) => [value, value === 'none' ? 'Chưa rõ tỉnh thành' : value, count]);
+  // The chosen province stays listed when its last hotel was renamed or merged away.
+  if (state.filters.province && !provinces.some(([value]) => value === state.filters.province)) provinces.push([state.filters.province, state.filters.province, 0]);
+  return '<form class="filters" data-form="filter" data-auto-submit data-tour="filters">' +
+    '<label class="wide">Tìm khách sạn<input type="search" name="term" maxlength="120" value="' + escape(state.filters.term ?? '') +
+    '" placeholder="Tên, tỉnh thành, địa chỉ, điện thoại"></label>' +
+    pick('review', 'Việc cần duyệt', 'Tất cả', Object.entries(hotelReviewLabels).map(([value, text]) => [value, text, facets.review?.[value]])) +
+    pick('province', 'Tỉnh / thành', 'Tất cả', provinces) +
+    pick('has', 'Dữ liệu', 'Tất cả', Object.entries(hotelDataLabels).map(([value, text]) => [value, text, facets.has?.[value]])) +
+    '<button class="button" type="submit">Tìm</button>' +
+    (hotelsFiltered() ? button('Bỏ lọc', 'clear-filters') : '') + '</form>';
+}
+
 function hotelsPage(result) {
   const rows = result.rows ?? [];
   const all = result.all ?? [];
   const optionLabel = item => item.name + (item.province_city ? ' · ' + item.province_city : '') +
     (item.promotion_count ? ' (' + item.promotion_count + ' ưu đãi)' : '');
   const options = all.map(item => '<option value="' + item.id + '">' + escape(optionLabel(item)) + '</option>').join('');
-  const mergePanel = all.length >= 2
+  // While filtering, the matching hotels come first; merging is back once the filters are cleared.
+  const mergePanel = all.length >= 2 && !hotelsFiltered()
     ? panel('Gộp hồ sơ khách sạn trùng', '<div class="panel-body"><p class="subtle">Khi hai hồ sơ cục bộ là cùng một khách sạn, hãy gộp hồ sơ trùng vào hồ sơ chính. Mọi ưu đãi, bằng chứng và hợp đồng sẽ được chuyển sang hồ sơ giữ lại.</p>' +
       '<form class="filters hotel-merge-form" data-form="property-merge">' +
       '<label class="wide">Hồ sơ trùng (sẽ gộp đi)<select name="sourceId" required>' + options + '</select></label>' +
@@ -1639,23 +1669,28 @@ function hotelsPage(result) {
       '<label>Trang web<input name="website_url" type="url" maxlength="500" value="' + escape(item.website_url ?? '') + '"></label>' +
       '<label class="wide">Địa chỉ<input name="address" maxlength="500" value="' + escape(item.address ?? '') + '"></label>' +
       '<div class="actions"><button type="submit" class="button">Lưu thông tin</button></div></form>';
+    const waiting = [
+      item.review?.rates ? item.review.rates + ' bảng giá' : '',
+      item.review?.contracts ? item.review.contracts + ' hợp đồng gợi ý' : '',
+      item.review?.maps ? 'Google Maps' : '',
+    ].filter(Boolean).join(', ');
     return '<article class="entry hotel-card" data-property-id="' + item.id + '">' +
       '<div class="entry-top"><h3>' + escape(item.name) +
-      (item.star_rating ? ' ' + badge('info', item.star_rating + '★') : '') + '</h3>' +
+      (item.star_rating ? ' ' + badge('info', item.star_rating + '★') : '') + (waiting ? ' ' + badge('warning', 'Cần duyệt: ' + waiting) : '') + '</h3>' +
       '<div class="actions">' + chips([chip(item.promotion_count, 'ưu đãi'), item.contract_count ? chip(item.contract_count, 'hợp đồng') : '']) +
       '<button type="button" class="button outline" data-dimo-action="open-v3-export" data-property-id="' + item.id + '">Xuất CSV v3</button></div></div>' +
-      meta +
+      '<div class="hotel-card-body">' + meta +
       (evList ? '<details class="fold"><summary>Bằng chứng nguồn (' + item.evidence.length + ')</summary><ul>' + evList + '</ul></details>' : '') +
       hotelMapsMarkup(item) + hotelAlbumMarkup(item) + hotelRatesMarkup(item) +
       hotelContractsMarkup(item, result.contractCandidates ?? []) +
       '<details class="fold"><summary>Sửa thông tin hồ sơ</summary>' + editForm + '</details>' +
-      '</article>';
+      '</div></article>';
   }).join('');
-  return filters(['term'], 'Tìm') +
+  return hotelFilters(result.facets) +
     '<div class="actions"><button type="button" class="button outline" data-dimo-action="open-v3-export">Xuất CSV v3 cho DIMO</button></div>' +
     '<div class="stack">' + mergePanel +
-    panel('Hồ sơ khách sạn cục bộ (' + (result.total ?? rows.length) + ')',
-      (cards || empty('Chưa có hồ sơ khách sạn nào. Hồ sơ tự được tạo khi phân tích ưu đãi hoặc thông tin khách sạn.')) +
+    panel('Hồ sơ khách sạn cục bộ (' + (result.total ?? rows.length) + (hotelsFiltered() ? '/' + all.length : '') + ')',
+      (cards ? '<div class="hotel-list">' + cards + '</div>' : empty(hotelsFiltered() ? 'Không có khách sạn nào khớp bộ lọc. Bấm Bỏ lọc để xem lại tất cả.' : 'Chưa có hồ sơ khách sạn nào. Hồ sơ tự được tạo khi phân tích ưu đãi hoặc thông tin khách sạn.')) +
       pager(result.next), 'major') + '</div>';
 }
 
@@ -1967,6 +2002,7 @@ content.addEventListener('submit', async event => {
   void refresh();
 });
 content.addEventListener('change', ({ target }) => {
+  if (target instanceof HTMLSelectElement && target.form?.hasAttribute('data-auto-submit')) return target.form.requestSubmit();
   if (target.hasAttribute('data-pending-select')) {
     const id = target.dataset.pendingSelect;
     if (target.checked) dimoState.selectedPending.add(id);
@@ -2352,12 +2388,14 @@ content.addEventListener('click', async event => {
   }
   const rateBtn = event.target.closest('[data-rate-action="verify"]');
   if (rateBtn) {
+    const weekday = rateBtn.dataset.weekday === '1' || Boolean(rateBtn.closest('.rate-sheet')?.querySelector('[data-weekday-answer]')?.checked);
     rateBtn.disabled = true;
     try {
       await request('/api/rate-sheets/verify', { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: Number(rateBtn.dataset.sheetId), version: Number(rateBtn.dataset.version), confirmed: true }) });
+        body: JSON.stringify({ id: Number(rateBtn.dataset.sheetId), version: Number(rateBtn.dataset.version), confirmed: true,
+          ...(weekday ? { weekdaySunThu: true } : {}) }) });
       await refresh();
-      announce('Đã xác nhận bảng giá. Bảng sẽ được gửi ở lần đồng bộ DIMO tiếp theo.', 'success');
+      announce('Đã xác nhận bảng giá. Bảng có tệp gốc sẽ được gửi ở lần đồng bộ DIMO tiếp theo, bảng từ tin nhắn gửi qua CSV v3.', 'success');
     } catch (error) { announce(displayError(error), 'error'); }
     finally { if (rateBtn.isConnected) rateBtn.disabled = false; }
     return;
@@ -2398,6 +2436,17 @@ content.addEventListener('click', async event => {
     }
     if (dimoAction === 'push') { await runDimoPush(false); return; }
     if (dimoAction === 'push-dry') { await runDimoPush(true); return; }
+    if (dimoAction === 'hotel-hold') {
+      dimoBtn.disabled = true;
+      try {
+        await request('/api/dimo/hotel-hold', { method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ref: dimoBtn.dataset.ref, hotelId: dimoBtn.dataset.hotelId || null, confirmed: true }) });
+        await loadDimoStatus();
+        announce('Đã lưu lựa chọn. Khách sạn sẽ đi cùng lần đẩy DIMO tiếp theo.', 'success');
+      } catch (error) { announce(displayError(error), 'error'); }
+      finally { if (dimoBtn.isConnected) dimoBtn.disabled = false; }
+      return;
+    }
     if (dimoAction === 'open-v3-export') {
       const preselectId = dimoBtn.dataset.propertyId ? Number(dimoBtn.dataset.propertyId) : null;
       await openV3ExportDialog(preselectId);
@@ -2602,6 +2651,10 @@ content.addEventListener('click', async event => {
     } catch (error) { announce(displayError(error), 'error'); }
     finally { if (control.isConnected) control.disabled = false; }
     return;
+  }
+  if (action === 'clear-filters') {
+    state.filters = {};
+    return refresh();
   }
   if (action === 'next' || action === 'first') {
     state.filters.after = next ?? '';
