@@ -170,6 +170,8 @@ export function createDimoClient({
       request('POST', '/sync/pending/' + encodeURIComponent(pendingId) + '/decision', { ...options, body: payload }),
     decidePendingBatch: (decisions, options) =>
       request('POST', '/sync/pending/decisions', { ...options, body: { decisions } }),
+    // Contract CSV v3 (contract 3.16): { filename, csv, verification: 'verified'|'unverified', dry_run }.
+    pushContractV3: (payload, options) => request('POST', '/sync/contracts-v3', { ...options, body: payload }),
     uploadContract: (uploadId, bytes, options) =>
       request('PUT', '/sync/contracts/' + encodeURIComponent(uploadId), { ...options, body: bytes, binary: true }),
     listPromotions: ({ updated_since = null, namespace = null } = {}, options) =>

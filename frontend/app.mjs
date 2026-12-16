@@ -2,6 +2,7 @@ import { httpErrorText, looksLikeCode } from './friendly-text.mjs';
 import { createTour } from './tour.mjs';
 import { pendingTour, tours } from './tours.mjs';
 import { offerPostsPageMarkup } from './offer-posts-ui.mjs';
+import { contractPushFormMarkup, contractPushResultMarkup } from './contract-push-ui.mjs';
 import { albumFieldError, dimoConnectMarkup, dimoOfferCell, dimoPendingPageMarkup, dimoSyncPanelBody, dimoV3HotelsMarkup, dimoV3ResultMarkup,
   priceLabelsMarkup,
   driveConnectionMarkup, hotelAlbumMarkup, hotelContractsMarkup, hotelMapsMarkup, hotelRatesMarkup, roomPhotoErrors, roomPhotosMarkup } from './dimo-ui.mjs';
@@ -40,6 +41,14 @@ const v3CheckBtn = byId('dimo-v3-check');
 const v3DownloadBtn = byId('dimo-v3-download');
 const v3DownloadReplacementsBtn = byId('dimo-v3-download-replacements');
 let v3LastExport = null;
+const pushDialog = byId('dimo-contract-push-dialog');
+const pushForm = byId('dimo-contract-push-form');
+const pushBody = byId('dimo-contract-push-body');
+const pushResult = byId('dimo-contract-push-result');
+const pushPreviewBtn = byId('dimo-contract-push-preview');
+const pushConfirmBtn = byId('dimo-contract-push-confirm');
+// The preview the operator saw: the confirm button sends exactly this file (same sheets, same verification, same sha256).
+let pushPreview = null;
 const nav = [...byId('navigation').querySelectorAll('button')];
 const launch = new URLSearchParams(location.hash.slice(1));
 const fragment = launch.get('session');
@@ -338,6 +347,11 @@ const notices = {
   SECRET_STORAGE_UNSUPPORTED: 'Hệ điều hành này chưa hỗ trợ lưu khóa bảo mật tự động.',
   CONTRACT_FILE_NOT_AVAILABLE: 'Không tìm thấy tệp gốc trong kho để gắn hợp đồng.',
   CONTRACTS_NOT_AVAILABLE: 'Kho dữ liệu chưa nâng cấp bảng hợp đồng.',
+  CONTRACT_V3_PREVIEW_REQUIRED: 'Hãy bấm Xem thử trên DIMO trước; lần xem thử quá 1 giờ thì cần xem thử lại.',
+  CONTRACT_V3_FILE_CHANGED: 'Dữ liệu hoặc lựa chọn đã đổi sau lần xem thử. Hãy xem thử lại trước khi xác nhận.',
+  CONTRACT_V3_PREVIEW_NOT_IMPORTABLE: 'Lần xem thử không cho kết quả nhập được nên chưa thể xác nhận.',
+  CONTRACT_V3_TOO_LARGE: 'Tệp CSV v3 vượt 2 MB. Hãy chọn ít bảng giá hơn cho mỗi lần đẩy.',
+  RATE_SHEET_NOT_FOUND: 'Không tìm thấy bảng giá này. Hãy làm mới rồi thử lại.',
 };
 const humanNotice = (code, fallback = 'Có sự cố tạm thời. Hãy làm mới trang rồi thử lại; nếu vẫn lỗi, báo người quản lý.') =>
   notices[String(code ?? '').toUpperCase()] ?? fallback;
@@ -1678,7 +1692,8 @@ function hotelsPage(result) {
       '<div class="entry-top"><h3>' + escape(item.name) +
       (item.star_rating ? ' ' + badge('info', item.star_rating + '★') : '') + (waiting ? ' ' + badge('warning', 'Cần duyệt: ' + waiting) : '') + '</h3>' +
       '<div class="actions">' + chips([chip(item.promotion_count, 'ưu đãi'), item.contract_count ? chip(item.contract_count, 'hợp đồng') : '']) +
-      '<button type="button" class="button outline" data-dimo-action="open-v3-export" data-property-id="' + item.id + '">Xuất CSV v3</button></div></div>' +
+      '<button type="button" class="button outline" data-dimo-action="open-v3-export" data-property-id="' + item.id + '">Xuất CSV v3</button>' +
+      '<button type="button" class="button outline" data-dimo-action="open-contract-push" data-property-id="' + item.id + '">Đẩy hợp đồng lên DIMO</button></div></div>' +
       '<div class="hotel-card-body">' + meta +
       (evList ? '<details class="fold"><summary>Bằng chứng nguồn (' + item.evidence.length + ')</summary><ul>' + evList + '</ul></details>' : '') +
       hotelMapsMarkup(item) + hotelAlbumMarkup(item) + hotelRatesMarkup(item) +
@@ -2210,6 +2225,82 @@ if (mailCustomForm) {
   });
 }
 
+async function openContractPushDialog(propertyId) {
+  if (!pushDialog || !propertyId) return;
+  pushPreview = null;
+  pushConfirmBtn.disabled = true;
+  pushPreviewBtn.disabled = true;
+  pushResult.innerHTML = '';
+  pushBody.innerHTML = '<p class="subtle">Đang tải bảng giá của khách sạn…</p>';
+  pushForm.dataset.propertyId = String(propertyId);
+  if (!pushDialog.open) pushDialog.showModal();
+  try {
+    const info = await (await request('/api/dimo/v3-push?property=' + propertyId)).json();
+    pushBody.innerHTML = contractPushFormMarkup(info);
+    pushPreviewBtn.disabled = !info.dimo_hotel_id || !(info.sheets ?? []).length;
+  } catch (error) {
+    pushBody.innerHTML = '<p class="notice error">' + escape(displayError(error)) + '</p>';
+  }
+}
+
+const contractPushInput = () => {
+  const sheetIds = [...pushBody.querySelectorAll('input[name="sheetId"]:checked')].map(el => Number(el.value));
+  return { property_id: Number(pushForm.dataset.propertyId), sheet_ids: sheetIds,
+    reviewed: Boolean(pushBody.querySelector('input[name="reviewed"]')?.checked) };
+};
+
+async function sendContractPush(payload) {
+  return (await request('/api/dimo/v3-push', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload) })).json();
+}
+
+if (pushForm) {
+  byId('dimo-contract-push-cancel').addEventListener('click', () => pushDialog.close());
+  // Any change after the preview means a different file: preview again before confirming.
+  pushBody.addEventListener('change', () => { pushPreview = null; pushConfirmBtn.disabled = true; });
+  pushForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = contractPushInput();
+    if (!input.sheet_ids.length) {
+      pushResult.innerHTML = '<p class="notice error" role="alert">Hãy chọn ít nhất một bảng giá.</p>';
+      return;
+    }
+    pushPreview = null;
+    pushConfirmBtn.disabled = true;
+    pushPreviewBtn.disabled = true;
+    pushResult.innerHTML = '<p class="subtle">Đang gửi DIMO xem thử (chưa nhập gì)…</p>';
+    try {
+      const res = await sendContractPush({ ...input, dry_run: true });
+      pushResult.innerHTML = contractPushResultMarkup(res);
+      if (res.ok && res.dimo?.result === 'WOULD_IMPORT') {
+        pushPreview = { ...input, sha256: res.sha256 };
+        pushConfirmBtn.disabled = false;
+      }
+    } catch (error) {
+      pushResult.innerHTML = '<p class="notice error" role="alert">' + escape(displayError(error)) + '</p>';
+    } finally {
+      pushPreviewBtn.disabled = false;
+    }
+  });
+  pushConfirmBtn.addEventListener('click', async () => {
+    if (!pushPreview) return;
+    const payload = { ...pushPreview, dry_run: false, confirmed: true };
+    pushConfirmBtn.disabled = true;
+    pushPreviewBtn.disabled = true;
+    pushResult.innerHTML = '<p class="subtle">Đang nhập hợp đồng lên DIMO…</p>';
+    try {
+      const res = await sendContractPush(payload);
+      pushPreview = null;
+      pushResult.innerHTML = contractPushResultMarkup(res);
+      announce('DIMO: ' + (res.dimo?.message ?? res.dimo?.result ?? 'đã trả lời'), res.dimo?.result === 'IMPORTED' || res.dimo?.result === 'UNCHANGED' ? 'success' : 'warning');
+    } catch (error) {
+      pushResult.innerHTML = '<p class="notice error" role="alert">' + escape(displayError(error)) + '</p>';
+    } finally {
+      pushPreviewBtn.disabled = false;
+    }
+  });
+}
+
 async function openV3ExportDialog(preselectId = null) {
   if (!v3Dialog) return;
   v3LastExport = null;
@@ -2445,6 +2536,10 @@ content.addEventListener('click', async event => {
         announce('Đã lưu lựa chọn. Khách sạn sẽ đi cùng lần đẩy DIMO tiếp theo.', 'success');
       } catch (error) { announce(displayError(error), 'error'); }
       finally { if (dimoBtn.isConnected) dimoBtn.disabled = false; }
+      return;
+    }
+    if (dimoAction === 'open-contract-push') {
+      await openContractPushDialog(Number(dimoBtn.dataset.propertyId));
       return;
     }
     if (dimoAction === 'open-v3-export') {

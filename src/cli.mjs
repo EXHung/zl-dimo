@@ -36,6 +36,7 @@ import { createImageWorker } from './photo-images.mjs';
 import { codexRoomClassifier } from './room-photo-ai.mjs';
 import { editRoomPhotoPlan, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
 import { exportHotelsV3Csv, replacementsFilenameFor } from './dimo-v3-export.mjs';
+import { pushContractV3 } from './dimo-v3-push.mjs';
 import { listOfferPosts, offerPostAction, publishOfferPosts, refreshOfferPosts, refreshOfferPostStatuses, resendOfferPostsWithPlaces, sharpenOfferImages, setOfferPublish,
   setOfferPublishingPaused } from './offer-posts.mjs';
 import { offerPlacesReport, savePlaceLookup } from './offer-places.mjs';
@@ -58,6 +59,7 @@ const { positionals: [command = 'help', action], values: options } = parseArgs({
     'target-hotel-id': textOption, 'expected-name': textOption, out: textOption, previous: textOption,
     label: textOption, state: textOption, 'show-sender': flagOption, 'hide-sender': flagOption, ref: textOption, separate: flagOption,
     source: { type: 'string', multiple: true }, unsure: textOption, place: textOption, minutes: textOption,
+    sheets: textOption, reviewed: flagOption, sha256: textOption,
   },
 });
 
@@ -111,6 +113,7 @@ const help = `DIMO Zalo Intelligence
   offers places [--limit N]   (địa điểm tool sẽ gắn cho các bài còn hạn mới nhất; chỉ xem, không gửi)
   offers place-lookup --hotel "TÊN" (--place "Phú Quốc" --source URL [--source URL] [--ref prop:...] | --unsure "LÝ DO") --confirmed
   dimo export-v3 --id PROPERTY_ID [--target-hotel-id ID --expected-name NAME] [--previous FILE] [--out FILE]
+  dimo push-v3 --id PROPERTY_ID [--sheets 57,58] [--reviewed] (--dry-run | --sha256 SHA256_CỦA_LẦN_XEM_THỬ --confirmed)   (hợp đồng CSV v3 qua API; --reviewed chỉ khi người vận hành đã xem hợp đồng)
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
   mcp
 Tùy chọn chung: --live, --data-dir ABSOLUTE_PATH. Mặc định dùng kho synthetic riêng.
@@ -631,6 +634,16 @@ async function run() {
             out(res);
             if (!res.ok) process.exitCode = 1;
           }
+        } else if (action === 'push-v3') {
+          const dryRun = Boolean(options['dry-run']);
+          if (!dryRun) confirmed();
+          out(await pushContractV3(db, secretStore, {
+            property_id: requireId('id'),
+            ...(options.sheets ? { sheet_ids: String(options.sheets).split(',').map(Number) } : {}),
+            reviewed: Boolean(options.reviewed),
+            dry_run: dryRun,
+            ...(dryRun ? {} : { sha256: String(options.sha256 ?? ''), confirmed: true }),
+          }));
         } else throw new Error('UNKNOWN_DIMO_COMMAND');
         break;
       }

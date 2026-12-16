@@ -734,7 +734,7 @@ function periodDates(start, end, sourceTexts = [], { kind = null } = {}) {
   return { start_date: null, end_date: null, date_status: 'TBA', raw_text: 'Chưa ghi rõ ngày áp dụng', note: 'Nguồn chưa ghi rõ khoảng ngày áp dụng.', conflict: false };
 }
 
-function lookupDimoHotelLink(db, property) {
+export function lookupDimoHotelLink(db, property) {
   const ref = propertyRef(property.property_key);
   const chosen = chosenDimoHotel(db, ref);
   if (chosen) return { target_hotel_id: chosen, result: 'CHOSEN', message: null };
@@ -1281,7 +1281,10 @@ function buildHotelRecords(db, property, options = {}) {
   };
 
   // 2. Process Rate Sheets (Migration 10)
-  const sheets = hasTable(db, 'rate_sheets') ? listRateSheets(db, { propertyId: property.id, limit: 200 }) : [];
+  // rateSheetIds: only these sheets go into the file (one contract per file, e.g. the 2027 contract without the 2026 one).
+  const onlySheets = Array.isArray(options.rateSheetIds) ? new Set(options.rateSheetIds.map(Number)) : null;
+  const sheets = (hasTable(db, 'rate_sheets') ? listRateSheets(db, { propertyId: property.id, limit: 200 }) : [])
+    .filter(sheet => !onlySheets || onlySheets.has(sheet.id));
   for (const sheet of sheets) {
     const firstSource = sheet.sources?.[0] ?? null;
     const mailMeta = firstSource?.mail_file_id ? loadMailFileMeta(db, firstSource.mail_file_id) : null;
@@ -2905,7 +2908,7 @@ export function findPreviousIdCollisions(previousInput, currentInput, { allowIde
   return collisions;
 }
 
-export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, includePromotions = true, includeSupplierUpdates = true, previousCsv = null, replaceRevision = null } = {}) {
+export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, includePromotions = true, includeSupplierUpdates = true, previousCsv = null, replaceRevision = null, rateSheetIds = null } = {}) {
   const rev = (replaceRevision === null || replaceRevision === undefined || replaceRevision === '')
     ? null
     : String(replaceRevision).trim();
@@ -2999,6 +3002,7 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
       expectedName: override.expectedName ?? null,
       includePromotions,
       includeSupplierUpdates,
+      rateSheetIds,
       prevRateByPayload,
       prevMetaByKey,
       prevByHotelAndId,

@@ -45,6 +45,7 @@ import { checkTypedDimoHotels, connectDimo, decideDimoPending, decideDimoPending
 import { listOfferPosts, OFFER_SCOPE, offerPost, offerPostAction, offerPublishSetting, publishOfferPosts, refreshOfferPosts,
   refreshOfferPostStatuses, setOfferPublish, setOfferPublishingPaused } from './offer-posts.mjs';
 import { exportHotelsV3Csv, listV3ExportCandidates, makeHotelRef } from './dimo-v3-export.mjs';
+import { contractV3PushInfo, pushContractV3 } from './dimo-v3-push.mjs';
 import { HEADER as V3_HEADER, parseCsvText as parseV3CsvText, serializeCsvRows as serializeV3CsvRows, validateForZlDimoExport } from './dimo-v3-validate.mjs';
 
 const publicFiles = new Map([
@@ -53,6 +54,7 @@ const publicFiles = new Map([
   ['/app.mjs', ['app.mjs', 'application/javascript; charset=utf-8']],
   ['/dimo-ui.mjs', ['dimo-ui.mjs', 'application/javascript; charset=utf-8']],
   ['/offer-posts-ui.mjs', ['offer-posts-ui.mjs', 'application/javascript; charset=utf-8']],
+  ['/contract-push-ui.mjs', ['contract-push-ui.mjs', 'application/javascript; charset=utf-8']],
   ['/album-url.mjs', ['album-url.mjs', 'application/javascript; charset=utf-8']],
   ['/friendly-text.mjs', ['friendly-text.mjs', 'application/javascript; charset=utf-8']],
   ['/rate-line-kind.mjs', ['rate-line-kind.mjs', 'application/javascript; charset=utf-8']],
@@ -854,6 +856,15 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
           }
         }
         return send(200, JSON.stringify(exportHotelsV3Csv(db, { ...input, previousCsv })));
+      }
+      if (request.method === 'GET' && url.pathname === '/api/dimo/v3-push') {
+        return send(200, JSON.stringify(contractV3PushInfo(db, Number(url.searchParams.get('property')))));
+      }
+      // One hotel, started by a person: a preview first, then the same file after they confirm.
+      if (request.method === 'POST' && url.pathname === '/api/dimo/v3-push') {
+        if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
+        if (!setting(db, 'dimo_connection', null)) return fail(400, 'DIMO_NOT_CONNECTED');
+        return send(200, JSON.stringify(await pushContractV3(db, secretStore, await body(request, 8192), { clientFactory: dimoClientFactory })));
       }
       if (request.method === 'POST' && url.pathname === '/api/dimo/v3-record-export') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');

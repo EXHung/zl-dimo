@@ -2182,3 +2182,95 @@ test('Rule 15/12/2026: a surcharge that states no unit is BLOCKED with its amoun
   assert.equal(bed.raw_amount_text, '400k');
   assert.deepEqual([child.charge_unit, child.effective_state], ['PER_PERSON_PER_NIGHT', 'CANDIDATE']);
 });
+
+test('contract CSV v3 push previews first, sends "verified" only after a person looked, and imports exactly the previewed file', async t => {
+  const { pushContractV3, contractV3PushInfo } = await import('../src/dimo-v3-push.mjs');
+  const { verifyRateSheet } = await import('../src/rate-sheets.mjs');
+  const { contractPushFormMarkup, contractPushResultMarkup } = await import('../frontend/contract-push-ui.mjs');
+  const { root, dirs, db } = makeStore(t);
+  const bytes = wordFile(['HỢP ĐỒNG 2027 - KHÁCH SẠN SÓNG BIỂN', 'Áp dụng 01/01/2027 – 31/12/2027. Giá VND/phòng/đêm, gồm ăn sáng.'],
+    [['Hạng phòng', 'Giá'], ['Deluxe Ocean', '1.500.000'], ['Suite Ocean', '2.500.000']]);
+  importDocx(db, dirs, root, { key: 'm-push', name: 'HopDong-SongBien-2027.docx', bytes, body: 'Khách sạn Sóng Biển' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+  const sheet = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id }, property: { name: 'Khách sạn Sóng Biển', province_city: 'Khánh Hòa' },
+    rate_type: 'CONTRACT', title: 'Hợp đồng 2027', currency: 'VND', stay_start: '2027-01-01', stay_end: '2027-12-31',
+    sheet_excerpts: ['Áp dụng 01/01/2027 – 31/12/2027. Giá VND/phòng/đêm, gồm ăn sáng.'],
+    lines: [
+      { room: 'Deluxe Ocean', guests: 2, meal_plan: 'BB', price: 1500000, unit: 'phòng/đêm', stay_start: '2027-01-01', stay_end: '2027-12-31', day_type: 'all', excerpt: 'Deluxe Ocean | 1.500.000' },
+      { room: 'Suite Ocean', guests: 2, meal_plan: 'BB', price: 2500000, unit: 'phòng/đêm', stay_start: '2027-01-01', stay_end: '2027-12-31', day_type: 'all', excerpt: 'Suite Ocean | 2.500.000' },
+    ],
+  }, { engine: 'codex' });
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(sheet.property_id);
+  linkHotel(db, prop.property_key, '9001');
+
+  const calls = [];
+  const clientFactory = () => ({ pushContractV3: async payload => {
+    calls.push(payload);
+    return payload.dry_run
+      ? { kind: 'contract_v3', ref: payload.filename, dry_run: true, result: 'WOULD_IMPORT', message: 'Sẽ nhập 2 dòng mới.', new_rows: 2,
+        already_on_dimo: 0, blocked_rows: 0, blocked_reasons: {}, review_items: 0, hotels: [{ hotel_id: '9001', name: 'Sóng Biển' }], secret: 'x' }
+      : { kind: 'contract_v3', ref: payload.filename, dry_run: false, result: 'IMPORTED', message: 'Đã nhập 2 dòng mới, đã duyệt 2 dòng.',
+        approved_rows: 2, left_waiting: [], price_status: { 9001: 'Giá áp dụng đến 31/12/2027.' } };
+  } });
+  const secretStore = { read: async () => 'synthetic-key' };
+  let clock = Date.parse('2026-12-16T10:00:00.000Z');
+  const push = input => pushContractV3(db, secretStore, { property_id: sheet.property_id, sheet_ids: [sheet.id], ...input }, { clientFactory, at: clock });
+
+  const info = contractV3PushInfo(db, sheet.property_id);
+  assert.equal(info.dimo_hotel_id, '9001');
+  assert.deepEqual(info.sheets.map(s => [s.id, s.verification]), [[sheet.id, 'unverified']]);
+  assert.match(contractPushFormMarkup(info), /mã 9001[\s\S]*Chưa xác nhận trong tool/u);
+  assert.match(contractPushFormMarkup({ ...info, dimo_hotel_id: null }), /chưa gắn với khách sạn nào trên DIMO/u);
+
+  await assert.rejects(push({ reviewed: true, dry_run: false, sha256: 'a'.repeat(64), confirmed: true }), /CONTRACT_V3_PREVIEW_REQUIRED/u);
+  assert.throws(() => contractV3PushInfo(db, 999999), /PROPERTY_NOT_FOUND/u);
+  await assert.rejects(pushContractV3(db, secretStore, { property_id: sheet.property_id, sheet_ids: [999999], reviewed: false, dry_run: true },
+    { clientFactory }), /RATE_SHEET_NOT_FOUND/u);
+  assert.equal(calls.length, 0, 'nothing reaches DIMO before a valid request');
+
+  // The operator ticked "I looked at it", but the sheet itself was never confirmed in the tool: still unverified.
+  const early = await push({ reviewed: true, dry_run: true });
+  assert.equal(early.verification, 'unverified');
+  assert.match(early.verification_reason, new RegExp('#' + sheet.id));
+  assert.equal(calls[0].dry_run, true);
+  assert.equal(calls[0].verification, 'unverified');
+  assert.equal(early.dimo.secret, undefined, 'only the documented fields are kept');
+
+  verifyRateSheet(db, { id: sheet.id, version: sheet.version, confirmed: true });
+  const unchecked = await push({ reviewed: false, dry_run: true });
+  assert.equal(unchecked.verification, 'unverified', 'no tick, no "verified"');
+  const preview = await push({ reviewed: true, dry_run: true });
+  assert.equal(preview.verification, 'verified');
+  assert.equal(preview.dimo.result, 'WOULD_IMPORT');
+  assert.equal(calls.at(-1).csv, calls[0].csv, 'the same data gives the same file');
+  assert.equal(preview.sha256, createHash('sha256').update(calls.at(-1).csv, 'utf8').digest('hex'));
+  assert.match(calls.at(-1).csv, /Deluxe Ocean/u);
+  const html = contractPushResultMarkup(preview);
+  assert.match(html, /Xem thử: nhập được[\s\S]*Sẽ nhập 2 dòng mới[\s\S]*Sóng Biển \(mã 9001\)/u);
+
+  await assert.rejects(push({ reviewed: true, dry_run: false, sha256: 'b'.repeat(64), confirmed: true }), /CONTRACT_V3_PREVIEW_REQUIRED/u);
+  await assert.rejects(push({ reviewed: false, dry_run: false, sha256: preview.sha256, confirmed: true }), /CONTRACT_V3_FILE_CHANGED/u);
+  await assert.rejects(push({ reviewed: true, dry_run: false, sha256: preview.sha256 }), /CONTRACT_V3_CONFIRM_REQUIRED/u);
+  clock += 2 * 60 * 60 * 1000;
+  await assert.rejects(push({ reviewed: true, dry_run: false, sha256: preview.sha256, confirmed: true }), /CONTRACT_V3_PREVIEW_REQUIRED/u,
+    'an old preview must be repeated');
+  const fresh = await push({ reviewed: true, dry_run: true });
+  const sent = calls.length;
+  const done = await push({ reviewed: true, dry_run: false, sha256: fresh.sha256, confirmed: true });
+  assert.equal(calls.length, sent + 1);
+  assert.deepEqual({ dry_run: calls.at(-1).dry_run, verification: calls.at(-1).verification }, { dry_run: false, verification: 'verified' });
+  assert.equal(calls.at(-1).csv, calls.at(-2).csv, 'the import sends exactly the previewed file');
+  assert.equal(done.dimo.result, 'IMPORTED');
+  assert.match(contractPushResultMarkup(done), /Đã duyệt<\/dt><dd>2[\s\S]*Giá áp dụng đến 31\/12\/2027/u);
+  assert.deepEqual(contractV3PushInfo(db, sheet.property_id).history.map(item => [item.result, item.verification]), [['IMPORTED', 'verified']]);
+  await assert.rejects(push({ reviewed: true, dry_run: false, sha256: fresh.sha256, confirmed: true }), /CONTRACT_V3_PREVIEW_REQUIRED/u,
+    'a preview allows one import');
+
+  const blocked = contractPushResultMarkup({ ok: true, filename: 'a.csv', bytes: 10, sha256: 'c'.repeat(64), verification: 'verified',
+    dimo: { result: 'IMPORTED', blocked_rows: 1, blocked_reasons: { 'Phụ thu không ghi đơn vị': 1 },
+      left_waiting: [{ hotel_id: '9001', kind: 'giá phòng', id: 'r1', reasons: ['Có điểm cần xem <BLOCKER>'] }] } });
+  assert.match(blocked, /Phụ thu không ghi đơn vị: 1/u);
+  assert.match(blocked, /Còn chờ duyệt trên web \(1\)[\s\S]*&lt;BLOCKER&gt;/u);
+});
