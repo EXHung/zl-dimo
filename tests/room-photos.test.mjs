@@ -104,7 +104,8 @@ function fakeDrive(tree, { limits = [] } = {}) {
     if (parsed.searchParams.get('alt') !== 'media') {
       state.metadata.push(id);
       if (!tree[id] && !file) return Response.json({ error: { code: 404, message: 'File not found' } }, { status: 404 });
-      return Response.json({ id, mimeType: tree[id] ? 'application/vnd.google-apps.folder' : file.mimeType, trashed: false });
+      return Response.json({ id, name: file?.name, mimeType: tree[id] ? 'application/vnd.google-apps.folder' : file.mimeType,
+        ...(file?.bytes ? { size: String(file.bytes.length) } : {}), trashed: false });
     }
     state.downloads.push(id);
     if (init.headers['X-Goog-Drive-Resource-Keys']) state.keys.push(init.headers['X-Goog-Drive-Resource-Keys']);
@@ -180,6 +181,7 @@ test('the push sends gdrive_album_url only when set, and every album_result is k
       return { results: [{ ref: withAlbum.ref, kind: 'hotel_album', result: 'OVERWRITTEN', dimo_id: 'h_test', message: 'Đã đổi link album' }] };
     },
     getPending: async () => ({ items: pending }),
+    searchHotels: async () => ({ items: [], total: 0, page: 1, per_page: 100 }),
     listPromotions: async () => ({ items: [] }),
   };
   const options = { clientFactory: () => fake };
@@ -273,6 +275,26 @@ test('the Drive album is read three levels deep, images only, downloaded once an
   assert.equal(changed.downloaded, 1);
   assert.deepEqual(drive.state.downloads.slice(4), ['f-d1']);
   assert.equal(existsSync(join(dirs.root, 'photo-cache', 'originals', sha256(stripes(13)))), true);
+});
+
+test('the Drive client lists the files a partner shared in a folder and reads a link to one file', async () => {
+  const pdf = Buffer.from('%PDF-1.4 bảng giá 2027');
+  const docx = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  const drive = fakeDrive({
+    shared: [{ id: 'p1', name: 'Bảng giá 2027.pdf', mimeType: 'application/pdf', bytes: pdf },
+      { id: 'g1', name: 'Giá online', mimeType: 'application/vnd.google-apps.spreadsheet' },
+      { id: 'i1', name: 'bang-gia.jpg', mimeType: 'image/jpeg', bytes: Buffer.from('jpg') },
+      { id: 'mice', name: 'MICE', mimeType: 'application/vnd.google-apps.folder' }],
+    mice: [{ id: 'w1', name: 'Hợp đồng.docx', mimeType: docx, bytes: Buffer.from('PK') }],
+  });
+  const client = createDriveClient({ token: async () => driveToken, fetchImpl: drive.fetchImpl });
+  assert.deepEqual((await client.listFiles('shared')).map(file => [file.id, file.folderPath.join(' / ')]),
+    [['p1', ''], ['i1', ''], ['w1', 'MICE']], 'Google Sheets have no original file and are left out');
+  const info = await client.fileInfo('p1');
+  assert.deepEqual([info.name, info.mimeType, info.size], ['Bảng giá 2027.pdf', 'application/pdf', pdf.length]);
+  assert.deepEqual(await client.download(info), pdf);
+  await assert.rejects(client.fileInfo('mice'), { code: 'DRIVE_NOT_FILE' });
+  await assert.rejects(client.fileInfo('gone'), { code: 'DRIVE_NOT_FOUND' });
 });
 
 async function labelledAlbum(t, { sentRooms = {} } = {}) {

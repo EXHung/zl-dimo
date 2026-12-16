@@ -58,6 +58,13 @@ test('MCP stdio lifecycle, schema, strict tools, paged messages, images, ACL and
     assert.deepEqual(batch.reference_groups, ['approved']);
     assert.equal(batch.rate_source_hints[0].messageId,2);
     assert.equal(batch.rate_source_hints[0].sources[0].matchedTabs[0].gid,152);
+    // Offers are kept only word for word: the submission has no structured promotions, not even as an option.
+    const submit = (await client.listTools()).tools.find(tool => tool.name === 'submit_promotions');
+    assert.deepEqual(Object.keys(submit.inputSchema.properties).sort(), ['batch_id', 'offer_posts', 'results']);
+    const results = batch.messages.map(item => ({ message_id: item.id, disposition: 'relevant' }));
+    assert.equal(parse(await call('submit_promotions', { batch_id: batch.id, results, promotions: [{
+      fields: { property: 'Cơ sở Hoa Mẫu', title: 'Ưu đãi mẫu' }, sources: [{ message_id: 2, excerpt: 'Cơ sở Hoa Mẫu' }] }] })).error, 'INVALID_ARGUMENTS');
+    assert.equal(parse(await call('submit_promotions', { batch_id: batch.id, results })).error, 'RELEVANT_RESULT_REQUIRES_EVIDENCE');
     const experience = { groupId:'approved', category:'reservation', title:'Đặt đoàn', source:'Nhóm mẫu',
       sourceDate:'2026-11-27', context:'Khách sạn mẫu', lesson:'Xác nhận số phòng giữ được', checkAgain:'Ngày ở và thời hạn giữ phòng' };
     const note = parse(await call('save_experience',experience));

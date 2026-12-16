@@ -16,9 +16,9 @@ import { createDimoClient, DimoApiError, normalizeDimoBaseUrl } from '../src/dim
 import { createDimoSecretStore, parseDimoApiKey } from '../src/dimo-secret.mjs';
 import { buildPushChunks, connectDimo, decideDimoPending, decideDimoPendingBatch, dimoNamespace,
   disconnectDimo, fetchDimoPending, getDimoConnection, maskForeignPhones, promotionDimoStatuses,
-  pushToDimo, refreshDimoPromotions, resumeDimoRun, retryContractUpload } from '../src/dimo-sync.mjs';
+  dimoPendingLog, pushToDimo, refreshDimoPromotions, replacePendingCache, resumeDimoRun, retryContractUpload } from '../src/dimo-sync.mjs';
 import { confirmPropertyContract, listPropertyContracts } from '../src/property-contracts.mjs';
-import { savePropertyFacts } from '../src/properties.mjs';
+import { propertyRef, savePropertyFacts } from '../src/properties.mjs';
 import { saveSupplierUpdate } from '../src/supplier-updates.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 import { fold, localDate, paths, project, sha256 } from '../src/runtime.mjs';
@@ -32,6 +32,21 @@ const samplePdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%
 const samplePdf2Bytes = Buffer.from('%PDF-1.4\n% Hoa Sen Contract 2027\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', 'latin1');
 const sampleDocBytes = Buffer.from('d0cf11e0a1b11ae10000000000000000', 'hex');
 
+// The tool never sends structured offers any more, but DIMO still holds those it received before 2026-12-11 and their
+// status and pending questions must keep working. This client plays that older tool: it adds them to each push.
+const storedPromotions = db => db.prepare(`SELECT p.*,x.property_key FROM promotions p JOIN properties x ON x.id=p.property_id
+  WHERE p.verification<>'needs_review' AND NOT EXISTS (SELECT 1 FROM promotion_archives a WHERE a.promotion_id=p.id) ORDER BY p.id`).all()
+  .map(row => ({ ref: 'zl:' + row.id + ':v' + row.version, external_id: 'zl:' + row.id, version: row.version, hotel_ref: propertyRef(row.property_key),
+    title: row.title, promo_type: row.promo_type, booking_to: row.booking_end, discount_percent: JSON.parse(row.conditions).discount_percent,
+    status: row.status, sources: [{ excerpt: row.title }] }));
+const olderTool = promotions => options => {
+  const client = createDimoClient({ ...options, retryDelayMs: 5 });
+  return { ...client, pushSync: (payload, extra) => {
+    assert.deepEqual(payload.promotions, [], 'the tool itself sends no structured offer');
+    return client.pushSync({ ...payload, promotions }, extra);
+  } };
+};
+
 function createFakeDimoServer(initial = {}) {
   const state = {
     disabled: false,
@@ -40,8 +55,9 @@ function createFakeDimoServer(initial = {}) {
     pushDelayMs: 0,
     daysLeft: initial.daysLeft ?? 5,
     hotels: new Map([
-      ['214', { hotel_id: '214', name: 'Hoa Sen Resort Phú Quốc', province_city: 'Phú Quốc', star_rating: 5, phone: null, rowversion: 7 }],
-      ['310', { hotel_id: '310', name: 'Biển Xanh Đà Nẵng Hotel', province_city: 'Đà Nẵng', star_rating: 4, phone: '0000 000 0001', rowversion: 3 }],
+      // DIMO lists these under names the tool's own name check does not match, so DIMO's questions are what gets tested.
+      ['214', { hotel_id: '214', name: 'Lotus Resort Phú Quốc', province_city: 'Phú Quốc', star_rating: 5, phone: null, rowversion: 7 }],
+      ['310', { hotel_id: '310', name: 'Ocean Blue Đà Nẵng Hotel', province_city: 'Đà Nẵng', star_rating: 4, phone: '0000 000 0001', rowversion: 3 }],
     ]),
     existingContractHashes: new Set(initial.existingContractHashes ?? []),
     runs: new Map(),
@@ -594,18 +610,16 @@ test('L2-L3 client retries 5xx/429, never retries 4xx/INTEGRATIONS_DISABLED, mas
 
   // Batching splits >300 hotels while keeping client_run_id shared and every chunk's hotel_ref self-contained.
   const manyHotels = Array.from({ length: 305 }, (_, i) => ({ ref: 'prop:h-' + i, name: 'Hotel ' + i }));
-  const manyPromos = [
-    { ref: 'zl:1:v1', external_id: 'zl:1', version: 1, hotel_ref: 'prop:h-0', sources: [{ excerpt: 'x' }] },
-    { ref: 'zl:2:v1', external_id: 'zl:2', version: 1, hotel_ref: 'prop:h-304', sources: [{ excerpt: 'y' }] },
-  ];
-  const chunks = buildPushChunks({ client_run_id: 'run-chunk-1', namespace: 'ns-uuid', dry_run: false, hotels: manyHotels, promotions: manyPromos, contracts: [] });
+  const contracts = [0, 304].map(n => ({ ref: 'file:' + n, hotel_ref: 'prop:h-' + n, filename: n + '.pdf', sha256: String(n % 10).repeat(64), size_bytes: 10 }));
+  const chunks = buildPushChunks({ client_run_id: 'run-chunk-1', namespace: 'ns-uuid', dry_run: false, hotels: manyHotels, contracts });
   assert.equal(chunks.length, 2);
   assert.equal(chunks[0].client_run_id, 'run-chunk-1');
   assert.equal(chunks[1].client_run_id, 'run-chunk-1');
   for (const chunk of chunks) {
     assert.ok(chunk.hotels.length <= 300);
     const refs = new Set(chunk.hotels.map(h => h.ref));
-    for (const p of chunk.promotions) assert.ok(refs.has(p.hotel_ref));
+    for (const c of chunk.contracts) assert.ok(refs.has(c.hotel_ref));
+    assert.deepEqual(chunk.promotions, []);
   }
 });
 
@@ -729,12 +743,13 @@ test('L3-L4b sync handles every DIMO outcome, contracts upload/dedupe/checksum/r
   assert.equal(dry.run_id, null);
   assert.equal(fake.state.uploadCount, 0);
   assert.equal(dry.localWarnings.some(w => w.code === 'LEGACY_FORMAT_BLOCKED'), true);
-  // needs_review (#5) and archived (#6) must NOT be sent; expired (#4) MUST be sent (and DIMO marks SKIPPED_EXPIRED_INCOMING).
-  assert.equal(dry.items.filter(i => i.kind === 'promotion').length, 4);
-  assert.equal(dry.counts.promotions_skipped_expired_incoming, 1);
+  // Offers go to DIMO only word for word through offer-posts: the six stored structured ones are not in the push.
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM promotions').get().n, 6);
+  assert.equal(dry.items.filter(i => i.kind === 'promotion').length, 0);
+  assert.ok(dry.items.some(i => i.kind === 'hotel') && dry.items.some(i => i.kind === 'contract'), 'hotels and contracts still go');
 
   // Real push: uploads both PDFs once, saves results, pulls APPROVED status + type_note.
-  const pushed = await pushToDimo(db, dirs, secretStore);
+  const pushed = await pushToDimo(db, dirs, secretStore, { clientFactory: olderTool(storedPromotions(db)) });
   assert.ok(pushed.run_id);
   assert.equal(fake.state.uploadCount, 2);
   assert.equal(pushed.uploads.every(u => u.ok && u.result.result === 'LINKED'), true);
@@ -890,13 +905,14 @@ test('L2-L4b full Chrome flow: connect key, expiring warning, contracts, push, p
     rateSheets: [], policies: [],
   });
   skipAutoTours(db);
+  const promotions = storedPromotions(db);
   db.close();
   db = null;
 
   const secretStore = makeMemorySecretStore();
   dashboard = await startDashboard(dirs, {
     dimoSecretStore: secretStore,
-    dimoClientFactory: opts => createDimoClient({ ...opts, retryDelayMs: 5 }),
+    dimoClientFactory: olderTool(promotions),
   });
 
   browser = await chromium.launch({ channel: 'chrome' });
@@ -1052,4 +1068,33 @@ test('L3-L4 double-click push joins single-flight run, restart resumes active ru
   const cliStatus = JSON.parse(stdout);
   assert.equal(cliStatus.keyId, 'zlk_3f9a1c0d7e2b4a65');
   assert.equal(stdout.includes('secret_test_token_99887766'), false);
+});
+
+test('DIMO pending items are logged for the weekly report with the decision the tool already holds (DIMO, 15/12/2026)', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-pending-log-'));
+  const db = openStore(paths('mock', root));
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  db.prepare('INSERT INTO properties(property_key,name,created_at,updated_at) VALUES (?,?,?,?)')
+    .run('doi-mau--ninh-binh', 'Khách sạn Đồi Mẫu', '2026-12-15T09:00:00Z', '2026-12-15T09:00:00Z');
+  const ref = propertyRef('doi-mau--ninh-binh');
+  db.prepare("INSERT INTO dimo_item_results(ref,kind,result,dimo_id,updated_at) VALUES (?,?,?,?,?)").run(ref, 'hotel', 'LINKED', '701', '2026-12-15T09:00:00Z');
+  setSetting(db, 'dimo_hotel_choices', { 'prop:khac--ha-noi': { same: '702' } });
+  replacePendingCache(db, [
+    { pending_id: 'pd_1', kind: 'contract', ref: 'file:aa', hotel_ref: ref, reason: 'CONTRACT_NO_TEXT',
+      message: 'Không đọc được chữ trong hợp đồng.', hotel: { hotel_id: '701', name: 'Đồi Mẫu' }, updated_at: '2026-12-15T09:00:00Z' },
+    { pending_id: 'pd_2', kind: 'hotel', ref: 'prop:khac--ha-noi', reason: 'DUPLICATE', message: 'Ghi đè thông tin?' },
+    { pending_id: 'pd_3', kind: 'hotel_maps', ref, reason: 'MAPS_CHANGED', message: 'Ghi đè link?' },
+  ]);
+  replacePendingCache(db, [{ pending_id: 'pd_1', kind: 'contract', ref: 'file:aa', hotel_ref: ref, reason: 'CONTRACT_NO_TEXT',
+    hotel: { hotel_id: '701', name: 'Đồi Mẫu' } }]);
+  const log = dimoPendingLog(db, { days: 7 });
+  const by = id => log.find(entry => entry.pending_id === id);
+  assert.equal(log.length, 3);
+  assert.deepEqual([by('pd_1').hotel, by('pd_1').decided_in_tool, by('pd_1').gone_at], ['Khách sạn Đồi Mẫu', true, null]);
+  assert.match(by('pd_1').note, /mã 701/u);
+  assert.equal(by('pd_1').message, 'Không đọc được chữ trong hợp đồng.', 'the first reason DIMO gave is kept');
+  assert.deepEqual([by('pd_2').decided_in_tool, by('pd_2').reason], [true, 'DUPLICATE']);
+  assert.ok(by('pd_2').gone_at, 'an item that left DIMO list is marked gone');
+  assert.deepEqual([by('pd_3').hotel, by('pd_3').decided_in_tool], ['Khách sạn Đồi Mẫu', false]);
+  assert.deepEqual(dimoPendingLog(db, { days: 7, at: '2027-02-01T00:00:00Z' }), []);
 });

@@ -10,9 +10,11 @@ import { setSetting, setting, transaction } from './database.mjs';
 import { DimoApiError } from './dimo-client.mjs';
 import { idSchema } from './extraction.mjs';
 import { hasColumn, hasTable, propertyRef } from './properties.mjs';
+import { dimoHotelHold } from './hotel-names.mjs';
 import { formatMime, MIN_SHORT_SIDE, SEND_MAX_BYTES, sendableFormats, sniffImage, hammingDistance } from './photo-images.mjs';
 import { fold, json, now, privateDirectory, sha256 } from './runtime.mjs';
-import { parseAlbumUrl } from '../frontend/album-url.mjs';
+import { parsePhotoAlbumUrl } from '../frontend/album-url.mjs';
+import { createSharePointClient } from './sharepoint.mjs';
 
 export const NO_ROOM = 'KHONG_XEP';
 export const CONFIDENCE_MIN = 0.8;
@@ -45,10 +47,15 @@ export const photoCache = dirs => join(dirs.root, 'photo-cache');
 const cacheFile = (dirs, folder, name) => join(photoCache(dirs), folder, name);
 const md5 = bytes => createHash('md5').update(bytes).digest('hex');
 const words = value => fold(String(value ?? '')).replace(/[^a-z0-9]+/gu, ' ').trim();
-export const photoRef = fileId => 'drive:' + fileId;
+export const photoRef = fileId => (String(fileId).startsWith('sp:') ? String(fileId) : 'drive:' + fileId);
 // Only for the DIMO reviewer to open the original; a file shared with a resource key needs it in the link.
-export const photoSourceUrl = (fileId, resourceKey = null) => 'https://drive.google.com/file/d/' + fileId + '/view' +
-  (resourceKey ? '?resourcekey=' + encodeURIComponent(resourceKey) : '');
+export const photoSourceUrl = (fileId, resourceKey = null) => {
+  if (String(fileId).startsWith('sp:')) {
+    return resourceKey && /^https:\/\//u.test(resourceKey) ? resourceKey : null;
+  }
+  return 'https://drive.google.com/file/d/' + fileId + '/view' +
+    (resourceKey ? '?resourcekey=' + encodeURIComponent(resourceKey) : '');
+};
 
 function writeCache(dirs, folder, name, bytes) {
   const target = cacheFile(dirs, folder, name);
@@ -83,7 +90,7 @@ export function setPropertyAlbum(db, input) {
   if (!property) throw new Error('PROPERTY_NOT_FOUND');
   let url = null;
   if (value.gdrive_album_url) {
-    const parsed = parseAlbumUrl(value.gdrive_album_url);
+    const parsed = parsePhotoAlbumUrl(value.gdrive_album_url);
     if (parsed.issue) throw new Error(parsed.issue.toUpperCase());
     url = parsed.url;
   }
@@ -94,7 +101,7 @@ export function setPropertyAlbum(db, input) {
 function propertyWithAlbum(db, propertyId) {
   const property = db.prepare('SELECT * FROM properties WHERE id=?').get(propertyId);
   if (!property) throw new Error('PROPERTY_NOT_FOUND');
-  const album = property.gdrive_album_url ? parseAlbumUrl(property.gdrive_album_url) : null;
+  const album = property.gdrive_album_url ? parsePhotoAlbumUrl(property.gdrive_album_url) : null;
   if (!album?.folderId) throw new Error('ALBUM_URL_MISSING');
   return { property, album };
 }
@@ -103,6 +110,8 @@ function propertyWithAlbum(db, propertyId) {
 export function dimoHotelId(db, propertyId) {
   const property = db.prepare('SELECT property_key FROM properties WHERE id=?').get(propertyId);
   if (!property || !hasTable(db, 'dimo_item_results')) return null;
+  // Nothing more goes to a hotel that may be a duplicate until the operator answers.
+  if (dimoHotelHold(db, propertyRef(property.property_key))) return null;
   return db.prepare("SELECT dimo_id FROM dimo_item_results WHERE kind='hotel' AND ref=?").get(propertyRef(property.property_key))?.dimo_id ?? null;
 }
 
@@ -115,7 +124,7 @@ const needsJpeg = (format, size) => !sendableFormats.has(format) || size > SEND_
 export async function scanAlbum(db, dirs, { propertyId, drive, images, signal, onProgress = null }) {
   if (!hasPhotos(db)) throw new Error('ROOM_PHOTOS_NOT_AVAILABLE');
   const { album } = propertyWithAlbum(db, propertyId);
-  const files = await drive.listImages(album.folderId, { resourceKey: album.resourceKey, signal });
+  const files = await drive.listImages(album.provider === 'sharepoint' ? album.url : album.folderId, { resourceKey: album.resourceKey, signal });
   const time = now();
   const listed = new Set();
   transaction(db, () => {
@@ -132,7 +141,10 @@ export async function scanAlbum(db, dirs, { propertyId, drive, images, signal, o
       if (!row) insert.run(propertyId, album.folderId, file.id, file.resourceKey ?? null, file.name, path, file.mimeType, file.size, file.md5Checksum,
         file.modifiedTime, time, time);
       else {
-        const changed = (row.md5 ?? null) !== (file.md5Checksum ?? null) || row.local_status === 'gone';
+        const changed = (file.md5Checksum != null
+          ? (row.md5 ?? null) !== file.md5Checksum
+          : ((row.modified_at ?? null) !== (file.modifiedTime ?? null) || (row.size_bytes ?? null) !== (file.size ?? null)))
+          || row.local_status === 'gone';
         update.run(album.folderId, file.resourceKey ?? null, file.name, path, file.mimeType, file.size, file.md5Checksum, file.modifiedTime,
           changed ? 1 : 0, changed && !row.photo_id ? 1 : 0, changed && !row.photo_id ? 1 : 0, time, row.id);
       }
@@ -164,8 +176,10 @@ export async function scanAlbum(db, dirs, { propertyId, drive, images, signal, o
     try {
       bytes = await drive.download({ id: row.file_id, size: row.size_bytes, resourceKey: row.resource_key }, { signal });
     } catch (error) {
-      if (error.code === 'DRIVE_FILE_TOO_LARGE') { set(row.id, { local_status: 'too_large' }); counts.too_large++; continue; }
-      if (error.code === 'DRIVE_AUTH_FAILED' || error.code === 'DRIVE_NOT_CONNECTED' || error.code === 'DRIVE_SIGNIN_EXPIRED') throw error;
+      if (error.code === 'DRIVE_FILE_TOO_LARGE' || error.code === 'SHAREPOINT_FILE_TOO_LARGE') {
+        set(row.id, { local_status: 'too_large' }); counts.too_large++; continue;
+      }
+      if (['DRIVE_AUTH_FAILED', 'DRIVE_NOT_CONNECTED', 'DRIVE_SIGNIN_EXPIRED', 'SHAREPOINT_ACCESS_DENIED', 'SHAREPOINT_NOT_FOUND'].includes(error.code)) throw error;
       set(row.id, { local_status: 'download_failed', error_code: error.code ?? 'DRIVE_DOWNLOAD_FAILED' });
       counts.failed++;
       continue;
@@ -583,10 +597,13 @@ export function roomPhotoState(db, propertyId, { scopes = null } = {}) {
 
 // scan: read the Drive album; classify: GET /rooms then the AI and the proposal; send: the confirmed photos;
 // refresh: statuses from GET /rooms. Factories make the Drive client, the image worker, the DIMO client and the AI.
-export async function runRoomPhotoTask(db, dirs, { task, propertyId, ids = null, hotelId = null, makeDrive, makeImages, makeClient,
+export async function runRoomPhotoTask(db, dirs, { task, propertyId, ids = null, hotelId = null, makeDrive, makeSharePoint = null, makeImages, makeClient,
   makeClassifier, signal, onProgress = null }) {
   if (task === 'scan') {
-    const drive = await makeDrive();
+    const { album } = propertyWithAlbum(db, propertyId);
+    const drive = album.provider === 'sharepoint'
+      ? (makeSharePoint ? await makeSharePoint() : createSharePointClient())
+      : await makeDrive();
     const images = makeImages();
     try { return { task, counts: await scanAlbum(db, dirs, { propertyId, drive, images, signal, onProgress }) }; }
     finally { await images.close(); }

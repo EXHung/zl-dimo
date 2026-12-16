@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
-import { beginGap, endGap, ingest, setting, setSetting, transaction } from './database.mjs';
+import { beginGap, endGap, ingest, loadAttachment, setting, setSetting, transaction } from './database.mjs';
 import { isContact, now, parse, paths, privateDirectory, sha256 } from './runtime.mjs';
 import { runManualScan } from './manual-scans.mjs';
 
@@ -194,6 +194,13 @@ export async function collectGroup(db, dirs, adapter, group, accountId) {
   const known = db.prepare('SELECT id,revision,kind,body,edited,recalled,metadata FROM messages WHERE group_id=? AND source=? AND account_id=? AND source_key=?');
   const savedFiles = db.prepare(`SELECT kind,name,mime,download_status AS downloadStatus,sha256 FROM attachments
     WHERE message_id=? AND revision=? ORDER BY slot`);
+  // The largest full-size copy kept for each photo of a message, from any of its revisions.
+  const fullSizeAll = db.prepare(`SELECT id,slot,kind,name,mime,bytes FROM attachments
+    WHERE message_id=? AND kind='image' AND download_status='stored' AND image_source='viewer' ORDER BY slot,bytes DESC`);
+  const previousFull = db.prepare(`SELECT COUNT(*) AS n FROM attachments
+    WHERE message_id=? AND revision=? AND kind='image' AND download_status='stored' AND image_source='viewer'`);
+  const fullSize = { all: messageId => [...new Map(fullSizeAll.all(messageId).reverse().map(item => [item.slot, item])).values()]
+    .sort((a, b) => a.slot - b.slot) };
   const events = [];
   let downloads = 20;
   for (const [index, row] of rows.entries()) {
@@ -219,6 +226,16 @@ export async function collectGroup(db, dirs, adapter, group, accountId) {
         metadata = previousMetadata.attachment_version
           ? { attachment_version: previousMetadata.attachment_version } : normalized.metadata;
         kind = previous.kind;
+      } else if (previous && previousMetadata.attachment_version !== attachmentVersion && !previous.recalled &&
+        normalized.recalled !== true && (normalized.text ?? null) === previous.body && attachmentCount &&
+        (() => { const saved = savedFiles.all(previous.id, previous.revision);
+          return saved.length === attachmentCount && saved.every(item => item.kind === 'image')
+            && previousFull.get(previous.id, previous.revision).n === attachmentCount; })()) {
+        // Zalo only changed how it serves photos already kept at full size (a photo in a message never changes):
+        // keep those files and the earlier version instead of a new revision with smaller previews.
+        attachments = savedFiles.all(previous.id, previous.revision).map(({ sha256: _hash, ...item }) => item);
+        metadata = { attachment_version: previousMetadata.attachment_version };
+        kind = previous.kind;
       } else {
         const unchanged = previous && previousMetadata.attachment_version === attachmentVersion;
         const saved = unchanged ? savedFiles.all(previous.id, previous.revision) : [];
@@ -227,6 +244,16 @@ export async function collectGroup(db, dirs, adapter, group, accountId) {
           item.downloadStatus === 'stored' && item.sha256 || ['too_large', 'unsupported'].includes(item.downloadStatus));
         attachments = cached ? saved.map(({ sha256: _hash, ...item }) => item) : await loadAttachments(downloads);
         if (!cached) downloads = Math.max(0, downloads - attachmentCount);
+        // A photo read again only as a preview keeps the full-size copy already saved for the same place in the message.
+        if (!cached && previous) {
+          const kept = new Map(fullSize.all(previous.id).map(item => [item.slot, item]));
+          attachments = attachments.map((item, slot) => {
+            const full = kept.get(slot);
+            if (!full || item.kind !== 'image' || item.imageSource === 'viewer') return item;
+            try { return { kind: 'image', name: full.name, mime: full.mime, bytes: loadAttachment(db, dirs, full.id).bytes, imageSource: 'viewer' }; }
+            catch { return item; }
+          });
+        }
         // A photo that did not load this time (Zalo loads it only on screen) is the same picture as the one already kept:
         // when nothing new could be read and the text is unchanged, keep the stored files instead of a new revision.
         const nothingRead = !cached && attachments.every(item => !item.bytes);

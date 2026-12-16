@@ -362,3 +362,45 @@ export function listStoredContractCandidates(db, { term = '', limit = 60 } = {})
   }
   return items.slice(0, limit);
 }
+
+// The stored copy of a file DIMO asks about (a pending contract or rate sheet names it only by SHA-256), as a source the
+// dashboard's "open file" ticket accepts: a Zalo attachment of a group still followed, a supplier mail file, or a rate
+// sheet file. Null when no stored copy has that hash.
+export function storedFileBySha256(db, hash) {
+  const value = String(hash ?? '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/u.test(value)) return null;
+  const attachment = db.prepare(`SELECT a.id,a.name FROM attachments a JOIN messages m ON m.id=a.message_id JOIN groups g ON g.id=m.group_id
+    WHERE a.sha256=? AND a.download_status='stored' AND g.state!='removed' ORDER BY a.id DESC LIMIT 1`).get(value);
+  if (attachment) return { kind: 'attachment', id: attachment.id, name: attachment.name || null };
+  if (hasTable(db, 'supplier_mail_files')) {
+    const mail = db.prepare('SELECT id,name FROM supplier_mail_files WHERE sha256=? ORDER BY id DESC LIMIT 1').get(value);
+    if (mail) return { kind: 'mail_file', id: mail.id, name: mail.name || null };
+  }
+  if (hasTable(db, 'rate_sheets')) {
+    const sheet = db.prepare('SELECT id,file_name FROM rate_sheets WHERE file_sha256=? ORDER BY id DESC LIMIT 1').get(value);
+    if (sheet) return { kind: 'rate_sheet', id: sheet.id, name: sheet.file_name || null };
+  }
+  return null;
+}
+
+// Pending DIMO items with the stored file each one is about, so the operator can open it before deciding.
+export function withPendingFiles(db, pending) {
+  if (!Array.isArray(pending?.items)) return pending;
+  return {
+    ...pending,
+    items: pending.items.map(item => {
+      const hash = item?.kind === 'contract' ? item.incoming?.sha256 : item?.kind === 'rate_sheet' ? item.incoming?.file?.sha256 : null;
+      const file = hash ? storedFileBySha256(db, hash) : null;
+      return file ? { ...item, local_file: file } : item;
+    }),
+  };
+}
+
+// A decide reply carries DIMO's refreshed pending list (or, when stale, DIMO's new copy of one item); give it the stored
+// files too, or the file names on the cards that stay on screen stop being links after every decision.
+export function pendingReplyWithFiles(db, reply) {
+  const pending = reply?.pending;
+  if (Array.isArray(pending)) return { ...reply, pending: withPendingFiles(db, { items: pending }).items };
+  if (pending && typeof pending === 'object') return { ...reply, pending: withPendingFiles(db, { items: [pending] }).items[0] };
+  return reply;
+}

@@ -22,5 +22,7 @@
   "documentSize": ".file-message__content-info-size",
   "documentDownload": "a.file-message__actions.download",
   "caption": ".img-msg-v2__cap, .link-message__text-wrapper, .link-message__link-title, .link-message__link-description",
+  "imageViewer": ".image-show__close",
+  "imageViewerSave": "Lưu về máy",
   "attachmentOrigins": []
 }

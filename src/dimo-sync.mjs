@@ -5,13 +5,16 @@ import { createDimoClient, DEFAULT_DIMO_BASE_URL, DimoApiError, MAX_CONTRACT_BYT
 import { parseDimoApiKey } from './dimo-secret.mjs';
 import { backfillProperties, hasColumn, hasTable, propertyRef } from './properties.mjs';
 import { contractRef, validateContractFile } from './property-contracts.mjs';
+import { fetchAllHotels, listHotelsNeedingNewPrices } from './dimo-price-labels.mjs';
 import { mapsForSync, placeUrlIssue } from './property-maps.mjs';
 import { rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
+import { hasNoRoomLines, rateLineKind } from '../frontend/rate-line-kind.mjs';
+import { dateText, moneyText } from '../frontend/friendly-text.mjs';
 import { json, now, parse } from './runtime.mjs';
 import { ALBUM_URL_MAX, albumUrlIssue, parseAlbumUrl } from '../frontend/album-url.mjs';
+import { chosenDimoHotel, dimoHotelHolds, dimoHotelListing, holdSimilarHotels, rememberDimoNames } from './hotel-names.mjs';
 
 const MAX_HOTELS_PER_BATCH = 300;
-const MAX_PROMOTIONS_PER_BATCH = 1000;
 const MAX_CONTRACTS_PER_BATCH = 300;
 const MAX_RATE_SHEETS_PER_BATCH = 300;
 const SAFE_BATCH_BYTES = 3_800_000;
@@ -48,48 +51,6 @@ const hotelInSchema = z.strictObject({
   // The Google Drive folder of the hotel's photos (contract v3); left out when the profile has none.
   gdrive_album_url: z.string().max(ALBUM_URL_MAX).refine(value => !albumUrlIssue(value), 'Google Drive folder link required').optional(),
   evidence: z.array(z.record(z.string(), z.any())).max(20).optional(),
-});
-
-const lineInSchema = z.strictObject({
-  room: z.string().max(250).nullable().optional(),
-  price: z.number().int().min(0).max(1_000_000_000_000).nullable().optional(),
-  original_price: z.number().int().min(0).max(1_000_000_000_000).nullable().optional(),
-  currency: z.string().max(3).nullable().optional(),
-  unit: z.string().max(100).nullable().optional(),
-  stay_from: z.iso.date().nullable().optional(),
-  stay_to: z.iso.date().nullable().optional(),
-  day_type: z.string().max(20).nullable().optional(),
-  conditions: z.record(z.string(), z.any()).optional(),
-});
-
-const sourceInSchema = z.strictObject({
-  excerpt: z.string().min(1).max(380),
-  channel: z.string().max(20).optional(),
-  group: z.string().max(200).optional(),
-  message_key: z.string().max(200).optional(),
-  at: z.string().max(40).optional(),
-  file_sha256: z.string().max(64).optional(),
-});
-
-const promotionInSchema = z.strictObject({
-  ref: z.string().min(1).max(200),
-  external_id: z.string().min(1).max(100),
-  version: z.number().int().min(1),
-  hotel_ref: z.string().min(1).max(200),
-  title: z.string().max(200).optional(),
-  promo_type: z.string().max(30).optional(),
-  supplier: z.string().max(200).optional(),
-  booking_from: z.iso.date().optional(),
-  booking_to: z.iso.date().optional(),
-  stay_from: z.iso.date().optional(),
-  stay_to: z.iso.date().optional(),
-  discount_percent: z.number().positive().max(100).optional(),
-  min_nights: z.number().int().min(1).max(365).optional(),
-  status: z.enum(['active', 'sold_out', 'stop_sell', 'cancelled', 'expired', 'unknown']).optional(),
-  verification: z.string().max(20).optional(),
-  lines: z.array(lineInSchema).max(30).optional(),
-  conditions: z.record(z.string(), z.any()).optional(),
-  sources: z.array(sourceInSchema).max(12),
 });
 
 const contractInSchema = z.strictObject({
@@ -166,7 +127,8 @@ export const pushPayloadSchema = z.strictObject({
   namespace: z.string().regex(/^[A-Za-z0-9_.:-]{1,80}$/u),
   dry_run: z.boolean(),
   hotels: z.array(hotelInSchema).max(MAX_HOTELS_PER_BATCH),
-  promotions: z.array(promotionInSchema).max(MAX_PROMOTIONS_PER_BATCH),
+  // Always empty: since 2026-12-11 DIMO takes partner offers only word for word through offer-posts.
+  promotions: z.array(z.never()).max(0),
   contracts: z.array(contractInSchema).max(MAX_CONTRACTS_PER_BATCH),
   rate_sheets: z.array(rateSheetSchema).max(MAX_RATE_SHEETS_PER_BATCH).optional(),
 });
@@ -260,6 +222,7 @@ export async function getDimoConnection(db, secretStore) {
     checkedAt: meta?.checked_at ?? null,
     namespace: setting(db, 'dimo_namespace', null),
     pendingCount,
+    hotelHolds: dimoHotelHolds(db),
     lastRun,
   };
 }
@@ -306,13 +269,24 @@ function cleanObject(obj) {
   return out;
 }
 
-function deriveStayBounds(promo, rates) {
-  const starts = [promo.stay_start, ...rates.map(r => r.stay_start)].filter(Boolean).sort();
-  const ends = [promo.stay_end, ...rates.map(r => r.stay_end)].filter(Boolean).sort();
-  return {
-    stay_from: starts[0] ?? undefined,
-    stay_to: ends.at(-1) ?? undefined,
-  };
+// "Giường phụ: 450.000 ₫/giường/đêm (gồm ăn sáng) · 01/01/2027 – 31/12/2027" for one surcharge row of a rate sheet.
+function surchargeSentence(line, sheet) {
+  const amount = String(line.currency ?? 'VND').toUpperCase() === 'VND' ? moneyText(line.price) : line.price + ' ' + line.currency;
+  const unit = String(line.unit ?? '').replace(/^\s*(?:vn[dđ]|đ|₫)\s*\/\s*/iu, '').trim();
+  const dates = (line.stay_start && line.stay_start !== sheet.stay_start) || (line.stay_end && line.stay_end !== sheet.stay_end)
+    ? ' · ' + [dateText(line.stay_start), dateText(line.stay_end)].filter(Boolean).join(' – ') : '';
+  return line.room.trim() + ': ' + amount + (unit ? '/' + unit : '') + (line.meal_plan ? ' (' + line.meal_plan + ')' : '') +
+    (line.days ? ' · ' + line.days : '') + dates;
+}
+
+// Adds surcharge sentences to a room row's conditions, each field kept within DIMO's 2000 characters.
+function withSurcharges(conditions, surchargeText) {
+  const out = { ...conditions };
+  for (const [field, sentences] of Object.entries(surchargeText)) {
+    const text = [out[field], ...sentences].filter(Boolean).join('; ');
+    out[field] = text.length > 2000 ? text.slice(0, 1999) + '…' : text;
+  }
+  return out;
 }
 
 export function collectPushData(db, dirs) {
@@ -340,7 +314,7 @@ export function collectPushData(db, dirs) {
     } catch {}
     const hotel = cleanObject({
       ref,
-      dimo_hotel_id: hotelDimoIds.get(ref) ?? undefined,
+      dimo_hotel_id: chosenDimoHotel(db, ref) ?? hotelDimoIds.get(ref) ?? undefined,
       name: row.name.slice(0, 200),
       province_city: row.province_city?.slice(0, 200),
       address: row.address?.slice(0, 500),
@@ -356,97 +330,7 @@ export function collectPushData(db, dirs) {
     hotels.push(hotel);
   }
 
-  // Eligible promotions: kind promotion/price_update, active groups, NOT archived, NOT needs_review, NOT awaiting_image.
-  // Expired promotions ARE sent so DIMO decides SKIPPED_EXPIRED_INCOMING or REPLACED_EXPIRED.
-  const hasPromoType = hasColumn(db, 'promotions', 'promo_type');
-  const promoRows = db.prepare(`SELECT p.*, g.supplier AS group_supplier, g.name AS group_name
-    FROM promotions p JOIN groups g ON g.id=p.group_id
-    WHERE g.state='active'
-      AND p.kind IN ('promotion','price_update')
-      AND p.verification != 'needs_review'
-      AND NOT EXISTS (SELECT 1 FROM promotion_archives a WHERE a.promotion_id=p.id)
-      AND NOT EXISTS (
-        SELECT 1 FROM promotion_sources ps JOIN messages m ON m.id=ps.message_id
-        WHERE ps.promotion_id=p.id AND m.processing_status='awaiting_image'
-      )
-    ORDER BY p.id`).all();
-
-  const rateStmt = db.prepare(`SELECT room,price,original_price,currency,unit,stay_start,stay_end,conditions
-    FROM promotion_rates WHERE promotion_id=? ORDER BY id LIMIT 30`);
-  const sourceStmt = db.prepare(`SELECT ps.excerpt, m.source_key, m.sent_at, m.collected_at, g.name AS group_name, a.sha256 AS file_sha256
-    FROM promotion_sources ps
-    JOIN messages m ON m.id=ps.message_id
-    JOIN groups g ON g.id=m.group_id
-    LEFT JOIN attachments a ON a.id=ps.attachment_id
-    WHERE ps.promotion_id=?
-    ORDER BY ps.id LIMIT 12`);
-
-  const promotions = [];
   const localWarnings = [];
-  for (const row of promoRows) {
-    const propInfo = row.property_id ? propById.get(row.property_id) : null;
-    if (!propInfo) {
-      localWarnings.push({ kind: 'promotion', ref: 'zl:' + row.id + ':v' + row.version, code: 'PROPERTY_MISSING',
-        message: 'Ưu đãi #' + row.id + ' chưa gắn hồ sơ khách sạn cục bộ nên chưa gửi được.' });
-      continue;
-    }
-    const rates = rateStmt.all(row.id).map(rate => ({ ...rate, conditions: parse(rate.conditions ?? '{}') }));
-    const conditions = parse(row.conditions ?? '{}');
-    const sources = sourceStmt.all(row.id).map(src => {
-      const masked = maskForeignPhones(src.excerpt, propInfo.row.phone).trim().slice(0, 380);
-      return cleanObject({
-        excerpt: masked || src.excerpt.slice(0, 380),
-        channel: 'zalo',
-        group: src.group_name?.slice(0, 200),
-        message_key: src.source_key?.slice(0, 200),
-        at: (src.sent_at ?? src.collected_at)?.slice(0, 40),
-        file_sha256: src.file_sha256?.slice(0, 64),
-      });
-    });
-    const stay = deriveStayBounds(row, rates);
-    const lines = rates.map(rate => {
-      const lineCond = cleanObject({ ...rate.conditions });
-      const dayType = lineCond.day_type ?? undefined;
-      return {
-        room: rate.room?.slice(0, 250) ?? null,
-        price: rate.price ?? null,
-        original_price: rate.original_price ?? null,
-        currency: rate.currency ?? null,
-        unit: rate.unit?.slice(0, 100) ?? null,
-        stay_from: rate.stay_start ?? null,
-        stay_to: rate.stay_end ?? null,
-        day_type: dayType ?? null,
-        conditions: lineCond,
-      };
-    });
-    const promoConditions = {};
-    for (const key of ['cancellation', 'children', 'extra_bed', 'inclusions', 'taxes_fees',
-      'weekend_surcharge', 'holiday_surcharge', 'excluded_days', 'other', 'minimum_guests',
-      'offer_valid_from', 'offer_valid_through']) {
-      if (conditions[key] !== undefined && conditions[key] !== null) promoConditions[key] = conditions[key];
-    }
-    const promo = cleanObject({
-      ref: 'zl:' + row.id + ':v' + row.version,
-      external_id: 'zl:' + row.id,
-      version: row.version,
-      hotel_ref: propInfo.ref,
-      title: row.title?.slice(0, 200),
-      promo_type: hasPromoType ? (row.promo_type ?? undefined) : undefined,
-      supplier: (row.group_supplier ?? row.supplier)?.slice(0, 200),
-      booking_from: row.booking_start ?? undefined,
-      booking_to: row.booking_end ?? undefined,
-      stay_from: stay.stay_from,
-      stay_to: stay.stay_to,
-      discount_percent: conditions.discount_percent ?? undefined,
-      min_nights: conditions.min_nights ?? undefined,
-      status: row.status ?? 'active',
-      verification: row.verification === 'verified' ? 'verified' : 'unverified',
-      ...(lines.length ? { lines } : {}),
-      ...(Object.keys(promoConditions).length ? { conditions: promoConditions } : {}),
-      sources,
-    });
-    promotions.push(promo);
-  }
 
   // Confirmed contracts (L4b). Early-validate before sending.
   const contracts = [];
@@ -498,6 +382,12 @@ export function collectPushData(db, dirs) {
       LEFT JOIN supplier_mail m ON m.id=f.mail_id WHERE s.sheet_id=? ORDER BY s.saved_at LIMIT 20`);
     for (const row of rows) {
       const ref = rateSheetRef(row);
+      const rawLines = lineStmt.all(row.id);
+      if (hasNoRoomLines(row, rawLines)) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PACKAGE_NOT_ROOM',
+          message: 'Tệp ' + row.property + ' (' + row.file_name + ') chỉ có gói combo / phụ thu, không có giá hạng phòng nên không gửi vào bảng giá phòng DIMO.' });
+        continue;
+      }
       if (row.verification === 'needs_review') {
         localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_NEEDS_REVIEW',
           message: 'Bảng giá ' + row.property + ' (' + row.file_name + ') còn cần duyệt nên chưa gửi.' });
@@ -505,17 +395,38 @@ export function collectPushData(db, dirs) {
       }
       const propInfo = row.property_id ? propById.get(row.property_id) : null;
       if (!propInfo) continue;
+      // The API needs the original file of every rate sheet; prices typed in a Zalo message have none.
+      if (!sourceStmt.all(row.id).some(src => src.source_kind !== 'message')) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_FROM_MESSAGE',
+          message: 'Bảng giá ' + row.property + ' lấy từ chữ trong tin nhắn Zalo, không có tệp gốc: gửi DIMO qua CSV v3.' });
+        continue;
+      }
       const check = validateContractFile(dirs, { filename: row.file_name, sha256: row.file_sha256, size_bytes: row.file_bytes });
       if (!check.ok) {
         localWarnings.push({ kind: 'rate_sheet', ref, filename: row.file_name, code: check.code, message: row.file_name + ': ' + check.message });
         continue;
       }
       const phone = propInfo.row.phone;
-      const lines = lineStmt.all(row.id).map(line => {
-        const conditions = parse(line.conditions ?? '{}');
+      // Combos are not room prices and DIMO has no place for them: left out, with a warning naming them.
+      // Surcharges and add-ons are contract data: written as text into the conditions of the room rows.
+      const kinds = new Map(rawLines.map(line => [line, rateLineKind(line)]));
+      const comboLines = rawLines.filter(line => kinds.get(line).kind === 'combo');
+      if (comboLines.length) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PACKAGE_LINES_SKIPPED',
+          message: 'Bảng giá ' + row.property + ' (' + row.file_name + '): ' + comboLines.length +
+            ' dòng là gói combo nên không gửi vào bảng giá phòng DIMO (' +
+            comboLines.slice(0, 3).map(line => line.room).join(', ') + (comboLines.length > 3 ? ', …' : '') + ').' });
+      }
+      const surchargeText = {};
+      for (const line of rawLines.filter(item => kinds.get(item).kind === 'surcharge')) {
+        const field = kinds.get(line).field;
+        (surchargeText[field] ??= []).push(surchargeSentence(line, row));
+      }
+      const lines = rawLines.filter(line => kinds.get(line).kind === 'room').map(line => {
+        const conditions = withSurcharges(parse(line.conditions ?? '{}'), surchargeText);
         return cleanObject({
           room: line.room.slice(0, 250), guests: line.guests ?? undefined, occupancy: line.occupancy ?? undefined,
-          meal_plan: line.meal_plan ?? undefined, price: line.price, currency: line.currency, unit: line.unit,
+          meal_plan: line.meal_plan ?? undefined, price: line.price, currency: line.currency, unit: line.unit?.trim() || 'phòng/đêm',
           booking_from: line.booking_start ?? undefined, booking_to: line.booking_end ?? undefined,
           stay_from: line.stay_start, stay_to: line.stay_end, season: line.season ?? undefined,
           day_type: line.day_type ?? undefined, days: line.days ?? undefined,
@@ -540,6 +451,12 @@ export function collectPushData(db, dirs) {
           : { channel: 'zalo', group: src.group_name?.slice(0, 200), message_key: src.source_key?.slice(0, 200),
             at: (src.sent_at ?? src.collected_at)?.slice(0, 40), file_sha256: row.file_sha256 })),
       });
+      // API v2 needs both stay dates on every line; an open-ended table ("Từ 01/01/2027") goes to DIMO through CSV v3.
+      if (lines.some(line => line.stay_from && !line.stay_to)) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_OPEN_PERIOD',
+          message: 'Bảng giá ' + row.property + ' (' + row.file_name + ') có giá mở chưa ghi ngày kết thúc: giữ ở kho cục bộ, gửi DIMO qua CSV v3.' });
+        continue;
+      }
       const valid = rateSheetSchema.safeParse(sheet);
       if (!valid.success) {
         const issue = valid.error.issues[0];
@@ -552,12 +469,23 @@ export function collectPushData(db, dirs) {
     }
   }
 
-  return { hotels, promotions, contracts, contractFiles, rateSheets, rateSheetFiles, localWarnings };
+  // A hotel DIMO has never answered about is created there; without a rate sheet or contract its page has no price.
+  const answered = hasTable(db, 'dimo_item_results')
+    ? new Set(db.prepare("SELECT ref FROM dimo_item_results WHERE kind='hotel'").all().map(row => row.ref)) : new Set();
+  const priced = new Set([...rateSheets, ...contracts].map(item => item.hotel_ref));
+  const empty = hotels.filter(hotel => !hotel.dimo_hotel_id && !answered.has(hotel.ref) && !priced.has(hotel.ref));
+  if (empty.length) {
+    localWarnings.unshift({ kind: 'hotel', code: 'HOTEL_WITHOUT_PRICE',
+      message: empty.length + ' khách sạn mới chưa có giá hay hợp đồng gửi kèm, nên trang trên DIMO sẽ trống giá: ' +
+        empty.map(hotel => hotel.name).join(', ') + '.' });
+  }
+
+  return { hotels, contracts, contractFiles, rateSheets, rateSheetFiles, localWarnings };
 }
 
-// Split hotels, promotions and contracts into valid DIMO chunks while keeping each chunk self-contained
-// (every hotel_ref referenced by promotions/contracts in a chunk is present in that chunk's hotels list).
-export function buildPushChunks({ client_run_id, namespace, dry_run, hotels, promotions, contracts, rate_sheets = [] }) {
+// Split hotels, contracts and rate sheets into valid DIMO chunks while keeping each chunk self-contained
+// (every hotel_ref referenced by contracts or rate sheets in a chunk is present in that chunk's hotels list).
+export function buildPushChunks({ client_run_id, namespace, dry_run, hotels, contracts, rate_sheets = [] }) {
   const hotelMap = new Map(hotels.map(hotel => [hotel.ref, hotel]));
   const chunks = [];
 
@@ -573,10 +501,9 @@ export function buildPushChunks({ client_run_id, namespace, dry_run, hotels, pro
   });
   let current = createEmpty();
 
-  const fits = (candidate, addHotel, addPromo, addContract, addSheet = null) => {
+  const fits = (candidate, addHotel, addContract, addSheet = null) => {
     const needHotel = addHotel && !candidate._hotelRefs.has(addHotel.ref) ? 1 : 0;
     if (candidate.hotels.length + needHotel > MAX_HOTELS_PER_BATCH) return false;
-    if (candidate.promotions.length + (addPromo ? 1 : 0) > MAX_PROMOTIONS_PER_BATCH) return false;
     if (candidate.contracts.length + (addContract ? 1 : 0) > MAX_CONTRACTS_PER_BATCH) return false;
     if (candidate.rate_sheets.length + (addSheet ? 1 : 0) > MAX_RATE_SHEETS_PER_BATCH) return false;
     const probe = {
@@ -584,7 +511,7 @@ export function buildPushChunks({ client_run_id, namespace, dry_run, hotels, pro
       namespace: candidate.namespace,
       dry_run: candidate.dry_run,
       hotels: needHotel ? [...candidate.hotels, addHotel] : candidate.hotels,
-      promotions: addPromo ? [...candidate.promotions, addPromo] : candidate.promotions,
+      promotions: candidate.promotions,
       contracts: addContract ? [...candidate.contracts, addContract] : candidate.contracts,
       rate_sheets: addSheet ? [...candidate.rate_sheets, addSheet] : candidate.rate_sheets,
     };
@@ -592,7 +519,7 @@ export function buildPushChunks({ client_run_id, namespace, dry_run, hotels, pro
   };
 
   const flush = () => {
-    if (!current.hotels.length && !current.promotions.length && !current.contracts.length && !current.rate_sheets.length) return;
+    if (!current.hotels.length && !current.contracts.length && !current.rate_sheets.length) return;
     const { _hotelRefs, rate_sheets: sheets, ...rest } = current;
     // rate_sheets is left out when empty, so a DIMO without rate sheets still accepts the payload.
     const payload = sheets.length ? { ...rest, rate_sheets: sheets } : rest;
@@ -608,17 +535,9 @@ export function buildPushChunks({ client_run_id, namespace, dry_run, hotels, pro
 
   const sentHotels = new Set();
 
-  for (const promo of promotions) {
-    const hotel = hotelMap.get(promo.hotel_ref);
-    if (!fits(current, hotel, promo, null)) flush();
-    includeHotel(hotel);
-    if (hotel) sentHotels.add(hotel.ref);
-    current.promotions.push(promo);
-  }
-
   for (const contract of contracts) {
     const hotel = hotelMap.get(contract.hotel_ref);
-    if (!fits(current, hotel, null, contract)) flush();
+    if (!fits(current, hotel, contract)) flush();
     includeHotel(hotel);
     if (hotel) sentHotels.add(hotel.ref);
     current.contracts.push(contract);
@@ -626,7 +545,7 @@ export function buildPushChunks({ client_run_id, namespace, dry_run, hotels, pro
 
   for (const sheet of rate_sheets) {
     const hotel = hotelMap.get(sheet.hotel_ref);
-    if (!fits(current, hotel, null, null, sheet)) flush();
+    if (!fits(current, hotel, null, sheet)) flush();
     includeHotel(hotel);
     if (hotel) sentHotels.add(hotel.ref);
     current.rate_sheets.push(sheet);
@@ -634,7 +553,7 @@ export function buildPushChunks({ client_run_id, namespace, dry_run, hotels, pro
 
   for (const hotel of hotels) {
     if (sentHotels.has(hotel.ref)) continue;
-    if (!fits(current, hotel, null, null)) flush();
+    if (!fits(current, hotel, null)) flush();
     includeHotel(hotel);
     sentHotels.add(hotel.ref);
   }
@@ -723,7 +642,98 @@ export function replacePendingCache(db, pendingItems) {
       insert.run(item.pending_id, item.kind ?? 'hotel', item.ref ?? '', item.hotel_ref ?? null,
         item.reason ?? '', json(item), item.updated_at ?? time);
     }
+    logPendingItems(db, pendingItems, time);
   });
+}
+
+// ---- Log of what DIMO asked the operator to confirm (DIMO, 15/12/2026) ----
+// Every pending item DIMO returns is kept with when it was first and last seen and when it left the list, so the
+// weekly report can show where a confirmation is asked twice. Entries gone for more than 30 days are dropped.
+const PENDING_LOG = 'dimo_pending_log';
+const PENDING_LOG_KEEP_MS = 30 * 24 * 3600 * 1000;
+
+function logPendingItems(db, items, time) {
+  const log = setting(db, PENDING_LOG, {}) ?? {};
+  const open = new Set();
+  for (const item of items) {
+    if (!item?.pending_id) continue;
+    open.add(item.pending_id);
+    const before = log[item.pending_id];
+    log[item.pending_id] = {
+      kind: item.kind ?? 'hotel', ref: item.ref ?? '', hotel_ref: item.hotel_ref ?? before?.hotel_ref ?? null,
+      reason: item.reason ?? before?.reason ?? null,
+      message: typeof item.message === 'string' ? item.message.slice(0, 500) : before?.message ?? null,
+      dimo_hotel_id: item.hotel?.hotel_id != null ? String(item.hotel.hotel_id) : before?.dimo_hotel_id ?? null,
+      dimo_hotel_name: typeof item.hotel?.name === 'string' ? item.hotel.name : before?.dimo_hotel_name ?? null,
+      dimo_updated_at: item.updated_at ?? before?.dimo_updated_at ?? null,
+      first_seen: before?.first_seen ?? time, last_seen: time, gone_at: null,
+    };
+  }
+  const cutoff = Date.parse(time) - PENDING_LOG_KEEP_MS;
+  for (const [id, entry] of Object.entries(log)) {
+    if (open.has(id)) continue;
+    if (!entry.gone_at) entry.gone_at = time;
+    else if (Date.parse(entry.gone_at) < cutoff) delete log[id];
+  }
+  setSetting(db, PENDING_LOG, log);
+}
+
+function localHotelName(db, entry) {
+  const byKey = ref => (typeof ref === 'string' && ref.startsWith('prop:') && hasTable(db, 'properties')
+    ? db.prepare('SELECT name FROM properties WHERE property_key=?').get(ref.slice(5))?.name : null) ?? null;
+  if (entry.kind === 'rate_sheet' && hasTable(db, 'rate_sheets')) {
+    const key = /^zr:([^:]+)/u.exec(entry.ref)?.[1];
+    const row = key ? db.prepare(`SELECT p.name FROM rate_sheets r JOIN properties p ON p.id=r.property_id
+      WHERE substr(r.sheet_key,1,24)=? ORDER BY r.version DESC LIMIT 1`).get(key) : null;
+    if (row?.name) return row.name;
+  }
+  return byKey(entry.ref) ?? byKey(entry.hotel_ref);
+}
+
+// What the tool already holds for the item: a decision the operator made here that DIMO asks about again.
+function toolView(db, entry) {
+  const hotelLink = ref => (typeof ref === 'string' && hasTable(db, 'dimo_item_results')
+    ? db.prepare("SELECT result,dimo_id FROM dimo_item_results WHERE kind='hotel' AND ref=?").get(ref) : null) ?? null;
+  if (entry.kind === 'rate_sheet') {
+    const key = /^zr:([^:]+):v(\d+)/u.exec(entry.ref);
+    const sheet = key && hasTable(db, 'rate_sheets')
+      ? db.prepare('SELECT verification FROM rate_sheets WHERE substr(sheet_key,1,24)=? AND version=?').get(key[1], Number(key[2])) : null;
+    const verified = sheet?.verification === 'verified';
+    const hotel = entry.hotel_ref ? chosenDimoHotel(db, entry.hotel_ref) : null;
+    return {
+      decided_in_tool: verified,
+      note: (verified ? 'Bảng giá đã được xác nhận trong tool.' : 'Bảng giá chưa được xác nhận trong tool.')
+        + (entry.reason === 'WAIT_FOR_HOTEL' ? (hotel ? ` Khách sạn đã được chọn trong tool (mã ${hotel}).` : ' Khách sạn chưa được chọn trong tool.') : ''),
+    };
+  }
+  if (entry.kind === 'hotel') {
+    const chosen = chosenDimoHotel(db, entry.ref);
+    if (chosen) return { decided_in_tool: true, note: `Người vận hành đã chọn mã ${chosen} trong tool.` };
+    return { decided_in_tool: false, note: 'Tool chưa có quyết định cho khách sạn này.' };
+  }
+  if (entry.kind === 'contract') {
+    const link = hotelLink(entry.hotel_ref);
+    if (link?.result === 'LINKED' && link.dimo_id && link.dimo_id === entry.dimo_hotel_id) {
+      return entry.reason === 'CONTRACT_ACTIVE_EXISTS'
+        ? { decided_in_tool: false, note: `Khách sạn đã gắn mã ${link.dimo_id} trong tool; tool không quyết thay hay giữ hợp đồng cũ.` }
+        : { decided_in_tool: true, note: `Khách sạn của hợp đồng đã được gắn mã ${link.dimo_id} trong tool.` };
+    }
+    return { decided_in_tool: false, note: 'Tool chưa gắn hợp đồng này với đúng mã khách sạn DIMO hỏi.' };
+  }
+  return { decided_in_tool: false, note: 'Tool không lưu quyết định cho loại mục này.' };
+}
+
+// The pending items DIMO returned in the last `days` days, newest first, with the hotel name and the tool's view.
+export function dimoPendingLog(db, { days = 7, at = now() } = {}) {
+  const since = Date.parse(at) - days * 24 * 3600 * 1000;
+  return Object.entries(setting(db, PENDING_LOG, {}) ?? {})
+    .filter(([, entry]) => Date.parse(entry.last_seen) >= since)
+    .map(([pending_id, entry]) => ({
+      pending_id, kind: entry.kind, reason: entry.reason, message: entry.message, ref: entry.ref,
+      hotel: localHotelName(db, entry) ?? entry.dimo_hotel_name ?? null, dimo_hotel_id: entry.dimo_hotel_id,
+      first_seen: entry.first_seen, last_seen: entry.last_seen, gone_at: entry.gone_at, ...toolView(db, entry),
+    }))
+    .sort((a, b) => b.first_seen.localeCompare(a.first_seen) || a.kind.localeCompare(b.kind));
 }
 
 function updateCachedPendingItem(db, pending) {
@@ -759,6 +769,8 @@ function recordRun(db, { run_id, client_run_id, dry_run, started_at, finished_at
 
 export async function pushToDimo(db, dirs, secretStore, {
   dryRun = false,
+  // Hotel refs sent without their contracts and rate sheets, which wait until DIMO has linked the hotel.
+  hotelsOnly = [],
   clientFactory = createDimoClient,
   onProgress = null,
   signal = undefined,
@@ -768,12 +780,33 @@ export async function pushToDimo(db, dirs, secretStore, {
   const clientRunId = randomUUID();
   const startedAt = now();
   const collected = collectPushData(db, dirs);
+  // A hotel whose name is close to one DIMO already lists is kept back, with its prices and contracts, until the
+  // operator says which it is. DIMO would otherwise create it a second time.
+  const held = await holdSimilarHotels(db, collected.hotels, async () => (await fetchAllHotels(client, {}, { signal })).items);
+  if (held.size) {
+    collected.hotels = collected.hotels.filter(hotel => !held.has(hotel.ref));
+    collected.contracts = collected.contracts.filter(item => !held.has(item.hotel_ref));
+    collected.rateSheets = collected.rateSheets.filter(item => !held.has(item.hotel_ref));
+  }
+  if (hotelsOnly.length) {
+    const only = new Set(hotelsOnly);
+    collected.contracts = collected.contracts.filter(item => !only.has(item.hotel_ref));
+    collected.rateSheets = collected.rateSheets.filter(item => !only.has(item.hotel_ref));
+  }
+  // A hotel matched to a DIMO id by the operator goes with the name and province DIMO lists for that id.
+  for (const hotel of collected.hotels) {
+    const chosen = chosenDimoHotel(db, hotel.ref);
+    const listing = chosen ? dimoHotelListing(db, chosen) : null;
+    if (!listing) continue;
+    hotel.dimo_hotel_id = chosen;
+    hotel.name = listing.name.slice(0, 200);
+    if (listing.province_city) hotel.province_city = listing.province_city.slice(0, 200);
+  }
   const chunks = buildPushChunks({
     client_run_id: clientRunId,
     namespace,
     dry_run: dryRun,
     hotels: collected.hotels,
-    promotions: collected.promotions,
     contracts: collected.contracts,
     rate_sheets: collected.rateSheets,
   });
@@ -868,7 +901,7 @@ export async function pushToDimo(db, dirs, secretStore, {
       } catch {}
     }
 
-    // Pull review statuses for pushed promotions.
+    // Pull review statuses of the structured promotions DIMO received before they were switched off.
     try { await refreshDimoPromotions(db, secretStore, { clientFactory, signal }); } catch {}
 
     finishedAt = now();
@@ -891,6 +924,7 @@ export async function pushToDimo(db, dirs, secretStore, {
     pending: latestPending ?? readCachedPending(db),
     uploads,
     localWarnings: collected.localWarnings,
+    held: dimoHotelHolds(db),
     batches: chunks.length,
   };
 }
@@ -979,11 +1013,63 @@ export async function searchDimoHotels(db, secretStore, { search = '', province 
   return client.searchHotels({ search, province, page, per_page }, { signal });
 }
 
+// Hotels whose prices DIMO labels as missing next year or running out, minus those with new prices awaiting approval.
+export async function listDimoHotelsNeedingPrices(db, secretStore, { province = '' } = {}, {
+  clientFactory = createDimoClient,
+  signal = undefined,
+} = {}) {
+  const client = await dimoClient(db, secretStore, { clientFactory });
+  return listHotelsNeedingNewPrices(client, { db, province, signal });
+}
+
+// A new link may only point at a hotel DIMO lists in GET /hotels right now. DIMO hides duplicates there, but an old
+// suggestion or a typed id can still name one. `hotels` is [{ id, name }]; nothing is sent when one is not listed.
+async function requireListedHotels(db, client, hotels, { signal = undefined } = {}) {
+  const wanted = new Map(hotels.filter(hotel => hotel.id).map(hotel => [String(hotel.id), hotel.name ?? null]));
+  if (!wanted.size) return;
+  const items = (await fetchAllHotels(client, {}, { signal })).items;
+  const listed = new Set(items.map(item => String(item?.hotel_id ?? item?.id)));
+  rememberDimoNames(db, items);
+  const missing = [...wanted].filter(([id]) => !listed.has(id));
+  if (!missing.length) return;
+  const names = missing.map(([, name]) => name).filter(Boolean).slice(0, 3).map(name => '"' + name + '"').join(', ');
+  throw new DimoApiError('DIMO_HOTEL_NOT_LISTED', {
+    status: 409,
+    dimoMessage: 'Khách sạn ' + (names ? names + ' ' : 'đã chọn ') + 'không có trong danh sách khách sạn của DIMO (có thể đã ẩn vì trùng). ' +
+      'Chưa gửi gì lên DIMO. Hãy tìm và chọn khách sạn khác.',
+  });
+}
+
+// The DIMO hotels these decisions would link to: the one picked by hand, or the one DIMO suggested.
+async function hotelsToLink(db, client, decisions, { signal = undefined } = {}) {
+  const linking = decisions.filter(item => ['SELECT_HOTEL', 'LINK', 'LINK_ALSO', 'OVERWRITE'].includes(item.action));
+  if (!linking.length) return [];
+  let pending = readCachedPending(db);
+  if (linking.some(item => !pending.some(entry => entry.pending_id === item.pending_id))) {
+    pending = (await client.getPending({ signal }))?.items ?? [];
+  }
+  return linking.flatMap(item => {
+    const entry = pending.find(row => row.pending_id === item.pending_id);
+    if (item.dimo_hotel_id) {
+      const known = [entry?.dimo, ...(entry?.candidates ?? [])].find(hotel => String(hotel?.hotel_id) === String(item.dimo_hotel_id));
+      return [{ id: item.dimo_hotel_id, name: known?.name }];
+    }
+    return entry?.kind === 'hotel' && entry.dimo?.hotel_id ? [{ id: entry.dimo.hotel_id, name: entry.dimo.name }] : [];
+  });
+}
+
+// CSV v3: ids typed by hand for hotels that are not linked yet. Without typed ids DIMO is not called.
+export async function checkTypedDimoHotels(db, secretStore, targetOverrides, { clientFactory = createDimoClient, signal = undefined } = {}) {
+  const hotels = Object.values(targetOverrides ?? {}).filter(item => item?.targetHotelId).map(item => ({ id: item.targetHotelId, name: item.expectedName }));
+  if (hotels.length) await requireListedHotels(db, await dimoClient(db, secretStore, { clientFactory }), hotels, { signal });
+}
+
 export async function decideDimoPending(db, dirs, secretStore, pendingId, payload, {
   clientFactory = createDimoClient,
   signal = undefined,
 } = {}) {
   const client = await dimoClient(db, secretStore, { clientFactory });
+  await requireListedHotels(db, client, await hotelsToLink(db, client, [{ ...payload, pending_id: pendingId }], { signal }), { signal });
   try {
     const response = await client.decidePending(pendingId, payload, { signal });
     const results = Array.isArray(response?.results) ? response.results : [];
@@ -1035,6 +1121,7 @@ export async function decideDimoPendingBatch(db, dirs, secretStore, decisions, {
 } = {}) {
   if (!Array.isArray(decisions) || !decisions.length || decisions.length > 100) throw new Error('INVALID_ARGUMENTS');
   const client = await dimoClient(db, secretStore, { clientFactory });
+  await requireListedHotels(db, client, await hotelsToLink(db, client, decisions, { signal }), { signal });
   const response = await client.decidePendingBatch(decisions, { signal });
   const items = Array.isArray(response?.items) ? response.items : [];
   for (const entry of items) {

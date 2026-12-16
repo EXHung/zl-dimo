@@ -99,9 +99,19 @@ export function savePropertyLocation(db, input, { engine = null } = {}) {
         }
         if (property.province_city && !contains(value.evidence.official_address, property.province_city)) issues.push('province_mismatch');
         if (property.address && !sameAddress(property.address, value.evidence.official_address)) issues.push('profile_address_mismatch');
-        // Other places with the hotel's name in the same area: the model has to tell them apart before a link is kept.
+        // Other places with the hotel's name in the same area: when the partner's contract/profile already pins
+        // the exact address (agreeing with both the official site and Maps), another branch at a different address
+        // is already ruled out and does not block matching.
+        const disambiguatedByProfile = Boolean(
+          property.address &&
+          sameAddress(property.address, value.evidence.official_address) &&
+          value.evidence.maps_address &&
+          sameAddress(property.address, value.evidence.maps_address),
+        );
         const branches = value.candidates.filter(item => contains(item.name, property.name) &&
-          (!item.url || item.url !== value.google_maps_url) && (!item.address || !sameAddress(item.address, value.evidence.maps_address ?? '')));
+          (!item.url || item.url !== value.google_maps_url) &&
+          (!item.address || !sameAddress(item.address, value.evidence.maps_address ?? '')) &&
+          !(disambiguatedByProfile && item.address && !sameAddress(item.address, property.address)));
         if (branches.length) issues.push('maps_other_branches');
       }
     }

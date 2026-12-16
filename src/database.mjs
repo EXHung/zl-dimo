@@ -483,6 +483,36 @@ const migrations = [
   );
   CREATE INDEX offer_post_parts_message ON offer_post_parts(message_id);
   `,
+  // 13: a rate sheet can come from the text of a Zalo message, not only from a file. SQLite cannot change a CHECK, so
+  // the table is rebuilt; nothing references it.
+  `
+  CREATE TABLE rate_sheet_sources_13 (
+    sheet_id INTEGER NOT NULL REFERENCES rate_sheets(id) ON DELETE CASCADE,
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('attachment','mail_file','message')),
+    group_id TEXT,
+    message_id INTEGER REFERENCES messages(id),
+    attachment_id INTEGER REFERENCES attachments(id),
+    mail_file_id INTEGER REFERENCES supplier_mail_files(id),
+    saved_at TEXT NOT NULL,
+    CHECK((source_kind='attachment' AND attachment_id IS NOT NULL AND mail_file_id IS NULL) OR
+          (source_kind='mail_file' AND mail_file_id IS NOT NULL AND attachment_id IS NULL) OR
+          (source_kind='message' AND message_id IS NOT NULL AND attachment_id IS NULL AND mail_file_id IS NULL))
+  );
+  INSERT INTO rate_sheet_sources_13(sheet_id,source_kind,group_id,message_id,attachment_id,mail_file_id,saved_at)
+    SELECT sheet_id,source_kind,group_id,message_id,attachment_id,mail_file_id,saved_at FROM rate_sheet_sources;
+  DROP TABLE rate_sheet_sources;
+  ALTER TABLE rate_sheet_sources_13 RENAME TO rate_sheet_sources;
+  CREATE UNIQUE INDEX rate_sheet_sources_attachment ON rate_sheet_sources(sheet_id, attachment_id) WHERE attachment_id IS NOT NULL;
+  CREATE UNIQUE INDEX rate_sheet_sources_mail_file ON rate_sheet_sources(sheet_id, mail_file_id) WHERE mail_file_id IS NOT NULL;
+  CREATE UNIQUE INDEX rate_sheet_sources_message ON rate_sheet_sources(sheet_id, message_id) WHERE source_kind='message';
+  `,
+  // 14: where a photo's bytes came from: Zalo's viewer ("Lưu về máy", full size) or the chat preview, and why the
+  // preview was kept. Not part of the message snapshot, so older messages keep their content hash.
+  db => {
+    const columns = new Set(db.prepare('PRAGMA table_info(attachments)').all().map(column => column.name));
+    if (!columns.has('image_source')) db.exec('ALTER TABLE attachments ADD COLUMN image_source TEXT');
+    if (!columns.has('image_note')) db.exec('ALTER TABLE attachments ADD COLUMN image_note TEXT');
+  },
 ];
 
 export function openStore(dirs) {
@@ -494,7 +524,8 @@ export function openStore(dirs) {
       const version = db.prepare('PRAGMA user_version').get().user_version;
       if (version > migrations.length) throw new Error('DATABASE_VERSION_TOO_NEW');
       for (let index = version; index < migrations.length; index++) {
-        db.exec(migrations[index]);
+        if (typeof migrations[index] === 'function') migrations[index](db);
+        else db.exec(migrations[index]);
         db.exec('PRAGMA user_version=' + (index + 1));
       }
       backfillLegacyProperties(db);
@@ -638,8 +669,13 @@ function attachmentRecord(dirs, item, slot) {
     bytes: stored ? item.bytes.length : null, sha256: stored ? saveBlob(dirs, item.bytes) : null,
     // "stored" always means the bytes are in the blob store; a cached description without bytes is resolved below.
     download_status: stored ? 'stored' : item.downloadStatus === 'stored' ? 'unavailable' : (item.downloadStatus ?? 'unavailable'),
+    image_source: stored && item.kind === 'image' ? item.imageSource ?? null : null,
+    image_note: stored && item.kind === 'image' ? item.imageNote ?? null : null,
   };
 }
+
+// The snapshot (and so the content hash) of a message leaves out where a photo came from.
+const snapshotFile = ({ image_source: _source, image_note: _note, ...item }) => item;
 
 function storeEvent(db, dirs, groupId, event, collectedAt) {
   if (event.groupId !== groupId || event.source !== (dirs.mode === 'mock' ? 'mock' : 'zalo-web')) {
@@ -655,7 +691,7 @@ function storeEvent(db, dirs, groupId, event, collectedAt) {
   const sameAttachments = previous && previousMetadata.attachment_version === event.metadata?.attachment_version;
   const attachments = sameAttachments ? observedAttachments.map(item => {
     if (item.download_status === 'stored' || event.recalled) return item;
-    const old = db.prepare(`SELECT kind,name,mime,bytes,sha256,download_status FROM attachments
+    const old = db.prepare(`SELECT kind,name,mime,bytes,sha256,download_status,image_source,image_note FROM attachments
       WHERE message_id=? AND revision=? AND slot=?`).get(previous.id, previous.revision, item.slot);
     if (old?.download_status === 'stored' && old.sha256 && old.kind === item.kind && old.name === item.name) {
       return { slot: item.slot, ...old };
@@ -668,7 +704,7 @@ function storeEvent(db, dirs, groupId, event, collectedAt) {
     recalled: event.recalled ?? null, metadata: {
       ...(previousMetadata.historical_evidence ? { historical_evidence: true } : {}),
       ...event.metadata,
-    }, attachments,
+    }, attachments: attachments.map(snapshotFile),
   };
   const snapshot = json(value);
   const hash = sha256(snapshot);
@@ -693,10 +729,11 @@ function storeEvent(db, dirs, groupId, event, collectedAt) {
       .run(...bindings, groupId, event.source, event.accountId, event.sourceId ?? null, sourceKey, collectedAt).lastInsertRowid);
   }
   db.prepare('INSERT INTO message_versions VALUES (?,?,?)').run(id, revision, snapshot);
-  const insert = db.prepare(`INSERT INTO attachments(message_id,revision,slot,kind,name,mime,bytes,sha256,download_status)
-    VALUES (?,?,?,?,?,?,?,?,?)`);
+  const insert = db.prepare(`INSERT INTO attachments(message_id,revision,slot,kind,name,mime,bytes,sha256,download_status,image_source,image_note)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
   for (const item of attachments) {
-    insert.run(id, revision, item.slot, item.kind, item.name, item.mime, item.bytes, item.sha256, item.download_status);
+    insert.run(id, revision, item.slot, item.kind, item.name, item.mime, item.bytes, item.sha256, item.download_status,
+      item.image_source ?? null, item.image_note ?? null);
   }
   return 1;
 }
@@ -805,6 +842,54 @@ export function attachmentsFor(db, id, revision) {
 // Full transcribed text of one attachment (OCR or file text); evidence is checked against all of it.
 export function attachmentText(db, id) {
   return db.prepare('SELECT ocr_text FROM attachments WHERE id=?').get(id)?.ocr_text ?? null;
+}
+
+// Puts the full-size copy of a stored photo in place of its preview (call inside a transaction): the given row and the
+// same photo in the message's latest revision, whose snapshot and content hash follow, so the next scan, which reads
+// the file back from that row, sees no new revision. Returns the latest revision's row id.
+export function replaceStoredImage(db, dirs, attachmentId, bytes, mime) {
+  const row = db.prepare("SELECT * FROM attachments WHERE id=? AND kind='image' AND download_status='stored'").get(attachmentId);
+  if (!row) throw new Error('ATTACHMENT_NOT_AVAILABLE');
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxAttachment) throw new Error('ATTACHMENT_TOO_LARGE');
+  const hash = saveBlob(dirs, bytes);
+  const update = db.prepare("UPDATE attachments SET sha256=?,bytes=?,mime=?,image_source='viewer',image_note=NULL WHERE id=?");
+  update.run(hash, bytes.length, mime, row.id);
+  const message = db.prepare('SELECT revision FROM messages WHERE id=?').get(row.message_id);
+  const latest = message && db.prepare("SELECT id FROM attachments WHERE message_id=? AND revision=? AND slot=? AND kind='image' AND download_status='stored'")
+    .get(row.message_id, message.revision, row.slot);
+  if (latest) {
+    update.run(hash, bytes.length, mime, latest.id);
+    const version = db.prepare('SELECT snapshot FROM message_versions WHERE message_id=? AND revision=?').get(row.message_id, message.revision);
+    if (version) {
+      const value = parse(version.snapshot);
+      value.attachments = (value.attachments ?? []).map(item => item.slot === row.slot ? { ...item, mime, bytes: bytes.length, sha256: hash } : item);
+      const snapshot = json(value);
+      db.prepare('UPDATE message_versions SET snapshot=? WHERE message_id=? AND revision=?').run(snapshot, row.message_id, message.revision);
+      db.prepare('UPDATE messages SET content_hash=? WHERE id=?').run(sha256(snapshot), row.message_id);
+    }
+  }
+  return { id: latest?.id ?? row.id, sha256: hash, bytes: bytes.length, previous_sha256: row.sha256 };
+}
+
+// A photo whose latest revision holds a preview while an earlier revision of the same message kept the full-size copy
+// (an older collector read it again): puts that copy back in the latest revision. Returns how many were restored.
+export function restoreFullSizeImages(db, dirs) {
+  const rows = db.prepare(`SELECT a.id,a.message_id,a.slot FROM attachments a JOIN messages m ON m.id=a.message_id AND a.revision=m.revision
+    WHERE a.kind='image' AND a.download_status='stored' AND COALESCE(a.image_source,'')<>'viewer'
+      AND EXISTS (SELECT 1 FROM attachments b WHERE b.message_id=a.message_id AND b.slot=a.slot AND b.kind='image'
+        AND b.download_status='stored' AND b.image_source='viewer')`).all();
+  const best = db.prepare(`SELECT id,mime FROM attachments WHERE message_id=? AND slot=? AND kind='image' AND download_status='stored'
+    AND image_source='viewer' ORDER BY bytes DESC LIMIT 1`);
+  let restored = 0;
+  for (const row of rows) {
+    const copy = best.get(row.message_id, row.slot);
+    try {
+      const bytes = loadAttachment(db, dirs, copy.id).bytes;
+      transaction(db, () => replaceStoredImage(db, dirs, row.id, bytes, copy.mime));
+      restored++;
+    } catch {}
+  }
+  return restored;
 }
 
 export function loadAttachment(db, dirs, id) {

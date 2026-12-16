@@ -9,7 +9,7 @@ import { ensureProperty, hasColumn, hasPropertiesTable } from './properties.mjs'
 export const idSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 // Engines that can look at an original image. Gemini runs over agy, which only hands images to the model as files,
 // so it works from message text and OCR and leaves image-dependent messages for a vision engine.
-export const visionEngines = new Set(['codex']);
+export const visionEngines = new Set(['codex', 'claude']);
 export const canSeeImages = engine => visionEngines.has(engine ?? 'codex');
 export const analysisQueue = z.enum(['pending', 'image']);
 export const dateSchema = z.iso.date();
@@ -162,7 +162,12 @@ export function mentionsDate(text, day) {
   const [, month, date] = day.split('-').map(Number);
   const folded = String(text).normalize('NFC').toLowerCase();
   return folded.includes(day) || new RegExp('(^|[^0-9])0?' + date + '\\s*[/.-]\\s*0?' + month + '(?![0-9])', 'u').test(folded) ||
-    new RegExp('(^|[^0-9])0?' + date + '\\s*tháng\\s*0?' + month + '(?![0-9])', 'u').test(folded);
+    new RegExp('(^|[^0-9])0?' + date + '\\s*tháng\\s*0?' + month + '(?![0-9])', 'u').test(folded) ||
+    // A range that writes its month once, as in "6-10.2.2027" or "28 – 30/4", names its first day too.
+    new RegExp('(^|[^0-9./])0?' + date + '\\s*[-–]\\s*[0-9]{1,2}\\s*[/.]\\s*0?' + month + '(?![0-9])', 'u').test(folded) ||
+    // "Tháng 12.2026" is the whole month: its first and last day are in the text.
+    ((date === 1 || date === new Date(Date.UTC(Number(day.slice(0, 4)), month, 0)).getUTCDate()) &&
+      new RegExp('tháng\\s*0?' + month + '\\s*(?:[/.-]|năm)\\s*' + day.slice(0, 4) + '(?![0-9])', 'u').test(folded));
 }
 
 function validateSubmission(db, input) {

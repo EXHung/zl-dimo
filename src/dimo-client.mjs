@@ -148,8 +148,12 @@ export function createDimoClient({
   return {
     baseUrl: root,
     getMe: options => request('GET', '/me', options),
-    searchHotels: ({ search = '', province = '', page = 1, per_page = 20 } = {}, options) =>
-      request('GET', '/hotels', { ...options, query: { search, province, page, per_page } }),
+    // price_status: comma-separated DIMO statuses; next_year_ready: true/false. Both are optional additive filters.
+    searchHotels: ({ search = '', province = '', page = 1, per_page = 20, price_status = null, next_year_ready = null } = {}, options) =>
+      request('GET', '/hotels', { ...options, query: {
+        search, province, page, per_page, price_status,
+        next_year_ready: typeof next_year_ready === 'boolean' ? String(next_year_ready) : null,
+      } }),
     pushSync: (payload, options) => {
       const size = Buffer.byteLength(JSON.stringify(payload), 'utf8');
       if (size > MAX_PUSH_PAYLOAD_BYTES) {
@@ -166,6 +170,8 @@ export function createDimoClient({
       request('POST', '/sync/pending/' + encodeURIComponent(pendingId) + '/decision', { ...options, body: payload }),
     decidePendingBatch: (decisions, options) =>
       request('POST', '/sync/pending/decisions', { ...options, body: { decisions } }),
+    // Contract CSV v3 (contract 3.16): { filename, csv, verification: 'verified'|'unverified', dry_run }.
+    pushContractV3: (payload, options) => request('POST', '/sync/contracts-v3', { ...options, body: payload }),
     uploadContract: (uploadId, bytes, options) =>
       request('PUT', '/sync/contracts/' + encodeURIComponent(uploadId), { ...options, body: bytes, binary: true }),
     listPromotions: ({ updated_since = null, namespace = null } = {}, options) =>

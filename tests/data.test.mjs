@@ -176,7 +176,13 @@ test('staged batch survives restart, persists auditable price changes, and respe
     assert.equal(queryPromotions(db)[0].status, 'active');
     const report = buildReport(db, { from: localDate() });
     assert.equal(report.counts.price_changes, 1);
-    assert.match(renderReport(report, 'md'), /Khuyến mãi mẫu/);
+    const md = renderReport(report, 'md');
+    assert.match(md, /Khuyến mãi mẫu/);
+    // The report is read by staff: dates as dd/mm/yyyy, money as "950.000 ₫", states in words, no ids or codes.
+    assert.match(md, /950\.000 ₫/u);
+    assert.match(md, /\d{2}\/\d{2}\/\d{4}/u);
+    assert.doesNotMatch(md, /\d{4}-\d{2}-\d{2}|Asia\/Ho_Chi_Minh|ID \/ phiên bản|VND/u);
+    assert.doesNotMatch(md.replaceAll('\_', '_'), /(?:active|verified|unverified|needs_review|stop_sell|sold_out|cancelled|expired|unknown|null|undefined|true|false)/u);
     assert.match(renderReport(report, 'csv'), /950000/);
     assert.equal(JSON.parse(renderReport(report, 'json')).counts.processed, 3);
   } finally { db.close(); }

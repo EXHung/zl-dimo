@@ -10,7 +10,10 @@ import { createHash } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { loadAttachment, setSetting, setting, transaction } from './database.mjs';
+import { loadAttachment, replaceStoredImage, setSetting, setting, transaction } from './database.mjs';
+import { dimoHotelHold } from './hotel-names.mjs';
+import { offerPlaces, postOnHiddenHotel } from './offer-places.mjs';
+import { sniffImage } from './photo-images.mjs';
 import { hasTable, propertyRef } from './properties.mjs';
 import { fold, json, localDate, now, parse, privateDirectory } from './runtime.mjs';
 
@@ -424,13 +427,32 @@ const heicTypes = new Set(['image/heic', 'image/heif']);
 
 const oneLine = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
 
+const offerExpiresOn = post => post.booking_to ?? localDate(new Date(Date.parse(post.sent_at) + OFFER_EXPIRE_DAYS * 86_400_000));
+
+// A 422 that names the places field: DIMO does not accept the labels, so the run stops and the answer is shown word for word.
+const placesRefused = error => error.status === 422 &&
+  /place/iu.test([error.code, error.dimoMessage, JSON.stringify(error.detail ?? null)].join(' '));
+const placesAnswer = error => ({ status: error.status, code: error.code ?? null, message: error.dimoMessage ?? null, detail: error.detail ?? null });
+
+// Which version of each post DIMO already has with its places: {post id: {version, places}}.
+const PLACES_SENT = 'offer_places_sent';
+function markPlacesSent(db, postId, version, places) {
+  const sent = setting(db, PLACES_SENT, {}) ?? {};
+  sent[postId] = { version, places };
+  setSetting(db, PLACES_SENT, sent);
+}
+
 function payloadFor(db, post, parts, mediaIds) {
   const settings = offerPublishSetting(db, post.group_id);
   const keys = parse(post.selection).message_ids.map(messageId => db.prepare('SELECT source_key FROM messages WHERE id=?').get(messageId)?.source_key)
     .filter(Boolean).map(key => key.slice(0, 200));
   const hotelRefs = parse(post.hotel_hints ?? '[]').filter(hint => hint.property_id).map(hint =>
-    db.prepare('SELECT property_key FROM properties WHERE id=?').get(hint.property_id)?.property_key).filter(Boolean).map(propertyRef);
-  const expiresOn = post.booking_to ?? localDate(new Date(Date.parse(post.sent_at) + OFFER_EXPIRE_DAYS * 86_400_000));
+    db.prepare('SELECT property_key FROM properties WHERE id=?').get(hint.property_id)?.property_key).filter(Boolean).map(propertyRef)
+    .filter(ref => !dimoHotelHold(db, ref));
+  // Where the offer is (0–5 names) and the hotels a place lookup tied to it; a lookup ref is only one DIMO still lists.
+  const placed = offerPlaces(db, post);
+  hotelRefs.push(...placed.hotel_refs.filter(ref => !dimoHotelHold(db, ref)));
+  const expiresOn = offerExpiresOn(post);
   return {
     version: post.version,
     content_sha256: post.content_sha256,
@@ -448,6 +470,7 @@ function payloadFor(db, post, parts, mediaIds) {
     })),
     missing_parts: post.missing_parts,
     hotel_refs: [...new Set(hotelRefs)],
+    places: placed.places,
     booking_to: post.booking_to ?? null,
     stay_to: post.stay_to ?? null,
     expires_on: expiresOn,
@@ -555,7 +578,9 @@ export async function publishOfferPosts(db, dirs, { client, time = now(), signal
         post.missing_parts = parts.filter(item => item.kind !== 'text' && item.status !== 'ok').length;
         db.prepare('UPDATE offer_posts SET missing_parts=? WHERE id=?').run(post.missing_parts, post.id);
       }
-      const answer = await client.putOfferPost(externalId(post), payloadFor(db, post, parts, mediaIds), { signal });
+      const payload = payloadFor(db, post, parts, mediaIds);
+      const answer = await client.putOfferPost(externalId(post), payload, { signal });
+      markPlacesSent(db, post.id, post.version, payload.places);
       saveResult(db, post.id, { state: 'published', published_version: post.version, dimo_post_id: answer?.post_id ?? post.dimo_post_id,
         dimo_state: answer?.state ?? 'VISIBLE', published_at: post.published_at ?? time, error_code: null,
         message: answer?.result === 'MERGED_SOURCE' ? 'DIMO gộp vào bài cùng nội dung đã có.' : null }, time);
@@ -575,6 +600,14 @@ export async function publishOfferPosts(db, dirs, { client, time = now(), signal
           publish_after: null, error_code: null }, time);
         continue;
       }
+      if (placesRefused(error)) {
+        // Not this post's fault: it stays ready and nothing more is sent until the places are fixed.
+        saveResult(db, post.id, { error_code: code, message: error.dimoMessage ?? null }, time);
+        outcome.failed.push({ id: post.id, code });
+        outcome.places_error = { id: post.id, external_id: externalId(post), ...placesAnswer(error) };
+        outcome.stopped = 'PLACES_REFUSED';
+        continue;
+      }
       if (code === 'MEDIA_NOT_FOUND') db.prepare('UPDATE offer_post_parts SET dimo_media_id=NULL WHERE post_id=?').run(post.id);
       outcome.failed.push({ id: post.id, code });
       if (stopRun.has(code) || !error.status || error.status >= 500 || code === 'MEDIA_NOT_FOUND') {
@@ -585,6 +618,210 @@ export async function publishOfferPosts(db, dirs, { client, time = now(), signal
         saveResult(db, post.id, { state: 'blocked', block_reason: (error.local ? 'LOCAL:' : 'DIMO:') + code, error_code: code, message: error.dimoMessage ?? null,
           publish_after: null, forced_at: null }, time);
       }
+    }
+  }
+  return outcome;
+}
+
+// Sends the posts DIMO already shows again, with their places: version+1, the same text, files and source. Only posts
+// still in date and visible on DIMO, and only those whose published version went up without places. Each PUT goes
+// straight out (the post never re-enters the ready queue). Stops at a 422 about places and keeps DIMO's answer as is.
+export async function resendOfferPostsWithPlaces(db, dirs, { client, time = now(), signal, limit = 200, dryRun = false } = {}) {
+  if (!hasTable(db, 'offer_posts')) return { available: false };
+  const outcome = { dry_run: dryRun, sent: [], planned: [], skipped: [], failed: [], hidden: [], stopped: null, places_error: null };
+  if (setting(db, 'offer_publish_paused', false) === true) return { ...outcome, stopped: 'PAUSED' };
+  if (!dryRun) {
+    if (client.getMe) {
+      try {
+        const me = await client.getMe({ signal });
+        if (Array.isArray(me?.scopes) && !me.scopes.includes(OFFER_SCOPE)) return { ...outcome, stopped: 'SCOPE_MISSING' };
+      } catch (error) {
+        return { ...outcome, stopped: error.code ?? 'DIMO_ERROR' };
+      }
+    }
+  }
+  const today = localDate(new Date(time));
+  const sent = setting(db, PLACES_SENT, {}) ?? {};
+  const rows = db.prepare(`SELECT p.*,g.name AS group_name,CASE WHEN json_extract(g.metadata,'$.kind')='contact' THEN 'contact' ELSE 'group' END AS conversation
+    FROM offer_posts p JOIN groups g ON g.id=p.group_id
+    WHERE p.state='published' AND p.published_version IS NOT NULL AND p.version=p.published_version
+      AND COALESCE(p.dimo_state,'') NOT IN ('HIDDEN_BY_DIMO','RETRACTED','EXPIRED') ORDER BY p.sent_at DESC,p.id DESC`).all()
+    .filter(post => offerExpiresOn(post) >= today && sent[post.id]?.version !== post.published_version)
+    .slice(0, limit);
+  let failures = 0;
+  for (const post of rows) {
+    if (outcome.stopped) break;
+    const parts = db.prepare('SELECT * FROM offer_post_parts WHERE post_id=? ORDER BY seq').all(post.id);
+    const media = parts.filter(part => part.kind !== 'text' && part.status === 'ok');
+    // The files go as DIMO already has them; a post whose file id is gone here is left for the normal queue.
+    if (media.some(part => !part.dimo_media_id)) { outcome.skipped.push({ id: post.id, reason: 'MEDIA_ID_MISSING' }); continue; }
+    const mediaIds = new Map(media.map(part => [part.seq, { id: part.dimo_media_id, kind: part.dimo_media_kind ?? part.kind }]));
+    const version = post.published_version + 1;
+    const payload = payloadFor(db, { ...post, version }, parts, mediaIds);
+    const item = { id: post.id, external_id: externalId(post), version, places: payload.places, hotel_refs: payload.hotel_refs };
+    if (dryRun) { outcome.planned.push(item); continue; }
+    try {
+      const answer = await client.putOfferPost(externalId(post), payload, { signal });
+      transaction(db, () => {
+        db.prepare('UPDATE offer_posts SET version=?,published_version=?,dimo_state=?,dimo_post_id=COALESCE(?,dimo_post_id),error_code=NULL,message=?,updated_at=? WHERE id=?')
+          .run(version, version, answer?.state ?? post.dimo_state ?? 'VISIBLE', answer?.post_id ?? null,
+            answer?.result === 'MERGED_SOURCE' ? 'DIMO gộp vào bài cùng nội dung đã có.' : post.message, time, post.id);
+        markPlacesSent(db, post.id, version, payload.places);
+      });
+      failures = 0;
+      outcome.sent.push({ ...item, result: answer?.result ?? null });
+      offerLog(dirs, { action: 'resend_places', post: post.id, version, result: answer?.result ?? null, places: payload.places.length });
+    } catch (error) {
+      const code = error.code ?? 'DIMO_ERROR';
+      offerLog(dirs, { action: 'resend_places', post: post.id, version, error: code });
+      if (placesRefused(error)) {
+        outcome.failed.push({ id: post.id, code });
+        outcome.places_error = { id: post.id, external_id: externalId(post), ...placesAnswer(error) };
+        outcome.stopped = 'PLACES_REFUSED';
+      } else if (code === 'HIDDEN_BY_DIMO') {
+        saveResult(db, post.id, { dimo_state: 'HIDDEN_BY_DIMO' }, time);
+        outcome.hidden.push(post.id);
+      } else {
+        outcome.failed.push({ id: post.id, code, status: error.status ?? null, message: error.dimoMessage ?? null });
+        // Two refusals in a row: stop and report rather than work around them.
+        if (stopRun.has(code) || !error.status || error.status >= 500) outcome.stopped = code;
+        else if (++failures >= 2) outcome.stopped = 'TWO_FAILURES_IN_A_ROW';
+      }
+    }
+  }
+  return outcome;
+}
+
+// ---------- Full-size photos for posts already on DIMO (run once, resumable) ----------
+
+const SHARPENED = 'offer_hd_resend';
+const longSide = image => Math.max(image?.width ?? 0, image?.height ?? 0);
+
+// For each post still in date and shown on DIMO, with photos: fetchImage({ post, part, attachment }) returns the
+// full-size copy ({ bytes, mime } or { reason }). A photo whose copy has a longer side replaces the one DIMO has; a
+// post with at least one such photo goes again with version+1, the same text, order, files, source, hotel_refs and
+// places. Posts tied to a hotel DIMO no longer lists are left alone. Each finished post is recorded, so a run that
+// stops (time budget, a DIMO error, a sign-in prompt) carries on next time from the first post not done. Any DIMO
+// error stops the run with DIMO's answer kept as is; local data changes only after DIMO accepted the post.
+export async function sharpenOfferImages(db, dirs, { client, fetchImage, time = now(), deadline = Infinity, dryRun = false, signal } = {}) {
+  if (!hasTable(db, 'offer_posts')) return { available: false };
+  const outcome = { dry_run: dryRun, checked: 0, sent: [], not_needed: [], skipped: [], preview: [], small: [], replaced: [],
+    fetch_ms: [], stopped: null, dimo_error: null, remaining: 0 };
+  if (setting(db, 'offer_publish_paused', false) === true) return { ...outcome, stopped: 'PAUSED' };
+  if (!dryRun && client.getMe) {
+    try {
+      const me = await client.getMe({ signal });
+      if (Array.isArray(me?.scopes) && !me.scopes.includes(OFFER_SCOPE)) return { ...outcome, stopped: 'SCOPE_MISSING' };
+    } catch (error) {
+      return { ...outcome, stopped: 'DIMO_ERROR', dimo_error: { status: error.status ?? null, code: error.code ?? null, message: error.dimoMessage ?? null, detail: error.detail ?? null } };
+    }
+  }
+  const today = localDate(new Date(time));
+  const done = setting(db, SHARPENED, {}) ?? {};
+  const rows = db.prepare(`SELECT p.*,g.name AS group_name,CASE WHEN json_extract(g.metadata,'$.kind')='contact' THEN 'contact' ELSE 'group' END AS conversation
+    FROM offer_posts p JOIN groups g ON g.id=p.group_id
+    WHERE p.state='published' AND p.published_version IS NOT NULL AND p.version=p.published_version
+      AND COALESCE(p.dimo_state,'') NOT IN ('HIDDEN_BY_DIMO','RETRACTED','EXPIRED')
+      AND EXISTS (SELECT 1 FROM offer_post_parts x WHERE x.post_id=p.id AND x.kind='image' AND x.status='ok')
+    ORDER BY p.sent_at DESC,p.id DESC`).all().filter(post => offerExpiresOn(post) >= today
+      // Done, unless the post went to DIMO again since (then its photos are looked at again).
+      && (!done[post.id] || (done[post.id].version && done[post.id].version !== post.published_version)));
+  // A full-size copy saved earlier for the same photo (same message and place) is used without opening Zalo again.
+  const savedCopy = db.prepare(`SELECT b.id,b.mime FROM attachments a JOIN attachments b ON b.message_id=a.message_id AND b.slot=a.slot
+    WHERE a.id=? AND b.kind='image' AND b.download_status='stored' AND b.image_source='viewer' ORDER BY b.bytes DESC LIMIT 1`);
+  for (const [index, post] of rows.entries()) {
+    if (Date.now() > deadline) { outcome.stopped = 'TIME_BUDGET'; outcome.remaining = rows.length - index; break; }
+    const external = externalId(post);
+    if (postOnHiddenHotel(db, post)) { outcome.skipped.push({ id: post.id, external_id: external, reason: 'HIDDEN_HOTEL' }); continue; }
+    const parts = db.prepare('SELECT * FROM offer_post_parts WHERE post_id=? ORDER BY seq').all(post.id);
+    const images = parts.filter(part => part.kind === 'image' && part.status === 'ok');
+    const sent = parts.filter(part => part.kind !== 'text' && part.status === 'ok');
+    if (sent.some(part => !part.dimo_media_id)) { outcome.skipped.push({ id: post.id, external_id: external, reason: 'MEDIA_ID_MISSING' }); continue; }
+    outcome.checked++;
+    const hotels = parse(post.hotel_hints ?? '[]').map(hint => hint?.name).filter(Boolean);
+    const swaps = [];
+    let halt = null;
+    for (const part of images) {
+      // Out of time in the middle of a post: it is not sent and is taken up again next time.
+      if (Date.now() > deadline) { halt = 'TIME_BUDGET'; break; }
+      const attachment = db.prepare('SELECT * FROM attachments WHERE id=?').get(part.attachment_id);
+      const before = sniffImage(loadAttachment(db, dirs, part.attachment_id).bytes);
+      const file = 'media-' + part.seq + '.' + (imageTypes.get(part.mime) ?? 'jpg');
+      const started = Date.now();
+      const copy = savedCopy.get(part.attachment_id);
+      const got = copy ? { bytes: loadAttachment(db, dirs, copy.id).bytes, mime: copy.mime, saved: true }
+        : await fetchImage({ post, part, attachment }).catch(error => ({ reason: error?.message ?? 'FETCH_FAILED' }));
+      if (!got?.saved) outcome.fetch_ms.push(Date.now() - started);
+      let best = before;
+      if (got?.bytes) {
+        const after = sniffImage(got.bytes);
+        if (longSide(after) > longSide(before)) { swaps.push({ part, attachment, bytes: got.bytes, mime: got.mime, before, after, file }); best = after; }
+      } else {
+        outcome.preview.push({ id: post.id, external_id: external, file, reason: got?.reason ?? 'NOT_AVAILABLE' });
+        if (got?.reason === 'LOGIN_REQUIRED') { halt = 'LOGIN_REQUIRED'; break; }
+      }
+      if (longSide(best) < 1000) outcome.small.push({ id: post.id, external_id: external, file, width: best.width, height: best.height, hotels });
+    }
+    if (halt) {
+      if (halt === 'TIME_BUDGET') outcome.checked--;
+      outcome.stopped = halt; outcome.remaining = rows.length - index; break;
+    }
+    const missed = outcome.preview.filter(item => item.id === post.id).length;
+    if (!swaps.length) {
+      outcome.not_needed.push({ id: post.id, external_id: external });
+      // A post with a photo that could not be read this time is looked at again on the next run.
+      if (!dryRun && !missed) { done[post.id] = { result: 'NOT_NEEDED', version: post.published_version, at: time }; setSetting(db, SHARPENED, done); }
+      continue;
+    }
+    const changes = swaps.map(swap => ({ id: post.id, external_id: external, file: swap.file,
+      before: [swap.before.width, swap.before.height], after: [swap.after.width, swap.after.height] }));
+    if (dryRun) { outcome.replaced.push(...changes); outcome.sent.push({ id: post.id, external_id: external, result: 'DRY_RUN', photos: swaps.length }); continue; }
+    try {
+      const mediaIds = new Map(sent.map(part => [part.seq, { id: part.dimo_media_id, kind: part.dimo_media_kind ?? part.kind }]));
+      for (const swap of swaps) {
+        const hash = sha256(swap.bytes);
+        const answer = await client.uploadOfferMedia({ bytes: swap.bytes, mime: swap.mime, sha256: hash,
+          filename: 'media-' + swap.part.seq + '.' + (imageTypes.get(swap.mime) ?? 'jpg') }, { signal });
+        if (!answer?.media_id) throw Object.assign(new Error('MEDIA_NOT_STORED'), { code: 'MEDIA_NOT_STORED', status: 502 });
+        swap.sha256 = hash;
+        swap.media = { id: answer.media_id, kind: answer.kind === 'file' ? 'file' : 'image' };
+        mediaIds.set(swap.part.seq, swap.media);
+      }
+      const bySeq = new Map(swaps.map(swap => [swap.part.seq, swap]));
+      const nextParts = parts.map(part => bySeq.has(part.seq)
+        ? { ...part, sha256: bySeq.get(part.seq).sha256, mime: bySeq.get(part.seq).mime, bytes: bySeq.get(part.seq).bytes.length } : part);
+      // The same content hash the next rebuild of this post computes from its messages (text, files in order, parts not here).
+      const media = nextParts.filter(part => part.kind !== 'text' && (part.status === 'ok' || part.status === 'rejected'));
+      const unavailable = nextParts.filter(part => part.status === 'missing' || part.status === 'not_allowed').length;
+      const contentSha = sha256(post.text_verbatim + '\n' + media.map(part => part.sha256).join('\n') + '\n' + unavailable);
+      const version = post.published_version + 1;
+      const payload = payloadFor(db, { ...post, version, content_sha256: contentSha }, nextParts, mediaIds);
+      // Places stay as DIMO has them.
+      const placesSent = (setting(db, PLACES_SENT, {}) ?? {})[post.id];
+      if (placesSent) payload.places = placesSent.places;
+      const answer = await client.putOfferPost(external, payload, { signal });
+      transaction(db, () => {
+        for (const swap of swaps) {
+          const stored = replaceStoredImage(db, dirs, swap.part.attachment_id, swap.bytes, swap.mime);
+          db.prepare('UPDATE offer_post_parts SET attachment_id=?,sha256=?,bytes=?,mime=?,dimo_media_id=?,dimo_media_kind=? WHERE post_id=? AND seq=?')
+            .run(stored.id, swap.sha256, swap.bytes.length, swap.mime, swap.media.id, swap.media.kind, post.id, swap.part.seq);
+        }
+        db.prepare('UPDATE offer_posts SET content_sha256=?,version=?,published_version=?,dimo_state=?,dimo_post_id=COALESCE(?,dimo_post_id),error_code=NULL,updated_at=? WHERE id=?')
+          .run(contentSha, version, version, answer?.state ?? post.dimo_state ?? 'VISIBLE', answer?.post_id ?? null, time, post.id);
+        markPlacesSent(db, post.id, version, payload.places);
+        done[post.id] = { result: answer?.result ?? null, version, photos: swaps.length, at: time };
+        setSetting(db, SHARPENED, done);
+      });
+      outcome.replaced.push(...changes);
+      outcome.sent.push({ id: post.id, external_id: external, version, result: answer?.result ?? null, photos: swaps.length });
+      offerLog(dirs, { action: 'sharpen_images', post: post.id, version, result: answer?.result ?? null, photos: swaps.length });
+    } catch (error) {
+      offerLog(dirs, { action: 'sharpen_images', post: post.id, error: error.code ?? 'DIMO_ERROR' });
+      outcome.stopped = 'DIMO_ERROR';
+      outcome.dimo_error = { id: post.id, external_id: external, status: error.status ?? null, code: error.code ?? null,
+        message: error.dimoMessage ?? null, detail: error.detail ?? null };
+      outcome.remaining = rows.length - index;
+      break;
     }
   }
   return outcome;

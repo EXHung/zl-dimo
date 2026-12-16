@@ -77,21 +77,15 @@ try {
   assert.equal(batch.extractor, 'codex');
   const staged = await call('submit_promotions', {
     batch_id: batch.id, results: [{ message_id, disposition: 'relevant' }],
-    promotions: [{
-      fields: { property: 'Khách sạn Mẫu Phú Quốc', location: 'Phú Quốc', title: 'Mẫu tháng 12',
-        status: 'active', verification: 'unverified', booking_end: '2026-11-30',
-        rates: [{ room: 'Deluxe', price: 950000, currency: 'VND', unit: 'phòng/đêm',
-          stay_start: '2026-12-01', stay_end: '2026-12-15' }],
-      },
-      sources: [{ message_id, excerpt: fixtureBody }],
-    }],
+    offer_posts: [{ message_ids: [message_id], label: 'offer_post', confidence: 0.95, reason: 'Ưu đãi phòng mẫu',
+      hotel_hints: [{ name: 'Khách sạn Mẫu Phú Quốc', confidence: 0.9 }], booking_to: '2026-11-30', stay_to: '2026-12-15' }],
   });
   assert.equal(staged.status, 'staged');
-  assert.equal((await call('complete_processing_batch', { batchId: batch.id })).new, 1);
+  assert.equal((await call('complete_processing_batch', { batchId: batch.id })).offer_posts, 1);
   const report = await call('generate_daily_report');
-  assert.equal(report.counts.new, 1);
-  assert.equal(report.promotions[0].rates[0].price, 950000);
-  process.stdout.write('Codex app-server discovered DIMO MCP, read a synthetic message, stored its structured promotion and generated a report.\n');
+  assert.equal(report.counts.offer_posts, 1);
+  assert.equal(report.counts.new, 0);
+  process.stdout.write('Codex app-server discovered DIMO MCP, read a synthetic message, stored it as a verbatim offer post and generated a report.\n');
 } finally {
   if (child && child.exitCode === null && child.signalCode === null) {
     const closed = once(child, 'close');

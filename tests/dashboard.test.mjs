@@ -11,6 +11,8 @@ import { startDashboard } from '../src/dashboard.mjs';
 import { codexModelState, selectedAnalysisModel } from '../src/codex-models.mjs';
 import { saveSupplierUpdate } from '../src/supplier-updates.mjs';
 import { localDate, paths } from '../src/runtime.mjs';
+import { saveRateSheet } from '../src/rate-sheets.mjs';
+import { confirmPropertyContract } from '../src/property-contracts.mjs';
 import { skipAutoTours } from './tour-helper.mjs';
 
 async function fixture(t) {
@@ -373,4 +375,170 @@ test('startup preflight enforces skip rules, cancels active check on skip, auto-
   await page.locator('#preflight-screen').waitFor({ state: 'hidden' });
   assert.match(await page.locator('#notice').innerText(), /chế độ xem dữ liệu đã lưu cục bộ/);
   assert.deepEqual(errors, []);
+});
+
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+);
+const TINY_PDF = Buffer.from(
+  '%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n' +
+  '3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>endobj\nxref\n0 4\n0000000000 65535 f \n' +
+  '0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<< /Size 4 /Root 1 0 R >>\nstartxref\n184\n%%EOF\n',
+  'utf8',
+);
+
+test('source file viewer mints scoped tickets, previews verified PDF/images inline, and forces attachment for non-previewable files', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-fileview-'));
+  let dashboard;
+  let browser;
+  t.after(async () => {
+    try { await browser?.close(); }
+    finally {
+      try { await dashboard?.close(); }
+      finally { rmSync(root, { recursive: true, force: true, maxRetries: 4 }); }
+    }
+  });
+  const dirs = paths('mock', root);
+  const db = openStore(dirs);
+  addGroup(db, { id: 'grp-file', name: 'Khách sạn Biển Xanh - DIMO', openApproved: true });
+  const group = db.prepare("SELECT * FROM groups WHERE id='grp-file'").get();
+  const fakeDocx = Buffer.concat([Buffer.from('504b0304', 'hex'), Buffer.from('synthetic-docx')]);
+  const disguisedHtml = Buffer.from('<html><script>alert(1)</script></html>', 'utf8');
+  ingest(db, dirs, group, {
+    checkpoint: { tail: 'm3' },
+    events: [
+      { source: 'mock', accountId: 'synthetic', groupId: 'grp-file', sourceId: 'm1', kind: 'document',
+        text: 'Gửi bảng giá PDF 2027', sentAt: '2026-12-01T02:00:00.000Z',
+        attachments: [{ kind: 'document', name: 'Bang Gia 2027.pdf', mime: 'application/pdf', bytes: TINY_PDF }] },
+      { source: 'mock', accountId: 'synthetic', groupId: 'grp-file', sourceId: 'm2', kind: 'image',
+        text: 'Ảnh bảng giá 2027', sentAt: '2026-12-01T02:01:00.000Z',
+        attachments: [{ kind: 'image', name: 'Bang_Gia_Anh.png', mime: 'image/png', bytes: TINY_PNG }] },
+      { source: 'mock', accountId: 'synthetic', groupId: 'grp-file', sourceId: 'm3', kind: 'document',
+        text: 'Tệp docx và html giả mạo', sentAt: '2026-12-01T02:02:00.000Z',
+        attachments: [
+          { kind: 'document', name: 'HopDong.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', bytes: fakeDocx },
+          { kind: 'document', name: 'evil.pdf', mime: 'application/pdf', bytes: disguisedHtml },
+        ] },
+    ],
+  });
+  const atts = db.prepare('SELECT id, message_id, name FROM attachments ORDER BY id').all();
+  db.prepare("UPDATE attachments SET ocr_status='complete', ocr_text=? WHERE id=?").run(
+    'KHÁCH SẠN BIỂN XANH\nÁp dụng 01/01/2027 - 31/12/2027\nĐơn vị: VND phòng/đêm\nDeluxe | 1.200.000',
+    atts[0].id,
+  );
+  db.prepare("UPDATE attachments SET ocr_status='complete', ocr_text=? WHERE id=?").run(
+    'KHÁCH SẠN BIỂN XANH\nÁp dụng 01/01/2027 - 31/12/2027\nĐơn vị: VND phòng/đêm\nSuite | 1.800.000',
+    atts[1].id,
+  );
+  const pdfSheet = saveRateSheet(db, {
+    groupId: 'grp-file',
+    source: { messageId: atts[0].message_id, attachmentId: atts[0].id },
+    property: { name: 'Khách sạn Biển Xanh', province_city: 'Đà Nẵng' },
+    rate_type: 'CONTRACT',
+    currency: 'VND',
+    stay_start: '2027-01-01',
+    stay_end: '2027-12-31',
+    sheet_excerpts: ['Áp dụng 01/01/2027 - 31/12/2027', 'Đơn vị: VND phòng/đêm'],
+    lines: [{ room: 'Deluxe', price: 1200000, currency: 'VND', unit: 'phòng/đêm', excerpt: 'Deluxe | 1.200.000' }],
+  });
+  const pngSheet = saveRateSheet(db, {
+    groupId: 'grp-file',
+    source: { messageId: atts[1].message_id, attachmentId: atts[1].id },
+    property: { name: 'Khách sạn Biển Xanh', province_city: 'Đà Nẵng' },
+    rate_type: 'TA',
+    currency: 'VND',
+    stay_start: '2027-01-01',
+    stay_end: '2027-12-31',
+    sheet_excerpts: ['Áp dụng 01/01/2027 - 31/12/2027', 'Đơn vị: VND phòng/đêm'],
+    lines: [{ room: 'Suite', price: 1800000, currency: 'VND', unit: 'phòng/đêm', excerpt: 'Suite | 1.800.000' }],
+  }, { vision: true });
+  confirmPropertyContract(db, dirs, { propertyId: pdfSheet.property_id, sourceKind: 'attachment', fileId: atts[2].id, confirmed: true });
+  skipAutoTours(db);
+  db.close();
+
+  dashboard = await startDashboard(dirs);
+  const url = new URL(dashboard.url);
+  const token = new URLSearchParams(url.hash.slice(1)).get('session');
+  const headers = { 'x-dimo-session': token, origin: url.origin, 'content-type': 'application/json' };
+
+  // Auth & unknown ticket checks
+  assert.equal((await fetch(url.origin + '/api/source-file/ticket', {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: url.origin },
+    body: JSON.stringify({ kind: 'rate_sheet', id: pdfSheet.id }),
+  })).status, 403);
+  assert.equal((await fetch(url.origin + '/api/source-file/ticket', {
+    method: 'POST', headers: { 'x-dimo-session': token, origin: 'http://evil.test', 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'rate_sheet', id: pdfSheet.id }),
+  })).status, 403);
+  assert.equal((await fetch(url.origin + '/api/file-view/' + 'a'.repeat(64) + '/missing.pdf')).status, 404);
+
+  // PDF rate sheet -> inline application/pdf
+  const pdfTicket = await (await fetch(url.origin + '/api/source-file/ticket', {
+    method: 'POST', headers, body: JSON.stringify({ kind: 'rate_sheet', id: pdfSheet.id }),
+  })).json();
+  assert.equal(pdfTicket.inline, true);
+  const pdfRes = await fetch(url.origin + pdfTicket.url);
+  assert.equal(pdfRes.status, 200);
+  assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
+  assert.match(pdfRes.headers.get('content-disposition'), /^inline; filename\*=UTF-8''Bang%20Gia%202027\.pdf$/u);
+  assert.equal(pdfRes.headers.get('x-content-type-options'), 'nosniff');
+  assert.deepEqual(Buffer.from(await pdfRes.arrayBuffer()), TINY_PDF);
+
+  // PNG rate sheet -> inline image/png
+  const pngTicket = await (await fetch(url.origin + '/api/source-file/ticket', {
+    method: 'POST', headers, body: JSON.stringify({ kind: 'rate_sheet', id: pngSheet.id }),
+  })).json();
+  assert.equal(pngTicket.inline, true);
+  const pngRes = await fetch(url.origin + pngTicket.url);
+  assert.equal(pngRes.headers.get('content-type'), 'image/png');
+  assert.match(pngRes.headers.get('content-disposition'), /^inline;/u);
+
+  // Disguised HTML named .pdf -> NEVER inline, forced octet-stream attachment
+  const evilTicket = await (await fetch(url.origin + '/api/source-file/ticket', {
+    method: 'POST', headers, body: JSON.stringify({ kind: 'attachment', id: atts[3].id }),
+  })).json();
+  assert.equal(evilTicket.inline, false);
+  const evilRes = await fetch(url.origin + evilTicket.url);
+  assert.equal(evilRes.headers.get('content-type'), 'application/octet-stream');
+  assert.match(evilRes.headers.get('content-disposition'), /^attachment;/u);
+
+  if (process.env.DIMO_TEST_BROWSER === '1') {
+    browser = await chromium.launch({ channel: 'chrome' });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, acceptDownloads: true });
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    await page.goto(dashboard.url);
+    await page.locator('[data-view=hotels]').click();
+    await page.locator('[data-rate-sheet="' + pngSheet.id + '"] [data-file-open]').waitFor();
+
+    // Open PNG rate sheet in a new browser tab
+    const [pngTab] = await Promise.all([
+      page.waitForEvent('popup'),
+      page.locator('[data-rate-sheet="' + pngSheet.id + '"] [data-file-open]').click(),
+    ]);
+    await pngTab.waitForURL(/\/api\/file-view\/[0-9a-f]{64}\//u);
+    const dims = await pngTab.evaluate(() => {
+      const img = document.querySelector('img');
+      return img ? { w: img.naturalWidth, h: img.naturalHeight } : null;
+    });
+    assert.deepEqual(dims, { w: 1, h: 1 });
+    await pngTab.close();
+
+    // Open PDF rate sheet in a new browser tab
+    const [pdfTab] = await Promise.all([
+      page.waitForEvent('popup'),
+      page.locator('[data-rate-sheet="' + pdfSheet.id + '"] [data-file-open]').click(),
+    ]);
+    await pdfTab.waitForURL(/\/api\/file-view\/[0-9a-f]{64}\/Bang%20Gia%202027\.pdf$/u);
+    await pdfTab.close();
+
+    // Click Mở tệp gốc on DOCX confirmed contract -> downloads directly
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.locator('.contract-row.confirmed [data-file-open]').click(),
+    ]);
+    assert.equal(download.suggestedFilename(), 'HopDong.docx');
+    assert.deepEqual(errors, []);
+  }
 });

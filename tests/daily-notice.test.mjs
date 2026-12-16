@@ -19,19 +19,19 @@ const mailPromotion = (key, property, extra = {}) => ({ key, kind:'promotion', p
   title:'Giá ưu đãi TA · Deluxe', bookingFrom:null, bookingThrough:dayOffset(10), stayFrom:null, stayThrough:null,
   discount:null, price:1750000, currency:'VND', unit:'phòng/đêm', conditions:null, ...extra });
 
-function zaloPromotion(db, dirs) {
+// Two messages the analysis kept word for word: an offer, and one whose text reads as an agent-only price.
+function zaloPosts(db, dirs) {
   addGroup(db, { id:'grp-1', name:'An Travel', supplier:'An Travel' });
   const group = db.prepare('SELECT * FROM groups WHERE id=?').get('grp-1');
-  const body = 'Khách sạn Mẫu Bờ Sông ưu đãi Deluxe 930000 VND/phòng/đêm.';
-  ingest(db, dirs, group, { checkpoint:{ tail:'t1' }, events:[{ source:'mock', accountId:'synthetic', groupId:'grp-1',
-    sourceId:'t1', kind:'text', sentAt:new Date().toISOString(), text:body }] });
+  const bodies = ['Khách sạn Mẫu Bờ Sông ưu đãi Deluxe 930000 VND/phòng/đêm.\nĐặt sớm kẻo hết.', 'Resort Giá Đại Lý: giá net Suite 700000 VND/phòng/đêm.'];
+  ingest(db, dirs, group, { checkpoint:{ tail:'t2' }, events:bodies.map((text, index) => ({ source:'mock', accountId:'synthetic', groupId:'grp-1',
+    sourceId:'t' + (index + 1), kind:'text', sentAt:new Date().toISOString(), text })) });
   const batch = claimBatch(db);
-  submitBatch(db, submissionSchema.parse({ batch_id:batch.id,
-    results:[{ message_id:batch.messages[0].id, disposition:'relevant' }],
-    promotions:[{ fields:{ property:'Khách sạn Mẫu Bờ Sông', title:'Giá phòng Deluxe', status:'active', verification:'unverified',
-      booking_end:dayOffset(10), conditions:{}, rates:[{ room:'Deluxe', price:930000, currency:'VND', unit:'room_night',
-        stay_start:dayOffset(3), stay_end:dayOffset(14) }] },
-      sources:[{ message_id:batch.messages[0].id, excerpt:body }] }] }));
+  const post = (message, name) => ({ message_ids:[message.id], label:'offer_post', confidence:0.95, reason:'Ưu đãi phòng',
+    hotel_hints:[{ name, confidence:0.9 }], booking_to:dayOffset(10), stay_to:dayOffset(14) });
+  submitBatch(db, submissionSchema.parse({ batch_id:batch.id, promotions:[],
+    results:batch.messages.map(message => ({ message_id:message.id, disposition:'relevant' })),
+    offer_posts:batch.messages.map(message => post(message, message.body.startsWith('Resort') ? 'Resort Giá Đại Lý' : 'Khách sạn Mẫu Bờ Sông')) }));
   completeBatch(db, batch.id);
 }
 
@@ -64,7 +64,7 @@ test('daily notice reminds to scan, reports no news, lists only offers first sto
   assert.match(notice.info.scanned, /^Đã quét hôm nay: Zalo \d{2}:\d{2}$/);
   assert.equal(notice.info.pending, 'Chưa quét Gmail hôm nay.');
 
-  zaloPromotion(db, dirs);
+  zaloPosts(db, dirs);
   const lateReceivedAt = new Date(Date.now() - 3 * 86400000).toISOString();
   importSupplierMail(db, dirs, { ...mailBase, messageId:'late-mail', sender:'sales@example.com', subject:'Giá ưu đãi',
     receivedAt:lateReceivedAt, records:[
@@ -80,9 +80,10 @@ test('daily notice reminds to scan, reports no news, lists only offers first sto
   assert.deepEqual(notice.pending, []);
   // Icons and capitals carry the emphasis because Zalo keeps only plain text when pasting.
   assert.match(notice.text, new RegExp('^🔔 DIMO TRAVEL · ƯU ĐÃI MỚI ' + shown(today) + '\\n\\n🏨 1\\. '));
-  assert.match(notice.text, /🏨 1\. Khách sạn Mẫu Bờ Sông — Giá phòng Deluxe\n💰 930\.000\s₫ \/ phòng\/đêm\n📅 Đặt đến \d{2}\/\d{2}\/\d{4} · Ở /);
+  // The opening line is the partner's own; no price is read out of it.
+  assert.match(notice.text, /🏨 1\. Khách sạn Mẫu Bờ Sông — Khách sạn Mẫu Bờ Sông ưu đãi Deluxe 930000 VND\/phòng\/đêm\.\n📅 Đặt đến \d{2}\/\d{2}\/\d{4} · Ở đến /);
   assert.match(notice.text, /\n\n🏨 2\. Khách sạn Email Mẫu — Giá ưu đãi TA\n💰 1\.750\.000\s₫ – 3\.000\.000\s₫ \/ phòng\/đêm\n📅 Đặt đến /);
-  assert.doesNotMatch(notice.text, /Đã Hết Hạn|Tham Khảo|Chưa quét|Đã quét|Nguồn|Tổng cộng/);
+  assert.doesNotMatch(notice.text, /Đã Hết Hạn|Tham Khảo|Giá Đại Lý|Chưa quét|Đã quét|Nguồn|Tổng cộng/);
   assert.match(notice.info.scanned, /^Đã quét hôm nay: Zalo \d{2}:\d{2} · Gmail \d{2}:\d{2}$/);
   assert.equal(notice.info.pending, null);
   assert.equal(notice.info.total, 'Tổng cộng 2 ưu đãi mới (Zalo 1 · Email 1).');

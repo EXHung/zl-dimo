@@ -1,15 +1,22 @@
 // Export extracted local hotel rate sheets, promotions, charges, policies and review items into
 // DIMO's "Hotel contract CSV v3" format, strictly validated against src/dimo-v3-validate.mjs.
 
-import { listProperties, getProperty, hasTable, propertyRef } from './properties.mjs';
-import { listRateSheets } from './rate-sheets.mjs';
+import { listProperties, getProperty, hasColumn, hasTable, propertyRef } from './properties.mjs';
+import { listRateSheets, rateSheetMessage } from './rate-sheets.mjs';
+import { chosenDimoHotel, dimoHotelHold, dimoHotelName } from './hotel-names.mjs';
+import { rateLineKind } from '../frontend/rate-line-kind.mjs';
+import { rateIssueLabels } from '../frontend/dimo-ui.mjs';
+import { dateText, daysText, moneyText, statusText } from '../frontend/friendly-text.mjs';
 import { queryPromotions } from './extraction.mjs';
 import { fold, localDate, parse, sha256 } from './runtime.mjs';
+import { normalizeDaysOfWeek, segmentLabel, splitConditionNotes, splitPeriodByLabel } from './dimo-v3-rules.mjs';
 import {
-  HEADER, SCHEMA_VERSION, dumpsPayload, parseCsvText, parseRows, serializeCsvRows,
+  HEADER, SCHEMA_VERSION, SINGLE_GROUP_POLICY_TYPES, dumpsPayload, parseCsvText, parseRows, serializeCsvRows,
 } from './dimo-v3-validate.mjs';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+// A holiday rate longer than this is a whole season, not the dates of one holiday (as HOLIDAY_RATE_SPAN_TOO_LONG of submit_promotions).
+const HOLIDAY_SPAN_DAYS = 16;
 const CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/gu;
 
 function cleanText(value, maxLen = 500) {
@@ -156,20 +163,42 @@ function detectTaxAndService(...texts) {
   return { tax_status: tax, service_charge_status: service };
 }
 
+const EXCLUDED_SEGMENT_CLAUSE_RE = /(?:dat\s+doan|khach\s+doan|doan\s+tu|group|mice|booking\s*\/?\s*group)[^.;\n]{0,120}(?:bao\s+gia\s+rieng|lien\s+he|theo\s+yeu\s+cau|on\s+request|quoted\s+with\s+different|khong\s+ap\s+dung)/gu;
+
 function detectBookingSegment(...texts) {
-  const joined = fold(texts.filter(Boolean).join(' '));
-  const hasFit = /\b(?:fit|khach\s+le)\b/u.test(joined);
-  const hasGit = /\b(?:git|khach\s+doan|doan\s+khach)\b/u.test(joined);
+  const joined = fold(texts.filter(Boolean).join(' ; ')).replace(EXCLUDED_SEGMENT_CLAUSE_RE, ' ');
+  const hasFit = /\b(?:fit|khach\s+le|dat\s+phong\s+le)\b/u.test(joined);
+  const hasGit = /\b(?:git|roh|run\s+of\s+house|khach\s+doan|doan\s+khach|gia\s+doan|doan\s+tap\s+the|khu\s+tap\s+the|group\s+rate)\b/u.test(joined);
   if (hasFit && hasGit) return 'ALL';
   if (hasFit) return 'FIT';
   if (hasGit) return 'GIT';
   return 'UNSPECIFIED';
 }
 
-function detectHolidayRule(dayType, ...texts) {
+function detectSegmentRule(segment, ...texts) {
+  if (segment !== 'FIT' && segment !== 'GIT') return null;
+  const folded = fold(texts.filter(Boolean).join(' ; ')).replace(EXCLUDED_SEGMENT_CLAUSE_RE, ' ');
+  if (segment === 'GIT') {
+    const isRoh = /\b(?:roh|run\s+of\s+house)\b/u.test(folded);
+    const minRooms = /(?:tu\s+|>=?\s*|from\s+)(\d+)\s*(?:phong|rn|rooms?)/u.exec(folded);
+    if (minRooms) return (isRoh ? 'ROH đoàn từ ' : 'Khách đoàn (GIT) từ ') + Number(minRooms[1]) + ' phòng trở lên';
+    const rangeRooms = /(\d+)\s*(?:[-–]|den|to)\s*(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+    if (rangeRooms) return (isRoh ? 'ROH đoàn ' : 'Khách đoàn (GIT) ') + Number(rangeRooms[1]) + '–' + Number(rangeRooms[2]) + ' phòng';
+    const overRooms = /(?:tren|over)\s+(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+    if (overRooms) return (isRoh ? 'ROH đoàn trên ' : 'Khách đoàn (GIT) trên ') + Number(overRooms[1]) + ' phòng';
+    return isRoh ? 'ROH (đoàn tập thể)' : null;
+  }
+  const rangeFit = /(?:fit|khach\s+le)[^.;\n]{0,40}?(?:tu\s+|from\s+)?(\d+)\s*(?:[-–]|den|to)\s*(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+  if (rangeFit) return 'Khách lẻ (FIT) ' + Number(rangeFit[1]) + '–' + Number(rangeFit[2]) + ' phòng';
+  const underFit = /(?:fit|khach\s+le)[^.;\n]{0,40}?(?:<\s*|duoi\s+|under\s+)(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+  if (underFit) return 'Khách lẻ (FIT) dưới ' + Number(underFit[1]) + ' phòng';
+  return null;
+}
+
+export function detectHolidayRule(dayType, ...texts) {
   if (dayType === 'holiday') return 'HOLIDAYS_ONLY';
   const joined = fold(texts.filter(Boolean).join(' '));
-  if (/(?:khong\s+ap\s+dung\s+(?:ngay\s+)?le|tru\s+(?:cac\s+)?(?:ngay\s+)?le|excludes?\s+holidays?|excluding\s+public\s+holidays?)/u.test(joined)) {
+  if (/(?:khong\s+(?:ap\s+dung|bao\s+gom)\s+(?:(?:vao|cho|trong|cac|ngay|dip|giai\s+doan|mua|ky)\s+)*(?:le|tet)\b|(?:\bngoai\s+tru|(?<!\b(?:luu|cu|tam)\s+)\btru)\s+(?:(?:cac|ngay|dip|giai\s+doan|mua|ky|cao\s+diem|va)\s+)*(?:le|tet)\b|\bexcl(?:uding|udes?)?\b\.?\s*(?:all\s+|the\s+)?(?:public\s+|national\s+)?holidays?|\bexcept(?:\s+for)?\s+(?:all\s+|the\s+)?(?:public\s+|national\s+)?holidays?)/u.test(joined)) {
     return 'EXCLUDES_HOLIDAYS';
   }
   if (/(?:chi\s+ap\s+dung\s+(?:ngay\s+)?le|holidays?\s+only)/u.test(joined)) {
@@ -178,51 +207,40 @@ function detectHolidayRule(dayType, ...texts) {
   return 'NOT_STATED';
 }
 
-const WEEKDAY_ORDER = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
-function parseSingleDayToken(token) {
-  const f = fold(token).replace(/\./gu, '').trim();
-  if (/^(?:cn|chu\s*nhat|sun|sunday)$/u.test(f)) return 0;
-  if (/^(?:t2|thu\s*2|thu\s*hai|mon|monday)$/u.test(f)) return 1;
-  if (/^(?:t3|thu\s*3|thu\s*ba|tue|tues|tuesday)$/u.test(f)) return 2;
-  if (/^(?:t4|thu\s*4|thu\s*tu|wed|wednesday)$/u.test(f)) return 3;
-  if (/^(?:t5|thu\s*5|thu\s*nam|thu|thur|thurs|thursday)$/u.test(f)) return 4;
-  if (/^(?:t6|thu\s*6|thu\s*sau|fri|friday)$/u.test(f)) return 5;
-  if (/^(?:t7|thu\s*7|thu\s*bay|sat|saturday)$/u.test(f)) return 6;
-  return -1;
+const UNSPECIFIED_DAY_PLACEHOLDER_RE = /^\(?.*(?:khong\s+dinh\s+nghia|chua\s+dinh\s+nghia|khong\s+ro|chua\s+ro).*\)?$/u;
+const SOURCE_DAY_PHRASE_RE = /(?:đầu\s+tuần(?:\s*\/\s*trong\s+tuần)?|trong\s+tuần(?:\s*\/\s*đầu\s+tuần)?|ngày\s+thường|cuối\s+tuần|weekdays?|weekends?)/iu;
+
+// What a person settles by comparing a sheet with its source and confirming it. A missing price, currency, unit or
+// period, two unlabeled prices and contradicting sources stay blocked: confirming the reading does not fill those in.
+const settledByReview = new Set(['unit_not_stated', 'currency_not_stated', 'price_not_in_excerpt', 'date_not_in_source',
+  'image_quote_not_in_ocr', 'image_text_not_confirmed', 'property_not_in_source', 'changed_after_verification']);
+const isSettledByReview = issue => settledByReview.has(issue) || issue.startsWith('ai: ');
+
+function unspecifiedDayConditionNote(rawDays, dayType, excerpt) {
+  const cleanedRaw = cleanText(rawDays, 80);
+  const usableRaw = cleanedRaw && !UNSPECIFIED_DAY_PLACEHOLDER_RE.test(fold(cleanedRaw)) ? cleanedRaw : null;
+  const fromExcerpt = excerpt ? cleanText(SOURCE_DAY_PHRASE_RE.exec(String(excerpt))?.[0], 80) : null;
+  const label = usableRaw || fromExcerpt || (dayType === 'weekday' ? 'Trong tuần/Đầu tuần' : 'Cuối tuần');
+  return `Bảng giá ghi '${label}', không ghi rõ là những ngày nào.`;
 }
 
-export function normalizeDaysOfWeek(raw) {
-  if (!raw) return null;
-  let text = String(raw).trim();
-  // Extract parenthetical day list if present, e.g. "Đầu tuần (CN-T5)"
-  const paren = /\(([^)]+)\)/u.exec(text);
-  if (paren) text = paren[1].trim();
-  const segments = text.split(/[,;&+/]|\bvà\b/iu).map(s => s.trim()).filter(Boolean);
-  const out = [];
-  for (const seg of segments) {
-    const rangeMatch = /^(.+?)\s*(?:[-–—~]|đến|den|to)\s*(.+)$/iu.exec(seg);
-    if (rangeMatch) {
-      const a = parseSingleDayToken(rangeMatch[1]);
-      const b = parseSingleDayToken(rangeMatch[2]);
-      if (a >= 0 && b >= 0) {
-        let cur = a;
-        for (let step = 0; step < 7; step++) {
-          const code = WEEKDAY_ORDER[cur];
-          if (!out.includes(code)) out.push(code);
-          if (cur === b) break;
-          cur = (cur + 1) % 7;
-        }
-        continue;
-      }
-    }
-    const idx = parseSingleDayToken(seg);
-    if (idx >= 0) {
-      const code = WEEKDAY_ORDER[idx];
-      if (!out.includes(code)) out.push(code);
-    }
-  }
-  return out.length ? out.join(',') : null;
+function appendConditionNote(base, note) {
+  if (!note) return base ?? null;
+  const cleanBase = cleanText(base, 2000);
+  if (!cleanBase) return note;
+  const foldedBase = fold(cleanBase);
+  // A source that already says the days are not named keeps its own wording instead of the day note.
+  if (foldedBase.includes(fold(note)) || (foldedBase.includes('khong ghi ro la nhung ngay nao') && note !== DEFAULT_ROOM_NIGHT_NOTE)) return cleanBase;
+  const sep = /[.!?…;]\s*$/u.test(cleanBase) ? ' ' : '. ';
+  return `${cleanBase}${sep}${note}`;
 }
+
+// DIMO's rule (15/12/2026): a room rate whose source (contract, rate sheet file or price message) states no unit is per
+// room per night, with this note kept in its conditions. A stated unit other than per room per night still blocks;
+// surcharges keep their own rule; structured promotions are not covered.
+const DEFAULT_ROOM_NIGHT_NOTE = 'Hợp đồng không ghi đơn vị, mặc định phòng/đêm.';
+const UNIT_NOT_IN_CONTRACT = new Set(['unit_missing', 'unit_not_stated']);
+const CHARGE_NO_UNIT = 'Phụ thu không ghi đơn vị';
 
 function classifyUnit(rawUnit) {
   if (!rawUnit) return { kind: 'missing', raw: null };
@@ -331,6 +349,26 @@ function detectChargeUnit(clause, chargeType, hasPercent) {
   return 'UNSPECIFIED';
 }
 
+// The CHARGE type of a surcharge row, from its name first, then from its source text.
+function chargeTypeForLine(line, lineKind) {
+  const byName = detectSurchargeType(line.room);
+  if (byName !== 'OTHER_SERVICE') return byName;
+  if (lineKind.field === 'extra_bed') return 'EXTRA_PERSON';
+  if (lineKind.field === 'children') return 'CHILD_CHARGE';
+  return detectSurchargeType(line.excerpt);
+}
+
+// The source row as written when it carries the price; otherwise "name: price đ/unit" built from the row.
+function chargeClauseForLine(line) {
+  const excerpt = cleanText(line.excerpt, 2000);
+  const money = excerpt ? extractMoneyFromClause(excerpt) : null;
+  const named = excerpt && fold(excerpt).includes(fold(line.room).slice(0, 12));
+  if (money?.amount && Number(money.amount) === Number(line.price) && named) return excerpt;
+  const price = Number(line.price).toLocaleString('vi-VN').replace(/,/gu, '.');
+  const unit = String(line.unit ?? '').replace(/^\s*(?:vn[dđ]|đ|₫)\s*\/\s*/iu, '').trim();
+  return cleanText(`${line.room}: ${price} đ${unit ? '/' + unit : ''}${excerpt ? ' (nguồn: ' + excerpt + ')' : ''}`, 2000);
+}
+
 function detectSurchargeType(clause) {
   const f = fold(String(clause ?? ''));
   if (/(?:giuong\s+phu|extra\s*bed)/u.test(f)) return 'EXTRA_BED';
@@ -348,12 +386,32 @@ function detectSurchargeType(clause) {
   return 'OTHER_SERVICE';
 }
 
-function parseCancellationClauses(text) {
+const POLICY_CONTEXT_LABEL_RE = /(?:mua|cao\s*diem|thap\s*diem|dinh\s*diem|binh\s*thuong|le|tet|peak|high|low|normal|shoulder|fit|git|khach\s*le|khach\s*doan|\bphong\b|chuong\s*trinh|goi)/u;
+const POLICY_RULE_TOKEN_RE = /(?:\d+\s*(?:ngay|days?)|%|phat|mien\s*phi|\bno[\s-]*show\b)/u;
+const POLICY_SELF_SCOPED_START_RE = /^(?:no[\s-]*show|khong\s+den|mua\s+|cao\s+diem|thap\s+diem|dinh\s+diem|ngay\s+le|le\s*[,/&]?\s*tet|holiday|fit\b|git\b|khach\s+(?:le|doan))/u;
+
+export function parseCancellationClauses(text) {
   const clauses = String(text ?? '').split(/[;\n]+/u).map(s => s.trim()).filter(Boolean);
   const out = [];
-  for (const clause of clauses) {
+  let activePrefix = null;
+  for (const rawClause of clauses) {
+    let clause = rawClause;
+    const colonMatch = /^([^:]{2,80}?):\s*(.+)$/u.exec(clause);
+    if (colonMatch) {
+      const labelFold = fold(colonMatch[1]);
+      if (POLICY_CONTEXT_LABEL_RE.test(labelFold) && !POLICY_RULE_TOKEN_RE.test(labelFold)) {
+        activePrefix = cleanText(colonMatch[1], 120);
+      } else if (POLICY_SELF_SCOPED_START_RE.test(fold(clause))) {
+        activePrefix = null;
+      }
+    } else if (POLICY_SELF_SCOPED_START_RE.test(fold(clause))) {
+      activePrefix = null;
+    } else if (activePrefix) {
+      clause = `${activePrefix}: ${clause}`;
+    }
+
     const f = fold(clause);
-    // Extract days before arrival
+    // Extract days before arrival (only when explicitly stated; reversed ranges like "13-07 ngày" normalize to 7..13)
     let daysMin = null;
     let daysMax = null;
     let m = /(?:trong\s+vong|duoi|it\s+hon|within|<)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f);
@@ -361,11 +419,15 @@ function parseCancellationClauses(text) {
       const n = Number(m[1]);
       daysMin = 0;
       daysMax = Math.max(0, n - 1);
-    } else if ((m = /(?:tu\s*)?(\d{1,3})\s*(?:[-–—]|den|to)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
+    } else if ((m = /(?:tu\s*)?(\d{1,3})\s*(?:[-–—]|den|toi|to)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
       const a = Number(m[1]);
       const b = Number(m[2]);
-      if (a <= b) { daysMin = a; daysMax = b; }
-    } else if ((m = /(?:truoc|>=|tren)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
+      daysMin = Math.min(a, b);
+      daysMax = Math.max(a, b);
+    } else if ((m = /(?:truoc\s+tren|tren|>)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
+      daysMin = Number(m[1]) + 1;
+      daysMax = null;
+    } else if ((m = /(?:truoc(?:\s+it\s+nhat)?|>=|it\s+nhat)\s*(\d{1,3})\s*(?:ngay|days?)/u.exec(f))) {
       daysMin = Number(m[1]);
       daysMax = null;
     }
@@ -373,7 +435,7 @@ function parseCancellationClauses(text) {
     let penaltyPercent = null;
     let penaltyBasis = 'NOT_STATED';
     let flatFee = null;
-    if (/(?:mien\s+phi|khong\s+mat\s+phi|free\s+cancel)/u.test(f)) {
+    if (/(?:mien\s+phi|khong\s+(?:mat|tinh)\s+phi|free\s+cancel)/u.test(f)) {
       penaltyPercent = '0';
       penaltyBasis = 'TOTAL_BOOKING';
     } else {
@@ -385,7 +447,7 @@ function parseCancellationClauses(text) {
       if (/(?:1\s*dem|mot\s+dem|dem\s+dau|one\s+night|first\s+night)/u.test(f)) {
         penaltyBasis = 'ONE_NIGHT';
         if (penaltyPercent === null) penaltyPercent = '100';
-      } else if (/(?:toan\s+bo\s+ky\s+o|full\s+stay|100%\s+tien\s+phong)/u.test(f)) {
+      } else if (/(?:toan\s+bo\s+(?:ky\s+o|thoi\s+gian\s+o|gia\s+tri)|full\s+stay|100%\s+tien\s+phong)/u.test(f)) {
         penaltyBasis = 'FULL_STAY';
         if (penaltyPercent === null) penaltyPercent = '100';
       } else if (/(?:tong\s+(?:gia\s+tri\s+)?booking|total\s+booking|tong\s+don)/u.test(f)) {
@@ -415,6 +477,93 @@ function parseCancellationClauses(text) {
   return out;
 }
 
+export function assignPolicyGroupCodes(policies, periodEntries = null) {
+  if (!Array.isArray(policies) || !policies.length) return policies;
+  const yearCounts = new Map();
+  if (periodEntries?.values) {
+    for (const entry of periodEntries.values()) {
+      const sample = entry?.segments?.[0] ?? entry;
+      const dt = sample?.payload?.start_date || sample?.payload?.end_date || '';
+      const ym = /^(\d{4})-/u.exec(dt);
+      if (ym) yearCounts.set(ym[1], (yearCounts.get(ym[1]) ?? 0) + 1);
+    }
+  }
+  let defaultHotelYear = null;
+  let bestCount = 0;
+  for (const [yr, count] of yearCounts.entries()) {
+    if (count > bestCount) {
+      bestCount = count;
+      defaultHotelYear = yr;
+    }
+  }
+  const periodYear = periodGroup => {
+    if (periodGroup && periodEntries?.has?.(periodGroup)) {
+      const entry = periodEntries.get(periodGroup);
+      const sample = entry?.segments?.[0] ?? entry;
+      const dt = sample?.payload?.start_date || sample?.payload?.end_date || '';
+      const ym = /^(\d{4})-/u.exec(dt);
+      if (ym) return ym[1];
+    }
+    const gm = /\b(20\d{2})\b/u.exec(String(periodGroup ?? ''));
+    return gm ? gm[1] : defaultHotelYear;
+  };
+  const singleGroupSet = new Set(SINGLE_GROUP_POLICY_TYPES);
+  const buckets = new Map();
+  for (const item of policies) {
+    const p = item?.payload ?? {};
+    const pType = p.policy_type ?? null;
+    // For the 4 singleton-group policy types, DIMO enforces one group per hotel regardless of segment/period.
+    const scopeKey = singleGroupSet.has(pType)
+      ? JSON.stringify([pType])
+      : JSON.stringify([
+        pType,
+        p.period_group ?? null,
+        p.rate_plan_ref ?? null,
+        p.booking_segment ?? 'UNSPECIFIED',
+        p.day_applicability ?? 'ALL_DAYS',
+      ]);
+    let list = buckets.get(scopeKey);
+    if (!list) {
+      list = [];
+      buckets.set(scopeKey, list);
+    }
+    list.push(item);
+  }
+  const usedByType = new Map();
+  for (const list of buckets.values()) {
+    if (list.length < 2) continue;
+    const sample = list[0].payload;
+    const isSingleGroupType = singleGroupSet.has(sample.policy_type ?? null);
+    const pType = String(sample.policy_type || 'policy').toLowerCase();
+    let seenTypes = usedByType.get(pType);
+    if (!seenTypes) {
+      seenTypes = new Set();
+      usedByType.set(pType, seenTypes);
+    }
+    const existingCodes = [...new Set(list.map(it => cleanText(it.payload?.group_code, 80)).filter(Boolean))];
+    let code = existingCodes.length === 1 && !seenTypes.has(existingCodes[0]) ? existingCodes[0] : null;
+    if (!code) {
+      const yr = periodYear(isSingleGroupType ? null : sample.period_group) ?? 'group';
+      const segTag = !isSingleGroupType && (sample.booking_segment === 'FIT' || sample.booking_segment === 'GIT')
+        ? `_${sample.booking_segment.toLowerCase()}`
+        : '';
+      const base = `${pType}${segTag}_${yr}`;
+      if (!seenTypes.has(base)) {
+        code = base;
+      } else {
+        const perPart = sample.period_group ? slug(sample.period_group, 14) : null;
+        code = perPart ? `${pType}${segTag}_${perPart}_${yr}` : `${base}_${seenTypes.size + 1}`;
+        if (seenTypes.has(code)) code = `${base}_${seenTypes.size + 1}`;
+      }
+    }
+    seenTypes.add(code);
+    for (const item of list) {
+      item.payload.group_code = code;
+    }
+  }
+  return policies;
+}
+
 function pageCountFromText(text, fallbackMaxPage = 1) {
   let maxPage = Number.isInteger(fallbackMaxPage) && fallbackMaxPage > 0 ? fallbackMaxPage : 1;
   if (text) {
@@ -427,13 +576,111 @@ function pageCountFromText(text, fallbackMaxPage = 1) {
   return maxPage;
 }
 
+// A rate's source_excerpt with the notes moved out of its conditions after it, marked as notes on reading the file.
+function excerptWithNotes(excerpt, notes) {
+  if (!notes?.length) return cleanText(excerpt, 2000);
+  return cleanText(`${excerpt ?? ''} — Ghi chú khi đọc tệp, không phải điều kiện đặt phòng: ${notes.join('; ')}`, 2000);
+}
+
+// Collects, per source, the offers of the file that were not entered and the questions left for a person in the
+// conditions of its rates, then turns them into one review item each.
+function conditionNotesCollector() {
+  const notEntered = new Map();
+  const toCheck = new Map();
+  return {
+    add(split, recordId) {
+      for (const name of split.notEntered) {
+        const entry = notEntered.get(name) ?? { ids: new Set(), notes: new Set() };
+        entry.ids.add(recordId);
+        for (const note of split.notes) if (/nh[aậ]p|entered|imported/iu.test(note)) entry.notes.add(note);
+        notEntered.set(name, entry);
+      }
+      for (const clause of split.toCheck) {
+        const ids = toCheck.get(clause) ?? new Set();
+        ids.add(recordId);
+        toCheck.set(clause, ids);
+      }
+    },
+    reviews(sourceRef) {
+      const out = [];
+      if (notEntered.size) {
+        const names = [...notEntered.keys()];
+        const ids = [...new Set([...notEntered.values()].flatMap(e => [...e.ids]))];
+        const notes = [...new Set([...notEntered.values()].flatMap(e => [...e.notes]))];
+        out.push({
+          kind: 'MISSING',
+          severity: 'WARNING',
+          related_records: [sourceRef, ...ids],
+          subject: `Tệp có giá hoặc ưu đãi chưa nhập: ${names.join(', ')}`,
+          description_vi: `Tệp gốc có ${names.join(', ')} nhưng zl-dimo chưa nhập thành dòng giá. Các dòng giá đã xuất chỉ là giá thường của tệp. Người duyệt cần xem tệp gốc nếu muốn đưa phần này lên DIMO.`,
+          source_values: notes.join('; '),
+          source_ref: sourceRef,
+          page_ref: 'p1',
+        });
+      }
+      for (const [clause, ids] of toCheck) {
+        out.push({
+          kind: 'AMBIGUITY',
+          severity: 'WARNING',
+          related_records: [sourceRef, ...ids],
+          subject: `Cần xác nhận với khách sạn: ${clause}`,
+          description_vi: `Khi đọc tệp, zl-dimo ghi chú "${clause}". Câu này không phải điều kiện đặt phòng nên không đưa vào điều kiện cho sale. Người duyệt cần xác nhận với khách sạn.`,
+          source_values: clause,
+          source_ref: sourceRef,
+          page_ref: 'p1',
+        });
+      }
+      return out;
+    },
+  };
+}
+
 function formatDateVi(iso) {
   if (!iso || !DATE_RE.test(iso)) return null;
   const [y, m, d] = iso.split('-');
   return `${d}/${m}/${y}`;
 }
 
-function periodDates(start, end) {
+// The source's own wording of an open-ended start ("Từ 01/01/2027", "Áp dụng từ ngày 1/1/2027 trở đi"), copied verbatim.
+// Only a phrase whose date is the same day as start is taken; otherwise the plain "Từ dd/mm/yyyy" form is written.
+const OPEN_START_RE = /(?:(?:áp dụng|ap dung|applicable|valid)\s+)?(?:kể từ|ke tu|từ|tu|from|since)\s+(?:ngày\s+|ngay\s+)?(\d{1,2})\s*[\/.-]\s*(\d{1,2})\s*[\/.-]\s*(\d{4})(?:\s+(?:trở đi|tro di|onwards?))?/giu;
+export function openStartRawText(start, ...texts) {
+  if (typeof start !== 'string' || !DATE_RE.test(start)) return null;
+  for (const value of texts) {
+    if (!value) continue;
+    for (const match of String(value).matchAll(OPEN_START_RE)) {
+      const iso = `${match[3]}-${match[2].padStart(2, '0')}-${match[1].padStart(2, '0')}`;
+      if (iso === start) return match[0].trim().replace(/\s+/gu, ' ').slice(0, 200);
+    }
+  }
+  return null;
+}
+
+function yearOnlyPeriodDecisionNote(year) {
+  return `Hợp đồng chỉ ghi năm ${year}, không ghi thời hạn; DIMO tạm áp dụng 01/01/${year}–31/12/${year} theo quyết định ngày 10/12/2026.`;
+}
+
+function extractSingleYearPeriod(texts = []) {
+  for (const raw of texts) {
+    if (!raw) continue;
+    const text = cleanText(raw, 2000);
+    if (!text) continue;
+    const years = new Set();
+    for (const m of text.matchAll(/\b(20[2-9]\d)\b/gu)) years.add(m[1]);
+    if (years.size === 1) {
+      const [year] = years;
+      return { year, rawText: text };
+    }
+    if (years.size > 1) return null;
+  }
+  return null;
+}
+
+// Never invents a date the source does not give: an open-ended period keeps end_date null (DIMO reads it as
+// "from start_date onwards"), and a period without a start stays START_UNSPECIFIED.
+// Exception (owner decision 10/12/2026, Bước 12f): a CONTRACT_VALIDITY or SEASON period stating only a single
+// year N with no dates applies 01/01/N–31/12/N temporarily instead of blocking as TBA.
+function periodDates(start, end, sourceTexts = [], { kind = null } = {}) {
   const sOk = typeof start === 'string' && DATE_RE.test(start);
   const eOk = typeof end === 'string' && DATE_RE.test(end);
   if (sOk && eOk) {
@@ -457,20 +704,44 @@ function periodDates(start, end) {
     };
   }
   if (sOk) {
-    return { start_date: start, end_date: null, date_status: 'END_UNSPECIFIED', raw_text: `Từ ${formatDateVi(start)}`, note: 'Nguồn chưa ghi ngày kết thúc.', conflict: false };
+    return {
+      start_date: start,
+      end_date: null,
+      date_status: 'END_UNSPECIFIED',
+      raw_text: openStartRawText(start, ...sourceTexts) ?? `Từ ${formatDateVi(start)}`,
+      note: 'Nguồn chỉ ghi ngày bắt đầu; giá áp dụng từ ngày này trở đi.',
+      conflict: false,
+    };
   }
   if (eOk) {
     return { start_date: null, end_date: end, date_status: 'START_UNSPECIFIED', raw_text: `Đến ${formatDateVi(end)}`, note: 'Nguồn chưa ghi ngày bắt đầu.', conflict: false };
   }
+  if (kind === 'CONTRACT_VALIDITY' || kind === 'SEASON') {
+    const yr = extractSingleYearPeriod(sourceTexts);
+    if (yr) {
+      const decisionNote = yearOnlyPeriodDecisionNote(yr.year);
+      return {
+        start_date: `${yr.year}-01-01`,
+        end_date: `${yr.year}-12-31`,
+        date_status: 'EXACT',
+        raw_text: yr.rawText,
+        note: decisionNote,
+        conflict: false,
+        yearOnlyNote: decisionNote,
+      };
+    }
+  }
   return { start_date: null, end_date: null, date_status: 'TBA', raw_text: 'Chưa ghi rõ ngày áp dụng', note: 'Nguồn chưa ghi rõ khoảng ngày áp dụng.', conflict: false };
 }
 
-function lookupDimoHotelLink(db, property) {
-  if (!hasTable(db, 'dimo_item_results')) return null;
+export function lookupDimoHotelLink(db, property) {
   const ref = propertyRef(property.property_key);
+  const chosen = chosenDimoHotel(db, ref);
+  if (chosen) return { target_hotel_id: chosen, result: 'CHOSEN', message: null };
+  if (!hasTable(db, 'dimo_item_results')) return null;
   const row = db.prepare("SELECT dimo_id, result, message FROM dimo_item_results WHERE ref=? AND kind='hotel'").get(ref);
   if (!row?.dimo_id) return null;
-  return { target_hotel_id: String(row.dimo_id), expected_name: property.name, result: row.result, message: row.message ?? null };
+  return { target_hotel_id: String(row.dimo_id), result: row.result, message: row.message ?? null };
 }
 
 export function listV3ExportCandidates(db) {
@@ -494,12 +765,15 @@ export function listV3ExportCandidates(db) {
   });
 }
 
+// Zalo attachments keep their text in ocr_text; a doc_text column exists only in stores that added one.
+const attachmentDocText = db => (hasColumn(db, 'attachments', 'doc_text') ? 'a.doc_text' : 'NULL');
+
 function loadSupplierUpdatesForProperty(db, property) {
   if (!hasTable(db, 'supplier_updates')) return [];
   const targetKey = fold(property.name);
   const rows = db.prepare(`
     SELECT su.*, m.body AS message_body, m.sent_at AS message_sent_at,
-           a.name AS att_name, a.mime AS att_mime, a.sha256 AS att_sha256, a.doc_text AS att_doc_text, a.ocr_text AS att_ocr_text
+           a.name AS att_name, a.mime AS att_mime, a.sha256 AS att_sha256, ${attachmentDocText(db)} AS att_doc_text, a.ocr_text AS att_ocr_text
     FROM supplier_updates su
     LEFT JOIN messages m ON m.id = su.message_id
     LEFT JOIN attachments a ON a.id = su.attachment_id
@@ -524,7 +798,7 @@ function loadMailFileMeta(db, mailFileId) {
 function loadAttachmentMeta(db, attachmentId) {
   if (!attachmentId || !hasTable(db, 'attachments')) return null;
   return db.prepare(`
-    SELECT a.id, a.message_id, a.name, a.mime, a.sha256, a.bytes, a.doc_text, a.ocr_text,
+    SELECT a.id, a.message_id, a.name, a.mime, a.sha256, a.bytes, ${attachmentDocText(db)} AS doc_text, a.ocr_text,
            m.group_id, m.body AS message_body, m.sent_at AS message_sent_at
     FROM attachments a
     JOIN messages m ON m.id = a.message_id
@@ -535,8 +809,20 @@ function loadAttachmentMeta(db, attachmentId) {
 function buildHotelRecords(db, property, options = {}) {
   const link = lookupDimoHotelLink(db, property);
   const targetHotelId = cleanText(options.targetHotelId ?? link?.target_hotel_id, 120);
-  const expectedName = cleanText(options.expectedName ?? link?.expected_name ?? property.name, 200);
+  // HOTEL_LINK must carry the name DIMO shows, which can differ from the name in the partner's message.
+  const expectedName = cleanText(options.expectedName ?? (targetHotelId && dimoHotelName(db, targetHotelId)) ?? property.name, 200) ?? property.name;
   const preErrors = [];
+  const hold = dimoHotelHold(db, propertyRef(property.property_key));
+  if (hold && (!options.targetHotelId || String(options.targetHotelId) === hold.dimo_id)) {
+    const names = hold.similar.map(hotel => `${hotel.id} "${hotel.name}"`).join(', ');
+    preErrors.push({
+      row_number: 0,
+      record_id: 'link',
+      message: `hotel ${property.name} looks like another DIMO hotel and waits for the operator`,
+      message_vi: `Khách sạn "${property.name}" có tên gần giống khách sạn đã có trên DIMO: ${names}. Hãy chọn đúng khách sạn ở khung Đồng bộ DIMO trước khi xuất CSV v3.`,
+    });
+    return { preErrors, rows: [], records: [], gaps: [], summary: null };
+  }
   if (!targetHotelId) {
     preErrors.push({
       row_number: 0,
@@ -572,7 +858,7 @@ function buildHotelRecords(db, property, options = {}) {
   // Track emitted shared records within this hotel
   const sourceBySha = new Map(); // sha256 -> { recordId, info }
   let sourceSeq = 0;
-  const ensureSource = ({ sha, filename, mediaType, pageCount, documentKind, title, sourceUrl, stayFrom, stayTo, bookingFrom, bookingTo, textForDetection, signedStatus }) => {
+  const ensureSource = ({ sha, filename, mediaType, pageCount, documentKind, title, sourceUrl, stayFrom, stayTo, bookingFrom, bookingTo, textForDetection, signedStatus, noDatesNote }) => {
     const existing = sourceBySha.get(sha);
     if (existing) return existing;
     sourceSeq++;
@@ -581,7 +867,7 @@ function buildHotelRecords(db, property, options = {}) {
     const validityParts = [];
     if (stayFrom || stayTo) validityParts.push(`Lưu trú: ${stayFrom ?? '?'} đến ${stayTo ?? '?'}`);
     if (bookingFrom || bookingTo) validityParts.push(`Đặt phòng: ${bookingFrom ?? '?'} đến ${bookingTo ?? '?'}`);
-    const validityNote = cleanText(validityParts.join('; ') || 'Nguồn không ghi đầy đủ thời hạn áp dụng.', 2000);
+    const validityNote = cleanText(validityParts.join('; ') || noDatesNote || 'Nguồn không ghi đầy đủ thời hạn áp dụng.', 2000);
     const payload = {
       source_url: cleanText(sourceUrl, 500),
       filename: cleanText(filename, 500) || `source-${sha.slice(0, 8)}.txt`,
@@ -680,40 +966,115 @@ function buildHotelRecords(db, property, options = {}) {
   // Periods map: groupCode -> { recordId, payload }
   const periodEntries = new Map();
   const conflictedPeriodGroups = new Map();
+  const yearOnlyPeriodNotes = new Map();
   const reviewDrafts = [];
-  const ensurePeriod = ({ kind, start, end, label, sourceRef, pageRef, excerpt }) => {
-    const pd = periodDates(start, end);
+  const ensurePeriod = ({ kind, start, end, label, sourceRef, pageRef, excerpt, sourceTexts = [] }) => {
+    const pd = periodDates(start, end, [label, ...sourceTexts, excerpt], { kind });
     const kindPrefix = kind === 'BOOKING_WINDOW' ? 'BOOK'
       : kind === 'HOLIDAY' ? 'HOL'
       : kind === 'PROMOTION_STAY' ? 'PROMO'
       : kind === 'CONTRACT_VALIDITY' ? 'CONTRACT' : 'STAY';
-    const keyBody = pd.date_status === 'EXACT'
-      ? `${pd.start_date.replace(/-/gu, '')}_${pd.end_date.replace(/-/gu, '')}`
-      : `${pd.date_status}_${sha256(`${kind}|${label ?? ''}|${start ?? ''}|${end ?? ''}`).slice(0, 8)}`;
+    // A label that leaves days out ("excl. 24 & 31 Dec") or lists its months is split into rows of one group_code,
+    // none of them containing the other days; days the label names but that cannot be read go to a person.
+    const split = label && !pd.conflict && (kind === 'SEASON' || kind === 'HOLIDAY' || kind === 'PROMOTION_STAY')
+      ? splitPeriodByLabel({ label, start, end })
+      : { kind: 'none' };
+    const keyBody = split.kind === 'split'
+      ? `${(start ?? 'X').replace(/-/gu, '')}_${(end ?? 'X').replace(/-/gu, '')}_S${sha256(`${kind}|${label}`).slice(0, 6)}`
+      : pd.date_status === 'EXACT'
+        ? `${pd.start_date.replace(/-/gu, '')}_${pd.end_date.replace(/-/gu, '')}${split.kind === 'unresolved' ? `_U${sha256(`${kind}|${label}`).slice(0, 6)}` : ''}`
+        : `${pd.date_status}_${sha256(`${kind}|${label ?? ''}|${start ?? ''}|${end ?? ''}`).slice(0, 8)}`;
     const groupCode = `${kindPrefix}_${keyBody}`.toUpperCase().slice(0, 48);
-    if (periodEntries.has(groupCode)) return groupCode;
+    if (periodEntries.has(groupCode)) {
+      const existing = periodEntries.get(groupCode);
+      if (label && !existing._hasExplicitLabel && split.kind === 'none' && existing.payload) {
+        existing.payload.label = cleanText(label, 200) || existing.payload.label;
+        existing.payload.raw_text = pd.raw_text;
+        existing.payload.source_excerpt = cleanText(excerpt || pd.raw_text, 2000);
+        existing.payload.note = pd.note;
+        existing._hasExplicitLabel = true;
+      }
+      return groupCode;
+    }
     const recordId = makeRecordId('per', groupCode.toLowerCase());
     const periodLabel = cleanText(label, 200) || (kind === 'BOOKING_WINDOW'
       ? `Kỳ đặt phòng ${pd.raw_text}`
       : kind === 'HOLIDAY'
         ? `Dịp lễ ${pd.raw_text}`
         : `Kỳ lưu trú ${pd.raw_text}`);
-    periodEntries.set(groupCode, {
-      recordId,
-      payload: {
+    const payload = {
+      source_ref: sourceRef,
+      page_ref: pageRef,
+      source_excerpt: cleanText(excerpt || pd.raw_text, 2000),
+      group_code: groupCode,
+      label: periodLabel,
+      kind,
+      start_date: pd.start_date,
+      end_date: pd.end_date,
+      raw_text: pd.raw_text,
+      date_status: pd.date_status,
+      note: pd.note,
+    };
+    if (split.kind === 'split') {
+      const original = cleanText(label, 200);
+      const segments = split.segments.map((seg, i) => {
+        const spd = periodDates(seg.start, seg.end);
+        return {
+          recordId: makeRecordId('per', `${groupCode.toLowerCase()}_${i + 1}`),
+          payload: {
+            ...payload,
+            label: segmentLabel(seg),
+            start_date: spd.start_date,
+            end_date: spd.end_date,
+            raw_text: cleanText(label, 2000),
+            date_status: spd.date_status,
+            note: cleanText(`Tách từ kỳ "${original}" (${split.reason}).${spd.date_status === 'EXACT' ? '' : ` ${spd.note}`}`, 2000),
+          },
+        };
+      });
+      periodEntries.set(groupCode, { recordId, payload, segments });
+      for (const seg of segments) {
+        if (seg.payload.date_status === 'EXACT' || seg.payload.date_status === 'END_UNSPECIFIED') continue;
+        reviewDrafts.push({
+          kind: 'MISSING',
+          severity: 'WARNING',
+          related_records: [seg.recordId],
+          subject: `Thiếu ngày bắt đầu (${original} · ${seg.payload.label})`,
+          description_vi: `Kỳ "${original}" không ghi ngày bắt đầu, nên phần ${seg.payload.label} chưa dùng được để báo giá theo đêm. Người duyệt cần tìm ngày bắt đầu trong tệp gốc hoặc tin nhắn; không tự đặt ngày.`,
+          source_values: cleanText(label, 2000),
+          source_ref: sourceRef,
+          page_ref: pageRef,
+        });
+      }
+      return groupCode;
+    }
+    periodEntries.set(groupCode, { recordId, payload, _hasExplicitLabel: Boolean(label) });
+    if (pd.yearOnlyNote) yearOnlyPeriodNotes.set(groupCode, pd.yearOnlyNote);
+    if (split.kind === 'unresolved') {
+      reviewDrafts.push({
+        kind: 'AMBIGUITY',
+        severity: 'WARNING',
+        related_records: [recordId],
+        subject: `Ngày bị trừ chưa rõ (${periodLabel})`,
+        description_vi: `${split.reason} Kỳ vẫn giữ nguyên ngày như nguồn, nên các đêm bị trừ có thể hiện hai giá. Người duyệt cần tìm các ngày này trong tệp gốc; không tự đoán.`,
+        source_values: cleanText(label, 2000),
         source_ref: sourceRef,
         page_ref: pageRef,
-        source_excerpt: cleanText(excerpt || pd.raw_text, 2000),
-        group_code: groupCode,
-        label: periodLabel,
-        kind,
-        start_date: pd.start_date,
-        end_date: pd.end_date,
-        raw_text: pd.raw_text,
-        date_status: pd.date_status,
-        note: pd.note,
-      },
-    });
+      });
+    }
+    if (kind === 'HOLIDAY' && pd.date_status === 'EXACT'
+      && (Date.parse(pd.end_date) - Date.parse(pd.start_date)) / 86400000 + 1 > HOLIDAY_SPAN_DAYS) {
+      reviewDrafts.push({
+        kind: 'AMBIGUITY',
+        severity: 'WARNING',
+        related_records: [recordId],
+        subject: `Kỳ lễ chưa ghi ngày cụ thể (${periodLabel})`,
+        description_vi: `Giá lễ "${periodLabel}" đang áp cho cả ${pd.raw_text}, nên mọi đêm trong khoảng này đều có thêm giá lễ. Hợp đồng cần ghi rõ ngày của từng dịp lễ; nếu không có thì báo lại khách sạn, không tự đặt ngày.`,
+        source_values: cleanText(label || excerpt, 2000),
+        source_ref: sourceRef,
+        page_ref: pageRef,
+      });
+    }
     if (pd.conflict) {
       const conflictReason = pd.note || 'Xung đột ngày bắt đầu/kết thúc của giai đoạn áp dụng.';
       conflictedPeriodGroups.set(groupCode, conflictReason);
@@ -727,7 +1088,8 @@ function buildHotelRecords(db, property, options = {}) {
         source_ref: sourceRef,
         page_ref: pageRef,
       });
-    } else if (pd.date_status !== 'EXACT') {
+    } else if (pd.date_status !== 'EXACT' && pd.date_status !== 'END_UNSPECIFIED') {
+      // An open-ended period ("Từ 01/01/2027") is a usable price from its start date: no review item for it.
       reviewDrafts.push({
         kind: 'MISSING',
         severity: 'WARNING',
@@ -750,7 +1112,8 @@ function buildHotelRecords(db, property, options = {}) {
   const seenChargeKeys = new Set();
   const seenPolicyKeys = new Set();
 
-  const extractChargesAndPoliciesFromConditions = ({ conditions, sourceEntry, sourceSlug, version, periodGroup, segment, excerptFallback, pageRef }) => {
+  // chargeLines: surcharge rows of a rate sheet, each one CHARGE of its own type, its source text kept whole.
+  const extractChargesAndPoliciesFromConditions = ({ conditions, sourceEntry, sourceSlug, version, periodGroup, segment, excerptFallback, pageRef, chargeLines = [] }) => {
     if (!conditions || typeof conditions !== 'object') return;
     const excluded = sourceEntry.payload.inclusion !== 'IMPORTABLE';
     let chargeIdx = 0;
@@ -784,6 +1147,11 @@ function buildHotelRecords(db, property, options = {}) {
       chargeIdx++;
       const recordId = makeRecordId('chg', `${sourceSlug}_${type.toLowerCase().slice(0, 12)}_${sha256(dedupeKey).slice(0, 8)}`);
       const unit = detectChargeUnit(text, type, Boolean(money?.percent && !money?.amount));
+      // DIMO (15/12/2026): a surcharge that states no unit stays blocked; amount and wording are kept for the operator.
+      if (unit === 'UNSPECIFIED') {
+        blockedReason = state === 'BLOCKED' && blockedReason ? `${blockedReason} ${CHARGE_NO_UNIT}` : CHARGE_NO_UNIT;
+        state = 'BLOCKED';
+      }
       const includes = /(?:da\s+(?:bao\s+)?gom|bao\s+gom|gom|included)\s+an\s+sang/iu.test(fold(text)) ? 'Ăn sáng' : null;
       charges.push({
         recordId,
@@ -867,6 +1235,7 @@ function buildHotelRecords(db, property, options = {}) {
       });
     };
 
+    for (const { type, text } of chargeLines) addCharge(type, text);
     if (conditions.extra_bed) {
       for (const clause of String(conditions.extra_bed).split(/[;\n]+/u).map(s => s.trim()).filter(Boolean)) {
         if (extractMoneyFromClause(clause)) addCharge('EXTRA_BED', clause);
@@ -912,20 +1281,40 @@ function buildHotelRecords(db, property, options = {}) {
   };
 
   // 2. Process Rate Sheets (Migration 10)
-  const sheets = hasTable(db, 'rate_sheets') ? listRateSheets(db, { propertyId: property.id, limit: 200 }) : [];
+  // rateSheetIds: only these sheets go into the file (one contract per file, e.g. the 2027 contract without the 2026 one).
+  const onlySheets = Array.isArray(options.rateSheetIds) ? new Set(options.rateSheetIds.map(Number)) : null;
+  const sheets = (hasTable(db, 'rate_sheets') ? listRateSheets(db, { propertyId: property.id, limit: 200 }) : [])
+    .filter(sheet => !onlySheets || onlySheets.has(sheet.id));
   for (const sheet of sheets) {
     const firstSource = sheet.sources?.[0] ?? null;
     const mailMeta = firstSource?.mail_file_id ? loadMailFileMeta(db, firstSource.mail_file_id) : null;
     const attMeta = firstSource?.attachment_id ? loadAttachmentMeta(db, firstSource.attachment_id) : null;
-    const docText = mailMeta?.analysis_text ?? attMeta?.doc_text ?? attMeta?.ocr_text ?? '';
+    const zaloMessage = rateSheetMessage(db, sheet);
+    const docText = mailMeta?.analysis_text ?? attMeta?.doc_text ?? attMeta?.ocr_text ?? zaloMessage?.text ?? '';
     const maxLinePage = Math.max(1, ...(sheet.lines ?? []).map(l => Number.isInteger(l.page) ? l.page : 1));
     const sourceUrl = firstSource?.mail_file_id
       ? `zl-dimo://mail-file/${firstSource.mail_file_id}`
       : firstSource?.attachment_id
         ? `zl-dimo://attachment/${firstSource.attachment_id}`
-        : `zl-dimo://rate-sheet/${sheet.id}`;
-    const docKind = sheet.rate_type === 'CONTRACT' ? 'CONTRACT' : 'RATE_SHEET';
+        : zaloMessage
+          ? `zl-dimo://message/${zaloMessage.id}`
+          : `zl-dimo://rate-sheet/${sheet.id}`;
     const evidenceText = (sheet.evidence ?? []).join(' ');
+    // DIMO takes prices from a message only as an ordinary price list, never as a contract or for foreign guests.
+    const docKind = sheet.rate_type === 'CONTRACT' && !zaloMessage ? 'CONTRACT' : 'RATE_SHEET';
+    if (zaloMessage && detectMarketScope(sheet.title, evidenceText, zaloMessage.text).market_scope === 'FOREIGN_MARKET') {
+      reviewDrafts.push({
+        kind: 'SCOPE',
+        severity: 'WARNING',
+        related_records: ['link'],
+        subject: 'Không xuất giá trong tin nhắn dành cho khách nước ngoài',
+        description_vi: `Tin nhắn "${sheet.title ?? sheet.file_name}" ghi giá cho thị trường khách nước ngoài nên không được xuất sang DIMO.`,
+        source_values: cleanText(evidenceText || sheet.file_name, 500),
+        source_ref: null,
+        page_ref: null,
+      });
+      continue;
+    }
     const sourceEntry = ensureSource({
       sha: sheet.file_sha256,
       filename: sheet.file_name,
@@ -938,7 +1327,8 @@ function buildHotelRecords(db, property, options = {}) {
       stayTo: sheet.stay_end,
       bookingFrom: sheet.booking_start,
       bookingTo: sheet.booking_end,
-      textForDetection: [sheet.title, evidenceText, mailMeta?.body, attMeta?.message_body, JSON.stringify(sheet.conditions ?? {})].filter(Boolean).join(' '),
+      noDatesNote: zaloMessage ? 'Tin nhắn không ghi thời hạn' : null,
+      textForDetection: [sheet.title, evidenceText, mailMeta?.body, attMeta?.message_body, zaloMessage?.text, JSON.stringify(sheet.conditions ?? {})].filter(Boolean).join(' '),
     });
 
     const sheetSlug = sheet.sheet_key.slice(0, 12);
@@ -952,6 +1342,7 @@ function buildHotelRecords(db, property, options = {}) {
       sourceRef: sourceEntry.recordId,
       pageRef: 'p1',
       excerpt: sheet.evidence?.[0] ?? sheet.title ?? sheet.file_name,
+      sourceTexts: [sheet.title, ...(sheet.evidence ?? [])],
     });
 
     extractChargesAndPoliciesFromConditions({
@@ -978,10 +1369,50 @@ function buildHotelRecords(db, property, options = {}) {
     }
 
     const sheetRateIds = [];
+    const sheetNotes = conditionNotesCollector();
     const sheetExcludesHolidayIds = [];
     let sheetHasHolidayPeriod = false;
+    const sheetUnspecifiedDayLabels = new Set();
+    let sheetUnspecifiedDayCount = 0;
+    const sheetUnspecifiedDayIds = [];
     for (const line of sheet.lines ?? []) {
       const pageRef = Number.isInteger(line.page) && line.page > 0 ? `p${line.page}` : 'p1';
+      const lineKind = rateLineKind(line);
+      // A combo is an all-in bundle price, not a nightly room price, and DIMO has no place for it yet:
+      // no ROOM_RATE, only a REVIEW_ITEM (kind SCOPE) telling the reviewer it was left out.
+      if (lineKind.kind === 'combo') {
+        reviewDrafts.push({
+          kind: 'SCOPE',
+          severity: 'WARNING',
+          related_records: [sourceEntry.recordId],
+          subject: `Gói combo không xuất thành giá phòng (${line.room})`,
+          description_vi: `Dòng "${line.room}" là giá trọn gói combo, không phải giá một hạng phòng theo đêm, nên không được xuất thành dòng giá phòng. Các dòng giá phòng khác của cùng nguồn vẫn được xuất bình thường.`,
+          source_values: line.excerpt,
+          source_ref: sourceEntry.recordId,
+          page_ref: pageRef,
+        });
+        continue;
+      }
+      // A surcharge or add-on (extra bed, children, meals, holiday surcharge, transfer…) is a CHARGE of its own type.
+      const surchargeCurrency = (line.currency ?? sheet.currency ?? 'VND').toUpperCase();
+      if (lineKind.kind === 'surcharge' && surchargeCurrency === 'VND') {
+        const chargePeriod = ensurePeriod({
+          kind: line.day_type === 'holiday' ? 'HOLIDAY' : 'SEASON',
+          start: line.stay_start ?? sheet.stay_start ?? null,
+          end: line.stay_end ?? sheet.stay_end ?? null,
+          label: line.season || null,
+          sourceRef: sourceEntry.recordId,
+          pageRef,
+          excerpt: line.excerpt,
+          sourceTexts: [line.days, sheet.title, ...(sheet.evidence ?? [])],
+        });
+        extractChargesAndPoliciesFromConditions({
+          conditions: {}, sourceEntry, sourceSlug: sheetSlug, version: sheet.version, periodGroup: chargePeriod,
+          segment: sheetSegment, excerptFallback: line.excerpt, pageRef,
+          chargeLines: [{ type: chargeTypeForLine(line, lineKind), text: chargeClauseForLine(line) }],
+        });
+        continue;
+      }
       const lineCurrency = (line.currency ?? sheet.currency ?? '').toUpperCase();
       if (lineCurrency && lineCurrency !== 'VND') {
         reviewDrafts.push({
@@ -1035,6 +1466,7 @@ function buildHotelRecords(db, property, options = {}) {
         sourceRef: sourceEntry.recordId,
         pageRef,
         excerpt: line.excerpt,
+        sourceTexts: [line.days, sheet.title, ...(sheet.evidence ?? [])],
       });
 
       const lineBookStart = line.booking_start ?? sheet.booking_start ?? null;
@@ -1060,21 +1492,36 @@ function buildHotelRecords(db, property, options = {}) {
       if (bookingWindowGroup && conflictedPeriodGroups.has(bookingWindowGroup)) {
         lineBlockedReasons.push(conflictedPeriodGroups.get(bookingWindowGroup));
       }
+      let unspecifiedDayNote = null;
       if (line.day_type === 'weekday' || line.day_type === 'weekend') {
+        dayApplicability = line.day_type === 'weekday' ? 'WEEKDAY' : 'WEEKEND';
         const normalizedDays = normalizeDaysOfWeek(line.days);
         if (normalizedDays) {
-          dayApplicability = line.day_type === 'weekday' ? 'WEEKDAY' : 'WEEKEND';
           daysOfWeek = normalizedDays;
+        } else if (line.day_type === 'weekday' && sheet.weekday_days) {
+          daysOfWeek = sheet.weekday_days;
+          unspecifiedDayNote = 'Áp dụng từ chủ nhật đến thứ 5.';
         } else {
-          lineBlockedReasons.push('Nguồn ghi giá đầu tuần/cuối tuần nhưng không định nghĩa rõ các thứ trong tuần.');
+          // Owner decision (10/12/2026, Bước 12e): keep WEEKDAY/WEEKEND with null days_of_week as CANDIDATE
+          // and preserve source wording in conditions instead of blocking.
+          daysOfWeek = null;
+          unspecifiedDayNote = unspecifiedDayConditionNote(line.days, line.day_type, line.excerpt);
+          sheetUnspecifiedDayCount++;
+          const labelSrc = cleanText(line.days, 80) && !UNSPECIFIED_DAY_PLACEHOLDER_RE.test(fold(String(line.days)))
+            ? cleanText(line.days, 80)
+            : (SOURCE_DAY_PHRASE_RE.exec(String(line.excerpt ?? ''))?.[0]
+              || (line.day_type === 'weekday' ? 'Trong tuần/Đầu tuần' : 'Cuối tuần'));
+          sheetUnspecifiedDayLabels.add(cleanText(labelSrc, 80));
         }
       }
 
-      if (unitCheck.kind !== 'room_night') {
-        lineBlockedReasons.push(unitCheck.kind === 'missing'
-          ? 'Nguồn chưa ghi rõ đơn vị tính phòng/đêm.'
-          : `Đơn vị tính "${unitCheck.raw}" chưa khớp chuẩn ROOM_NIGHT.`);
+      if (unitCheck.kind === 'unknown') {
+        lineBlockedReasons.push(`Đơn vị tính "${unitCheck.raw}" chưa khớp chuẩn ROOM_NIGHT.`);
       }
+      // No unit in the source (file or Zalo message): none read, or one the reader put in that the source does not state.
+      const unitDefaulted = unitCheck.kind === 'missing'
+        || (unitCheck.kind === 'room_night' && (line.issues ?? []).some(issue => UNIT_NOT_IN_CONTRACT.has(issue)));
+      const defaultUnitNote = unitDefaulted ? DEFAULT_ROOM_NIGHT_NOTE : null;
       if (!lineCurrency) {
         lineBlockedReasons.push('Nguồn chưa ghi rõ đơn vị tiền tệ VND.');
       }
@@ -1083,18 +1530,31 @@ function buildHotelRecords(db, property, options = {}) {
       if (!validPrice) {
         lineBlockedReasons.push('Không đọc được số tiền nguyên dương từ nguồn.');
       }
-      if (line.status === 'needs_review' || (line.issues?.length ?? 0) > 0) {
-        lineBlockedReasons.push(line.issues?.length
-          ? `Dòng giá cần kiểm tra (${line.issues.join(', ')}).`
+      const confirmed = sheet.verification === 'verified';
+      const remainingLineIssues = (line.issues ?? []).filter(issue => !(issue === 'stay_period_missing' && yearOnlyPeriodNotes.has(periodGroup)) &&
+        !(confirmed && isSettledByReview(issue)) && !(unitDefaulted && UNIT_NOT_IN_CONTRACT.has(issue)));
+      const onlyUnitIssues = unitDefaulted && (line.issues ?? []).length > 0 && line.issues.every(issue => UNIT_NOT_IN_CONTRACT.has(issue));
+      const lineNeedsReview = remainingLineIssues.length > 0
+        || (!confirmed && line.status === 'needs_review' && !onlyUnitIssues && !(yearOnlyPeriodNotes.has(periodGroup) && (line.issues ?? []).includes('stay_period_missing')));
+      if (lineNeedsReview) {
+        lineBlockedReasons.push(remainingLineIssues.length
+          ? `Dòng giá cần kiểm tra (${remainingLineIssues.join(', ')}).`
           : 'Dòng giá đang ở trạng thái cần duyệt.');
       }
 
       const lineTax = detectTaxAndService(line.conditions?.taxes_fees, sheet.conditions?.taxes_fees, evidenceText);
-      const lineSegment = detectBookingSegment(line.conditions?.other, sheet.title, evidenceText) !== 'UNSPECIFIED'
-        ? detectBookingSegment(line.conditions?.other, sheet.title, evidenceText)
-        : sheetSegment;
+      const ownLineSegment = detectBookingSegment(line.room, line.occupancy, line.season, line.conditions?.other);
+      const lineSegment = ownLineSegment !== 'UNSPECIFIED' ? ownLineSegment : sheetSegment;
+      const segmentRule = detectSegmentRule(
+        lineSegment,
+        ...(ownLineSegment !== 'UNSPECIFIED'
+          ? [line.room, line.occupancy, line.season, line.conditions?.other]
+          : [line.conditions?.other, sheet.title, sheet.conditions?.other, evidenceText]),
+      );
       const rateKind = line.day_type === 'holiday' ? 'HOLIDAY_REPLACEMENT' : 'BASE_SEASONAL';
-      const holidayRule = detectHolidayRule(line.day_type, line.conditions?.blackout, sheet.conditions?.blackout, evidenceText, line.excerpt);
+      const holidayRule = detectHolidayRule(line.day_type, line.season, line.conditions?.blackout, sheet.conditions?.blackout, evidenceText, line.excerpt);
+      const lineConditions = splitConditionNotes(line.conditions?.other);
+      const yearOnlyNote = yearOnlyPeriodNotes.get(periodGroup) ?? null;
       const occupancy = Number.isInteger(line.guests) && line.guests > 0
         ? `${line.guests} khách`
         : cleanText(line.occupancy, 100);
@@ -1125,14 +1585,14 @@ function buildHotelRecords(db, property, options = {}) {
       const ratePayload = {
         source_ref: sourceEntry.recordId,
         page_ref: pageRef,
-        source_excerpt: cleanText(line.excerpt, 2000),
+        source_excerpt: excerptWithNotes(line.excerpt, lineConditions.notes),
         room_ref: roomRef,
         rate_plan_ref: ratePlanRef,
         period_group: periodGroup,
         rate_kind: rateKind,
         market_scope: sourceEntry.payload.market_scope,
         booking_segment: lineSegment,
-        segment_rule: null,
+        segment_rule: segmentRule,
         booking_window_group: bookingWindowGroup,
         day_applicability: dayApplicability,
         days_of_week: daysOfWeek,
@@ -1146,13 +1606,15 @@ function buildHotelRecords(db, property, options = {}) {
         tax_status: lineTax.tax_status !== 'NOT_STATED' ? lineTax.tax_status : sheetTax.tax_status,
         service_charge_status: lineTax.service_charge_status !== 'NOT_STATED' ? lineTax.service_charge_status : sheetTax.service_charge_status,
         min_stay_nights: minStay,
-        conditions: cleanText(line.conditions?.other, 2000),
+        conditions: cleanText(appendConditionNote(appendConditionNote(appendConditionNote(lineConditions.conditions, unspecifiedDayNote), yearOnlyNote), defaultUnitNote), 2000),
         effective_state: effectiveState,
         blocked_reason: blockedReason,
       };
       // If a previous CSV export is supplied and this exact ROOM_RATE payload already existed in it,
       // preserve its prior record_id so DIMO SKIPs unchanged rates and only CREATEs changed lines.
-      const prevExactId = options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(ratePayload)}`) ?? null;
+      const prevExactId = !options.replaceRevision
+        ? (options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(ratePayload)}`) ?? null)
+        : null;
       const finalRecordId = prevExactId ?? recordId;
       if (effectiveState === 'CANDIDATE') {
         const scopeKey = JSON.stringify([
@@ -1163,6 +1625,8 @@ function buildHotelRecords(db, property, options = {}) {
       }
       roomRates.push({ recordId: finalRecordId, payload: ratePayload });
       sheetRateIds.push(finalRecordId);
+      sheetNotes.add(lineConditions, finalRecordId);
+      if (dayApplicability !== 'ALL_DAYS' && !daysOfWeek) sheetUnspecifiedDayIds.push(finalRecordId);
       if (holidayRule === 'EXCLUDES_HOLIDAYS') sheetExcludesHolidayIds.push(finalRecordId);
 
       if (overlapPrevId) {
@@ -1190,14 +1654,45 @@ function buildHotelRecords(db, property, options = {}) {
       }
     }
 
+    reviewDrafts.push(...sheetNotes.reviews(sourceEntry.recordId));
+
+    // DIMO still sees what the source itself did not prove and that a person confirmed it.
+    const settled = sheet.verification === 'verified' ? [...new Set([...(sheet.issues ?? []), ...lineIssueSet])].filter(isSettledByReview) : [];
+    if (settled.length && !excluded && sheetRateIds.length) {
+      reviewDrafts.push({
+        kind: 'AMBIGUITY',
+        severity: 'WARNING',
+        related_records: [sourceEntry.recordId, ...sheetRateIds],
+        subject: 'Giá do người vận hành xác nhận',
+        description_vi: cleanText('Người vận hành đã so bảng giá với nguồn và xác nhận. Điểm nguồn chưa chứng minh được bằng chữ: ' +
+          settled.map(issue => issue.startsWith('ai: ') ? issue.slice(4).replace(/[.\s]+$/u, '') : rateIssueLabels[issue] ?? issue).join('; ') + '.', 2000),
+        source_values: cleanText(sheet.evidence?.[0] ?? sheet.title ?? sheet.file_name, 500),
+        source_ref: sourceEntry.recordId,
+        page_ref: 'p1',
+      });
+    }
+
     if (sheetExcludesHolidayIds.length > 0 && !sheetHasHolidayPeriod) {
       reviewDrafts.push({
         kind: 'AMBIGUITY',
         severity: 'WARNING',
-        related_records: [sourceEntry.recordId],
+        related_records: [sourceEntry.recordId, ...sheetExcludesHolidayIds],
         subject: 'Ngày lễ chưa liệt kê cụ thể',
         description_vi: "Nguồn ghi 'không áp dụng ngày lễ' nhưng chưa liệt kê cụ thể các mốc ngày lễ.",
         source_values: cleanText(sheet.evidence?.find(e => /lễ|le|holiday/iu.test(e)) ?? 'Không áp dụng ngày lễ', 500),
+        source_ref: sourceEntry.recordId,
+        page_ref: 'p1',
+      });
+    }
+
+    if (sheetUnspecifiedDayCount > 0 && !excluded) {
+      reviewDrafts.push({
+        kind: 'AMBIGUITY',
+        severity: 'WARNING',
+        related_records: [sourceEntry.recordId, ...sheetUnspecifiedDayIds],
+        subject: 'Ngày trong tuần / cuối tuần chưa nêu thứ cụ thể',
+        description_vi: `Tài liệu có ${sheetUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn. Khi days_of_week trống, DIMO áp dụng giá đó cho mọi đêm, kể cả cuối tuần.`,
+        source_values: cleanText([...sheetUnspecifiedDayLabels].join(', '), 500),
         source_ref: sourceEntry.recordId,
         page_ref: 'p1',
       });
@@ -1268,6 +1763,10 @@ function buildHotelRecords(db, property, options = {}) {
       });
 
       const excluded = sourceEntry.payload.inclusion !== 'IMPORTABLE';
+      const promoNotes = conditionNotesCollector();
+      const promoUnspecifiedDayLabels = new Set();
+      let promoUnspecifiedDayCount = 0;
+      const promoUnspecifiedDayIds = [];
       for (let i = 0; i < (promo.rates ?? []).length; i++) {
         const rate = promo.rates[i];
         const excerpt = cleanText(src?.excerpt || `${rate.room} ${rate.price ?? ''}`, 2000);
@@ -1343,19 +1842,28 @@ function buildHotelRecords(db, property, options = {}) {
 
         let dayApp = 'ALL_DAYS';
         let dow = null;
+        let promoUnspecifiedDayNote = null;
         if (rate.conditions?.day_type === 'weekday' || rate.conditions?.day_type === 'weekend') {
+          dayApp = rate.conditions.day_type === 'weekday' ? 'WEEKDAY' : 'WEEKEND';
           const parsedDays = normalizeDaysOfWeek(rate.conditions?.days);
           if (parsedDays) {
-            dayApp = rate.conditions.day_type === 'weekday' ? 'WEEKDAY' : 'WEEKEND';
             dow = parsedDays;
           } else {
-            reasons.push('Nguồn ưu đãi ghi đầu tuần/cuối tuần nhưng chưa nêu rõ các thứ áp dụng.');
+            dow = null;
+            promoUnspecifiedDayNote = unspecifiedDayConditionNote(rate.conditions?.days, rate.conditions.day_type, excerpt);
+            promoUnspecifiedDayCount++;
+            const labelSrc = cleanText(rate.conditions?.days, 80) && !UNSPECIFIED_DAY_PLACEHOLDER_RE.test(fold(String(rate.conditions.days)))
+              ? cleanText(rate.conditions.days, 80)
+              : (SOURCE_DAY_PHRASE_RE.exec(String(excerpt ?? ''))?.[0]
+                || (rate.conditions.day_type === 'weekday' ? 'Trong tuần/Đầu tuần' : 'Cuối tuần'));
+            promoUnspecifiedDayLabels.add(cleanText(labelSrc, 80));
           }
         }
 
         const recordId = makeRecordId('rate', `p${promo.id}_v${promo.version}_l${i + 1}`);
         const rateKind = rate.conditions?.day_type === 'holiday' ? 'HOLIDAY_REPLACEMENT' : 'PROMOTIONAL';
-        const holidayRule = detectHolidayRule(rate.conditions?.day_type, promo.conditions?.blackout, excerpt);
+        const holidayRule = detectHolidayRule(rate.conditions?.day_type, promo.program, promo.conditions?.blackout, excerpt);
+        const rateConditions = splitConditionNotes(rate.conditions?.other);
         let eff = reasons.length ? 'BLOCKED' : 'CANDIDATE';
         let blockedReason = reasons.length ? cleanText(reasons.join(' '), 500) : null;
         let overlapPrevId = null;
@@ -1377,7 +1885,7 @@ function buildHotelRecords(db, property, options = {}) {
         const promoRatePayload = {
           source_ref: sourceEntry.recordId,
           page_ref: 'p1',
-          source_excerpt: excerpt,
+          source_excerpt: excerptWithNotes(excerpt, rateConditions.notes),
           room_ref: roomRef,
           rate_plan_ref: ratePlanRef,
           period_group: ratePeriod,
@@ -1398,11 +1906,13 @@ function buildHotelRecords(db, property, options = {}) {
           tax_status: promoTax.tax_status,
           service_charge_status: promoTax.service_charge_status,
           min_stay_nights: Number.isInteger(promo.conditions?.min_nights) ? promo.conditions.min_nights : null,
-          conditions: cleanText(rate.conditions?.other, 2000),
+          conditions: cleanText(appendConditionNote(appendConditionNote(rateConditions.conditions, promoUnspecifiedDayNote), yearOnlyPeriodNotes.get(ratePeriod) ?? null), 2000),
           effective_state: eff,
           blocked_reason: blockedReason,
         };
-        const prevExactPromoId = options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(promoRatePayload)}`) ?? null;
+        const prevExactPromoId = !options.replaceRevision
+          ? (options.prevRateByPayload?.get(`${hotelRef}\u0000${dumpsPayload(promoRatePayload)}`) ?? null)
+          : null;
         const finalPromoId = prevExactPromoId ?? recordId;
         if (eff === 'CANDIDATE') {
           const scopeKey = JSON.stringify([
@@ -1412,6 +1922,8 @@ function buildHotelRecords(db, property, options = {}) {
           if (seenCandidateScopes.get(scopeKey) === recordId) seenCandidateScopes.set(scopeKey, finalPromoId);
         }
         roomRates.push({ recordId: finalPromoId, payload: promoRatePayload });
+        promoNotes.add(rateConditions, finalPromoId);
+        if (dayApp !== 'ALL_DAYS' && !dow) promoUnspecifiedDayIds.push(finalPromoId);
         if (overlapPrevId) {
           reviewDrafts.push({
             kind: 'OVERLAP',
@@ -1435,6 +1947,19 @@ function buildHotelRecords(db, property, options = {}) {
             page_ref: 'p1',
           });
         }
+      }
+      reviewDrafts.push(...promoNotes.reviews(sourceEntry.recordId));
+      if (promoUnspecifiedDayCount > 0 && !excluded) {
+        reviewDrafts.push({
+          kind: 'AMBIGUITY',
+          severity: 'WARNING',
+          related_records: [sourceEntry.recordId, ...promoUnspecifiedDayIds],
+          subject: 'Ngày trong tuần / cuối tuần chưa nêu thứ cụ thể',
+          description_vi: `Ưu đãi có ${promoUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn. Khi days_of_week trống, DIMO áp dụng giá đó cho mọi đêm, kể cả cuối tuần.`,
+          source_values: cleanText([...promoUnspecifiedDayLabels].join(', '), 500),
+          source_ref: sourceEntry.recordId,
+          page_ref: 'p1',
+        });
       }
     }
   }
@@ -1505,10 +2030,13 @@ function buildHotelRecords(db, property, options = {}) {
     pushRow('RATE_PLAN', entry.recordId, 'CREATE', preserveMetaExcerpt('RATE_PLAN', entry.recordId, entry.payload));
   }
   for (const entry of periodEntries.values()) {
-    pushRow('PERIOD', entry.recordId, 'CREATE', preserveMetaExcerpt('PERIOD', entry.recordId, entry.payload));
+    for (const row of entry.segments ?? [entry]) {
+      pushRow('PERIOD', row.recordId, 'CREATE', preserveMetaExcerpt('PERIOD', row.recordId, row.payload));
+    }
   }
   for (const item of roomRates) pushRow('ROOM_RATE', item.recordId, 'CREATE', item.payload);
   for (const item of charges) pushRow('CHARGE', item.recordId, 'CREATE', item.payload);
+  assignPolicyGroupCodes(policies, periodEntries);
   for (const item of policies) pushRow('POLICY', item.recordId, 'CREATE', item.payload);
 
   // Emit REVIEW_ITEM records with stable deterministic IDs
@@ -1540,6 +2068,54 @@ function buildHotelRecords(db, property, options = {}) {
     'POLICY: check-in/check-out time_value, điều kiện rút ngắn kỳ ở (SHORTENED_STAY), hoàn tiền (REFUND) và giới hạn phân phối (DISTRIBUTION_RESTRICTION) nếu nằm rải rác ngoài trường conditions.',
     'GEO & HOTEL_CORRECTION: zl-dimo chưa thu thập khẳng định hướng biển/khoảng cách biển có chứng cứ theo schema GEO hoặc đề xuất sửa trường DIMO theo HOTEL_CORRECTION.',
   ];
+
+  if (options.replaceRevision || options.prevByHotelAndId || options.prevSourceIds) {
+    const hotelKey = String(targetHotelId || hotelRef);
+    const usedPrevIds = options.prevByHotelAndId?.get(hotelKey) ?? new Map();
+    const prevSourceIds = options.prevSourceIds ?? new Map();
+    const usedNewIds = new Set();
+    const idRemap = new Map();
+    const remapRef = id => idRemap.get(id) ?? id;
+    const isTaken = cand => usedPrevIds.has(cand) || prevSourceIds.has(`${hotelRef}:${cand}`) || usedNewIds.has(cand);
+    const mintFreshId = (baseId, payloadJson) => {
+      const baseSuffix = options.replaceRevision ? `.${options.replaceRevision}` : `_r${sha256(payloadJson).slice(0, 6)}`;
+      let candidate = `${baseId.slice(0, 80 - baseSuffix.length)}${baseSuffix}`;
+      if (isTaken(candidate)) {
+        let seq = 2;
+        while (true) {
+          const seqSuffix = `${baseSuffix}_${seq}`;
+          const next = `${baseId.slice(0, 80 - seqSuffix.length)}${seqSuffix}`;
+          if (!isTaken(next)) { candidate = next; break; }
+          seq++;
+        }
+      }
+      return candidate;
+    };
+    for (let idx = 0; idx < rows.length; idx++) {
+      const [ver, recordType, oldId, hRef, op, payloadStr] = rows[idx];
+      const payload = JSON.parse(payloadStr);
+      if (payload.source_ref) payload.source_ref = remapRef(payload.source_ref);
+      if (payload.same_category_as) payload.same_category_as = remapRef(payload.same_category_as);
+      if (payload.room_ref) payload.room_ref = remapRef(payload.room_ref);
+      if (payload.rate_plan_ref) payload.rate_plan_ref = remapRef(payload.rate_plan_ref);
+      if (payload.from_room_ref) payload.from_room_ref = remapRef(payload.from_room_ref);
+      if (payload.to_room_ref) payload.to_room_ref = remapRef(payload.to_room_ref);
+      if (Array.isArray(payload.applies_to_rooms)) {
+        payload.applies_to_rooms = payload.applies_to_rooms.map(r => (r === 'ALL' ? r : remapRef(r)));
+      }
+      if (Array.isArray(payload.related_records)) {
+        payload.related_records = payload.related_records.map(remapRef);
+      }
+      const payloadJson = dumpsPayload(payload);
+      const prevHit = usedPrevIds.get(oldId) ?? prevSourceIds.get(`${hRef}:${oldId}`) ?? null;
+      const identical = Boolean(prevHit && prevHit.hotel_ref === hRef && prevHit.record_type === recordType && prevHit.payloadJson === payloadJson);
+      const mustMintNew = Boolean(options.replaceRevision || (prevHit && !identical) || usedNewIds.has(oldId));
+      const finalId = mustMintNew ? mintFreshId(oldId, payloadJson) : oldId;
+      if (finalId !== oldId) idRemap.set(oldId, finalId);
+      usedNewIds.add(finalId);
+      rows[idx] = [ver, recordType, finalId, hRef, op, payloadJson];
+    }
+  }
 
   return { preErrors: [], rows, hotelRef, targetHotelId, expectedName, gaps };
 }
@@ -1638,8 +2214,142 @@ function formatReplacementRoomVi(rec, roomNames) {
 function parseRecordsInput(input) {
   if (!input) return [];
   if (Array.isArray(input)) return input;
-  if (typeof input === 'string' && input.trim()) return parseRows(parseCsvText(input)).records;
+  if (typeof input === 'string' && input.trim()) return parseRows(parseCsvText(input.replace(/^\uFEFF/u, ''))).records;
   return [];
+}
+
+function collectReplacementMeta(list) {
+  const hotelNames = new Map();
+  const hotelTargets = new Map();
+  const roomNames = new Map();
+  const originalRoomNames = new Map();
+  const roomCanonicals = new Map();
+  const periodMap = new Map();
+  const periodIntervals = new Map();
+  const periodKinds = new Map();
+  const splitGroups = new Set();
+  const periodLabelSets = new Map();
+  for (const r of list) {
+    if (r.record_type === 'HOTEL_LINK') {
+      if (r.payload?.expected_name) hotelNames.set(r.hotel_ref, r.payload.expected_name);
+      if (r.payload?.target_hotel_id !== undefined && r.payload?.target_hotel_id !== null && r.payload?.target_hotel_id !== '') {
+        hotelTargets.set(r.hotel_ref, String(r.payload.target_hotel_id));
+      }
+    } else if (r.record_type === 'ROOM_CATEGORY') {
+      const key = `${r.hotel_ref}\u0000${r.record_id}`;
+      const norm = r.payload?.normalized_name || r.payload?.original_name || r.record_id;
+      const orig = r.payload?.original_name || r.payload?.normalized_name || 'Hạng phòng chưa có tên';
+      roomNames.set(key, norm);
+      originalRoomNames.set(key, orig);
+      roomCanonicals.set(key, roomCanonicalKey(orig) || roomCanonicalKey(norm));
+    } else if (r.record_type === 'PERIOD' && r.payload?.group_code) {
+      // A period split into rows of one group_code reads as its parts: "01/11/2026 – 23/12/2026; 25/12/2026 – 30/12/2026".
+      const key = `${r.hotel_ref}\u0000${r.payload.group_code}`;
+      const prev = splitGroups.has(key) ? periodMap.get(key) : null;
+      let labelSet = periodLabelSets.get(key);
+      if (!labelSet) {
+        labelSet = new Set();
+        periodLabelSets.set(key, labelSet);
+      }
+      const lbl = r.payload.label ?? null;
+      if (prev) {
+        const nextLabel = (lbl && !labelSet.has(lbl)) ? `${prev.label}; ${lbl}` : prev.label;
+        periodMap.set(key, { ...prev, label: nextLabel, start_date: null, end_date: null });
+      } else {
+        periodMap.set(key, r.payload);
+      }
+      if (lbl) labelSet.add(lbl);
+      splitGroups.add(key);
+      if (r.payload.kind) periodKinds.set(key, r.payload.kind);
+      if (r.payload.start_date || r.payload.end_date) {
+        const listOfBounds = periodIntervals.get(key) ?? [];
+        listOfBounds.push({
+          start: r.payload.start_date ?? '0000-01-01',
+          end: r.payload.end_date ?? '9999-12-31',
+        });
+        periodIntervals.set(key, listOfBounds);
+      }
+    }
+  }
+  return { hotelNames, hotelTargets, roomNames, originalRoomNames, roomCanonicals, periodMap, periodIntervals, periodKinds };
+}
+
+function intervalsOverlap(aList, bList) {
+  for (const a of aList) {
+    for (const b of bList) {
+      if (a.start <= b.end && b.start <= a.end) return true;
+    }
+  }
+  return false;
+}
+
+function isBlockedRackRate(rec) {
+  if (rec?.record_type !== 'ROOM_RATE') return false;
+  const p = rec.payload ?? {};
+  return p.effective_state === 'BLOCKED'
+    && /\b(?:công bố|rack|niêm yết)\b/iu.test(p.blocked_reason ?? p.conditions ?? p.source_excerpt ?? '');
+}
+
+function semanticMatches(oldRec, currRec, prevMeta, currMeta) {
+  if (oldRec.record_type !== currRec.record_type) return false;
+  const oldTarget = prevMeta.hotelTargets.get(oldRec.hotel_ref);
+  const currTarget = currMeta.hotelTargets.get(currRec.hotel_ref);
+  if (oldTarget && currTarget) {
+    if (oldTarget !== currTarget) return false;
+  } else if (oldRec.hotel_ref !== currRec.hotel_ref) {
+    return false;
+  }
+  const op = oldRec.payload ?? {};
+  const np = currRec.payload ?? {};
+  if (oldRec.record_type === 'ROOM_RATE') {
+    if (isBlockedRackRate(oldRec) && np.effective_state === 'CANDIDATE') return false;
+    const oldCanon = prevMeta.roomCanonicals.get(`${oldRec.hotel_ref}\u0000${op.room_ref}`) ?? '';
+    const newCanon = currMeta.roomCanonicals.get(`${currRec.hotel_ref}\u0000${np.room_ref}`) ?? '';
+    if (!oldCanon || oldCanon !== newCanon) return false;
+    if ((op.meal_basis ?? 'UNSPECIFIED') !== (np.meal_basis ?? 'UNSPECIFIED')) return false;
+    const oldKindRate = op.rate_kind ?? 'BASE_SEASONAL';
+    const newKindRate = np.rate_kind ?? 'BASE_SEASONAL';
+    const compatibleKind = oldKindRate === newKindRate
+      || (oldKindRate === 'HOLIDAY_REPLACEMENT' && (newKindRate === 'BASE_SEASONAL' || newKindRate === 'PROMOTIONAL'))
+      || (newKindRate === 'HOLIDAY_REPLACEMENT' && (oldKindRate === 'BASE_SEASONAL' || oldKindRate === 'PROMOTIONAL'))
+      || ((oldKindRate === 'BASE_SEASONAL' || oldKindRate === 'PROMOTIONAL')
+        && (newKindRate === 'BASE_SEASONAL' || newKindRate === 'PROMOTIONAL')
+        && currRec.record_id.startsWith(oldRec.record_id));
+    if (!compatibleKind) return false;
+    const oldMarket = op.market_scope ?? 'UNSPECIFIED';
+    const newMarket = np.market_scope ?? 'UNSPECIFIED';
+    if (oldMarket !== 'UNSPECIFIED' && newMarket !== 'UNSPECIFIED' && oldMarket !== newMarket) return false;
+    if ((op.day_applicability ?? 'ALL_DAYS') !== (np.day_applicability ?? 'ALL_DAYS')) return false;
+    const normDow = v => (v ? (normalizeDaysOfWeek(v) ?? (UNSPECIFIED_DAY_PLACEHOLDER_RE.test(fold(String(v))) ? null : String(v).trim())) : null);
+    if (normDow(op.days_of_week) !== normDow(np.days_of_week)) return false;
+    if (op.occupancy && np.occupancy && op.occupancy !== np.occupancy) return false;
+    const oldKey = `${oldRec.hotel_ref}\u0000${op.period_group ?? ''}`;
+    const newKey = `${currRec.hotel_ref}\u0000${np.period_group ?? ''}`;
+    const oldBounds = prevMeta.periodIntervals.get(oldKey) ?? [];
+    const newBounds = currMeta.periodIntervals.get(newKey) ?? [];
+    if (oldBounds.length && newBounds.length) return intervalsOverlap(oldBounds, newBounds);
+    const oldKind = prevMeta.periodKinds.get(oldKey) ?? null;
+    const newKind = currMeta.periodKinds.get(newKey) ?? null;
+    if (oldKind === 'HOLIDAY' || newKind === 'HOLIDAY') return oldKind === newKind;
+    return true;
+  }
+  if (oldRec.record_type === 'CHARGE') {
+    const typeA = op.charge_type ?? null;
+    const typeB = np.charge_type ?? null;
+    const extraGroup = new Set(['EXTRA_BED', 'EXTRA_PERSON', 'EXTRA_ADULT']);
+    const sameAmount = op.amount && np.amount && String(op.amount) === String(np.amount);
+    const sameType = typeA === typeB
+      || (extraGroup.has(typeA) && extraGroup.has(typeB) && sameAmount)
+      || ((typeA === 'OTHER_SERVICE' || typeB === 'OTHER_SERVICE') && sameAmount);
+    if (!sameType) return false;
+    if (sameAmount) return true;
+    return (op.age_min ?? null) === (np.age_min ?? null)
+      && (op.age_max ?? null) === (np.age_max ?? null);
+  }
+  if (oldRec.record_type === 'POLICY') {
+    return (op.policy_type ?? null) === (np.policy_type ?? null);
+  }
+  return false;
 }
 
 export function buildReplacementList(previousInput, currentInput) {
@@ -1647,22 +2357,8 @@ export function buildReplacementList(previousInput, currentInput) {
   const currRecords = parseRecordsInput(currentInput);
   if (!prevRecords.length || !currRecords.length) return [];
 
-  const hotelNames = new Map();
-  const roomNames = new Map();
-  const periodMap = new Map();
-  const collectMeta = list => {
-    for (const r of list) {
-      if (r.record_type === 'HOTEL_LINK' && r.payload?.expected_name) {
-        hotelNames.set(r.hotel_ref, r.payload.expected_name);
-      } else if (r.record_type === 'ROOM_CATEGORY') {
-        roomNames.set(`${r.hotel_ref}\u0000${r.record_id}`, r.payload?.normalized_name || r.payload?.original_name || r.record_id);
-      } else if (r.record_type === 'PERIOD' && r.payload?.group_code) {
-        periodMap.set(`${r.hotel_ref}\u0000${r.payload.group_code}`, r.payload);
-      }
-    }
-  };
-  collectMeta(prevRecords);
-  collectMeta(currRecords);
+  const prevMeta = collectReplacementMeta(prevRecords);
+  const currMeta = collectReplacementMeta(currRecords);
 
   const TARGET_TYPES = new Set(['ROOM_RATE', 'CHARGE', 'POLICY']);
   const idKey = r => `${r.hotel_ref}\u0000${r.record_type}\u0000${r.record_id}`;
@@ -1690,13 +2386,22 @@ export function buildReplacementList(previousInput, currentInput) {
     const key = replacementScopeKey(currRec);
     const bucket = key ? removedByScope.get(key) : null;
     if (!bucket || !bucket.length) continue;
-    const avail = bucket.filter(oldRec => !consumedPrev.has(idKey(oldRec)));
+    const isCandidate = currRec.payload?.effective_state === 'CANDIDATE';
+    const avail = bucket.filter(oldRec => !consumedPrev.has(idKey(oldRec)) && !(isCandidate && isBlockedRackRate(oldRec)));
     if (!avail.length) continue;
+    const stripRevisionSuffix = id => String(id ?? '').replace(/\.r\d+[a-z0-9_]*$/iu, '');
+    const currBaseId = stripRevisionSuffix(currRec.record_id);
+    const pick = avail.find(oldRec => (oldRec.payload?.effective_state ?? null) === (currRec.payload?.effective_state ?? null)
+        && (currRec.record_id.startsWith(oldRec.record_id) || stripRevisionSuffix(oldRec.record_id) === currBaseId))
+      ?? avail.find(oldRec => currRec.record_id.startsWith(oldRec.record_id) || stripRevisionSuffix(oldRec.record_id) === currBaseId)
+      ?? avail.find(oldRec => (oldRec.payload?.effective_state ?? null) === (currRec.payload?.effective_state ?? null)
+        && oldRec.payload?.source_ref && currRec.payload?.source_ref?.startsWith(oldRec.payload.source_ref))
+      ?? avail.find(oldRec => oldRec.payload?.source_ref && currRec.payload?.source_ref?.startsWith(oldRec.payload.source_ref))
+      ?? avail.find(oldRec => (oldRec.payload?.effective_state ?? null) === (currRec.payload?.effective_state ?? null))
+      ?? avail[0];
     matchedCurr.add(idKey(currRec));
-    for (const oldRec of avail) {
-      consumedPrev.add(idKey(oldRec));
-      pairs.push([oldRec, currRec]);
-    }
+    consumedPrev.add(idKey(pick));
+    pairs.push([pick, currRec]);
   }
 
   // Fallback for CHARGE/POLICY whose threshold/boundary changed (e.g., cancellation days or child age band)
@@ -1722,8 +2427,26 @@ export function buildReplacementList(previousInput, currentInput) {
   for (const [k, newBucket] of looseNew.entries()) {
     const oldBucket = looseOld.get(k);
     if (oldBucket?.length === 1 && newBucket.length === 1) {
+      consumedPrev.add(idKey(oldBucket[0]));
+      matchedCurr.add(idKey(newBucket[0]));
       pairs.push([oldBucket[0], newBucket[0]]);
     }
+  }
+
+  // Cross-source semantic fallback: matches records for the same target hotel even when hotel_ref,
+  // room_ref or split period_group differ (e.g. legacy RECONCILE_FINAL CSV vs zl-dimo v3 export).
+  for (const oldRec of removedList) {
+    if (consumedPrev.has(idKey(oldRec))) continue;
+    const candidates = addedList.filter(currRec => semanticMatches(oldRec, currRec, prevMeta, currMeta));
+    if (!candidates.length) continue;
+    const stripRevisionSuffix = id => String(id ?? '').replace(/\.r\d+[a-z0-9_]*$/iu, '');
+    const oldBaseId = stripRevisionSuffix(oldRec.record_id);
+    const pick = candidates.find(currRec => !matchedCurr.has(idKey(currRec)) && stripRevisionSuffix(currRec.record_id) === oldBaseId)
+      ?? candidates.find(currRec => !matchedCurr.has(idKey(currRec)));
+    if (!pick) continue;
+    consumedPrev.add(idKey(oldRec));
+    matchedCurr.add(idKey(pick));
+    pairs.push([oldRec, pick]);
   }
 
   return pairs.map(([oldRec, currRec]) => {
@@ -1733,25 +2456,73 @@ export function buildReplacementList(previousInput, currentInput) {
     let oldValue = formatRecordValueVi(oldRec);
     let newValue = formatRecordValueVi(currRec);
     if (oldValue === newValue && oldRec.payload?.effective_state !== currRec.payload?.effective_state) {
-      oldValue = `${oldValue} (${oldRec.payload?.effective_state ?? ''})`;
-      newValue = `${newValue} (${currRec.payload?.effective_state ?? ''})`;
+      oldValue = `${oldValue} (${statusText(oldRec.payload?.effective_state)})`;
+      newValue = `${newValue} (${statusText(currRec.payload?.effective_state)})`;
     }
+    // What the operator sees on DIMO's contract tab for each row: room as written in the file, period, price.
+    const screenLine = (rec, meta) => ({
+      room: replacementRoomOnDimo(rec, meta.originalRoomNames),
+      period: replacementPeriodOnDimo(rec, meta.periodMap),
+      price: replacementPriceOnDimo(rec),
+    });
     return {
       record_type: currRec.record_type,
       record_type_label: REPLACEMENT_TYPE_LABELS_VI[currRec.record_type] ?? currRec.record_type,
       hotel_ref: currRec.hotel_ref,
-      hotel_name: hotelNames.get(currRec.hotel_ref) ?? currRec.hotel_ref,
+      hotel_name: currMeta.hotelNames.get(currRec.hotel_ref) ?? prevMeta.hotelNames.get(oldRec.hotel_ref) ?? currRec.hotel_ref,
       old_record_id: oldRec.record_id,
       new_record_id: currRec.record_id,
-      room: formatReplacementRoomVi(currRec, roomNames),
-      period: formatPeriodVi(p.period_group ? periodMap.get(`${currRec.hotel_ref}\u0000${p.period_group}`) : null, p.period_group),
+      room: formatReplacementRoomVi(currRec, currMeta.roomNames),
+      period: formatPeriodVi(p.period_group ? currMeta.periodMap.get(`${currRec.hotel_ref}\u0000${p.period_group}`) : null, p.period_group),
       day_applicability: dayApp,
       days_of_week: dow,
       day_type: dow ? `${dayApp} (${dow})` : dayApp,
       old_value: oldValue,
       new_value: newValue,
+      old_line: screenLine(oldRec, prevMeta),
+      new_line: screenLine(currRec, currMeta),
     };
   });
+}
+
+// Room as DIMO shows it: the original name in the file; charges name the rooms they apply to.
+function replacementRoomOnDimo(rec, originalRoomNames) {
+  const p = rec.payload ?? {};
+  const lookup = ref => originalRoomNames.get(`${rec.hotel_ref}\u0000${ref}`) ?? 'Hạng phòng chưa có tên';
+  if (rec.record_type === 'ROOM_RATE') return lookup(p.room_ref);
+  if (rec.record_type === 'CHARGE') {
+    const kind = REPLACEMENT_TYPE_LABELS_VI.CHARGE + (p.source_excerpt ? ' "' + cleanText(p.source_excerpt, 80) + '"' : '');
+    if (p.from_room_ref && p.to_room_ref) return `${kind} · ${lookup(p.from_room_ref)} → ${lookup(p.to_room_ref)}`;
+    const rooms = Array.isArray(p.applies_to_rooms) ? p.applies_to_rooms : [];
+    const names = rooms.filter(r => r !== 'ALL' && r !== 'UNSPECIFIED').map(lookup);
+    return `${kind} · ${names.length ? names.join(', ') : 'tất cả hạng phòng'}`;
+  }
+  return 'Toàn khách sạn';
+}
+
+// Period as DIMO shows it: the period name, with "dd/mm/yyyy – dd/mm/yyyy" when the dates are known, and the days it covers.
+function replacementPeriodOnDimo(rec, periodMap) {
+  const p = rec.payload ?? {};
+  const period = p.period_group ? periodMap.get(`${rec.hotel_ref}\u0000${p.period_group}`) : null;
+  const label = cleanText(period?.label, 200) || cleanText(period?.raw_text, 200) || 'Toàn bộ thời gian hiệu lực';
+  const start = dateText(period?.start_date);
+  const end = dateText(period?.end_date);
+  const dates = start && end ? `${start} – ${end}` : start ? `từ ${start}` : end ? `đến ${end}` : '';
+  const shown = dates && !(start && label.includes(start)) ? `${label} · ${dates}` : label;
+  const days = p.day_applicability && p.day_applicability !== 'ALL_DAYS'
+    ? statusText(p.day_applicability) + (p.days_of_week ? ' (' + daysText(p.days_of_week) + ')' : '') : '';
+  return [shown, days].filter(Boolean).join(' · ');
+}
+
+// Price as DIMO shows it: "1.500.000 ₫", with the wording in the file after "nguồn:".
+function replacementPriceOnDimo(rec) {
+  const p = rec.payload ?? {};
+  if (rec.record_type === 'POLICY') return cleanText(p.normalized_rule_vi, 240) || 'Chưa có nội dung';
+  const source = cleanText(p.raw_amount_text, 120);
+  const sourceNote = source ? ` (nguồn: ${source})` : '';
+  if (p.amount !== null && p.amount !== undefined && p.amount !== '') return moneyText(p.amount) + sourceNote;
+  if (p.percent !== null && p.percent !== undefined && p.percent !== '') return `${p.percent}%` + sourceNote;
+  return 'Chưa đọc được giá' + sourceNote;
 }
 
 export function replacementsFilenameFor(csvFilename) {
@@ -1764,37 +2535,417 @@ function mdCell(value) {
   return String(value ?? '—').replace(/\|/gu, '\\|').replace(/\r?\n/gu, ' ');
 }
 
-export function formatReplacementsMarkdown(replacements, { csvFilename = null } = {}) {
-  const list = Array.isArray(replacements) ? replacements : [];
-  if (!list.length) return null;
+export function formatReplacementsMarkdown(
+  replacements,
+  {
+    csvFilename = null,
+    currentRecords = null,
+    previousRecords = null,
+    rejectedSources = null,
+    untouchedSources = null,
+    unmatchedItems = null,
+    bulkRejectNote = null,
+  } = {},
+) {
+  // Rows the caller lists as dropped on purpose are never shown as replaced, even if matching paired them.
+  const explicitUnmatchedIds = new Set(
+    (Array.isArray(unmatchedItems) ? unmatchedItems : []).filter(u => u?.old_record_id && !u.omit).map(u => u.old_record_id),
+  );
+  const list = (Array.isArray(replacements) ? replacements : []).filter(x => !explicitUnmatchedIds.has(x.old_record_id));
+  const curr = parseRecordsInput(currentRecords);
+  const prev = parseRecordsInput(previousRecords);
+  // Old rows re-sent with the same record_id are kept (DIMO skips them), so they are never "rejected without replacement".
+  const currIds = new Set(curr.map(r => r.record_id));
+
+  const TARGET_TYPES = new Set(['ROOM_RATE', 'CHARGE', 'POLICY']);
+  const prevDocs = prev.filter(r => r.record_type === 'SOURCE_DOCUMENT');
+  const prevDocById = new Map(prevDocs.map(d => [d.record_id, d]));
+  const formatSourceId = doc => `${doc.hotel_ref}:${doc.record_id}`;
+
+  const matchedOldIds = new Set(list.map(x => x.old_record_id).filter(Boolean));
+  const matchedOldSourceRefs = new Set();
+  for (const rec of prev) {
+    if (matchedOldIds.has(rec.record_id) && rec.payload?.source_ref) {
+      matchedOldSourceRefs.add(rec.payload.source_ref);
+    }
+  }
+
+  let rejectedDocsList = [];
+  if (Array.isArray(rejectedSources)) {
+    rejectedDocsList = rejectedSources.map(item => {
+      if (typeof item === 'string') {
+        const bareId = item.includes(':') ? item.split(':').slice(1).join(':') : item;
+        const doc = prevDocById.get(bareId);
+        return {
+          record_id: doc?.record_id ?? bareId,
+          source_id: doc ? formatSourceId(doc) : item,
+          filename: doc?.payload?.filename ?? '—',
+          document_kind: doc?.payload?.document_kind ?? '—',
+          reason: null,
+        };
+      }
+      const doc = item.record_id ? prevDocById.get(item.record_id) : null;
+      return {
+        record_id: item.record_id ?? doc?.record_id ?? null,
+        source_id: item.source_id ?? (doc ? formatSourceId(doc) : item.record_id ?? '—'),
+        filename: item.filename ?? doc?.payload?.filename ?? '—',
+        document_kind: item.document_kind ?? doc?.payload?.document_kind ?? '—',
+        reason: item.reason ?? null,
+      };
+    });
+  } else if (prevDocs.length && matchedOldSourceRefs.size) {
+    rejectedDocsList = prevDocs
+      .filter(d => matchedOldSourceRefs.has(d.record_id))
+      .map(d => ({
+        record_id: d.record_id,
+        source_id: formatSourceId(d),
+        filename: d.payload?.filename ?? '—',
+        document_kind: d.payload?.document_kind ?? '—',
+        reason: null,
+      }));
+  }
+  const rejectedDocIds = new Set(rejectedDocsList.map(d => d.record_id).filter(Boolean));
+
+  let untouchedDocsList = [];
+  if (Array.isArray(untouchedSources)) {
+    untouchedDocsList = untouchedSources.map(item => {
+      if (typeof item === 'string') {
+        const bareId = item.includes(':') ? item.split(':').slice(1).join(':') : item;
+        const doc = prevDocById.get(bareId);
+        return {
+          source_id: doc ? formatSourceId(doc) : item,
+          filename: doc?.payload?.filename ?? '—',
+          inclusion: doc?.payload?.inclusion ?? '—',
+          note: doc?.payload?.exclusion_reason ?? 'Không thuộc phạm vi thay thế đợt này.',
+        };
+      }
+      const doc = item.record_id ? prevDocById.get(item.record_id) : null;
+      return {
+        source_id: item.source_id ?? (doc ? formatSourceId(doc) : item.record_id ?? '—'),
+        filename: item.filename ?? doc?.payload?.filename ?? '—',
+        inclusion: item.inclusion ?? doc?.payload?.inclusion ?? '—',
+        note: item.note ?? doc?.payload?.exclusion_reason ?? 'Không thuộc phạm vi thay thế đợt này.',
+      };
+    });
+  } else if (prevDocs.length && rejectedDocIds.size) {
+    untouchedDocsList = prevDocs
+      .filter(d => !rejectedDocIds.has(d.record_id))
+      .map(d => ({
+        source_id: formatSourceId(d),
+        filename: d.payload?.filename ?? '—',
+        inclusion: d.payload?.inclusion ?? '—',
+        note: d.payload?.exclusion_reason ?? 'Giữ nguyên, không từ chối tài liệu này.',
+      }));
+  }
+
+  const currReviewsById = new Map(
+    curr.filter(r => r.record_type === 'REVIEW_ITEM').map(r => [r.record_id, r]),
+  );
+  const customUnmatchedById = new Map();
+  if (Array.isArray(unmatchedItems)) {
+    for (const u of unmatchedItems) {
+      if (u?.old_record_id) customUnmatchedById.set(u.old_record_id, u);
+    }
+  }
+
+  const prevById = new Map(prev.map(r => [r.record_id, r]));
+  const prevMeta = prev.length ? collectReplacementMeta(prev) : null;
+  const currReviews = [...currReviewsById.values()];
+  const guessReviewRef = oldRec => {
+    const p = oldRec.payload ?? {};
+    if (p.policy_type === 'RATE_ADJUSTMENT' || /\b(early\s*bird|eb|last\s*minute|stay\s*\d+|long\s*stay|giảm|khuyến\s*mãi|ưu\s*đãi)\b/iu.test(p.normalized_rule_vi ?? '')) {
+      const hit = currReviews.find(rv => rv.payload?.kind === 'MISSING' && /ưu đãi|early\s*bird|chưa nhập/iu.test(rv.payload?.subject ?? ''));
+      if (hit) return `\`${hit.record_id}\` (${hit.payload.kind}: ${hit.payload.subject})`;
+    }
+    if (p.effective_state === 'BLOCKED' && /\b(công bố|rack|niêm yết)\b/iu.test(p.blocked_reason ?? p.conditions ?? p.source_excerpt ?? '')) {
+      return 'Không có `REVIEW_ITEM` (không nhập giá công bố/rack theo quy tắc bước 11)';
+    }
+    return 'Không có `REVIEW_ITEM` tương ứng';
+  };
+  const guessReason = oldRec => {
+    const p = oldRec.payload ?? {};
+    if (oldRec.record_type === 'POLICY' && p.policy_type === 'RATE_ADJUSTMENT') {
+      return 'Ưu đãi giảm giá / điều chỉnh giá không xuất thành dòng chính sách cạnh tranh; chuyển thành `REVIEW_ITEM` `MISSING`.';
+    }
+    if (p.effective_state === 'BLOCKED') {
+      return cleanText(p.blocked_reason, 220) || 'Dòng đang bị chặn ở bản cũ, không nhập lại.';
+    }
+    return 'Không xuất lại trong tệp mới; bị từ chối khi từ chối cả tài liệu cũ.';
+  };
+  const hydrateUnmatched = (u, oldRec) => {
+    if (!oldRec) return u;
+    const doc = prevDocById.get(oldRec.payload?.source_ref);
+    const roomTxt = prevMeta ? replacementRoomOnDimo(oldRec, prevMeta.originalRoomNames) : null;
+    const periodTxt = prevMeta ? replacementPeriodOnDimo(oldRec, prevMeta.periodMap) : null;
+    const priceTxt = replacementPriceOnDimo(oldRec);
+    const rvObj = u?.review_item_id ? currReviewsById.get(u.review_item_id) : null;
+    const reviewNote = u?.review_item_note
+      ?? (rvObj ? `\`${rvObj.record_id}\` (${rvObj.payload?.kind}: ${rvObj.payload?.subject})` : guessReviewRef(oldRec));
+    return {
+      record_type_label: u?.record_type_label ?? (REPLACEMENT_TYPE_LABELS_VI[oldRec.record_type] || oldRec.record_type),
+      old_record_id: u?.old_record_id ?? oldRec.record_id,
+      source_id: u?.source_id ?? (doc ? formatSourceId(doc) : oldRec.payload?.source_ref ?? '—'),
+      summary: u?.summary ?? [roomTxt, periodTxt, priceTxt].filter(Boolean).join(' · '),
+      reason: u?.reason ?? guessReason(oldRec),
+      review_item_note: reviewNote,
+    };
+  };
+
+  let autoUnmatched = [];
+  if (prev.length && rejectedDocIds.size) {
+    for (const oldRec of prev) {
+      if (!TARGET_TYPES.has(oldRec.record_type)) continue;
+      if (matchedOldIds.has(oldRec.record_id)) continue;
+      if (currIds.has(oldRec.record_id)) continue;
+      if (!rejectedDocIds.has(oldRec.payload?.source_ref)) continue;
+      const custom = customUnmatchedById.get(oldRec.record_id);
+      if (custom?.omit) continue;
+      autoUnmatched.push(hydrateUnmatched(custom, oldRec));
+      customUnmatchedById.delete(oldRec.record_id);
+    }
+  }
+  const extraUnmatched = [...customUnmatchedById.values()]
+    .filter(u => !u?.omit)
+    .map(u => hydrateUnmatched(u, prevById.get(u.old_record_id)));
+  const unmatchedList = [...autoUnmatched, ...extraUnmatched];
+
+  if (!list.length && !curr.length && !unmatchedList.length && !rejectedDocsList.length) return null;
+
   const lines = [
     '# Dòng cũ cần từ chối trên DIMO',
     '',
   ];
   if (csvFilename) lines.push(`- Tệp CSV mới: \`${csvFilename}\``);
-  lines.push(`- Số dòng cần từ chối thủ công sau khi duyệt dòng mới: **${list.length}**`);
+  else lines.push('- Tệp CSV mới: **Không xuất tệp CSV thay thế** (chỉ từ chối dữ liệu cũ)');
+  lines.push(`- Số dòng cần đối chiếu thay thế: **${list.length}**`);
+  if (rejectedDocsList.length || prev.length) {
+    lines.push(`- Số dòng cũ bị từ chối theo tài liệu cũ (không có dòng thay thế): **${unmatchedList.length}**`);
+  }
   lines.push('');
-  lines.push('> Lưu ý: CSV v3 không tự vô hiệu hóa dòng cũ đã duyệt trên DIMO. Sau khi áp dụng tệp CSV mới và duyệt dòng mới, người duyệt cần mở từng `record_id` cũ bên dưới trên DIMO và bấm **Từ chối** để tránh trùng phạm vi có hiệu lực.');
+  lines.push(bulkRejectNote
+    ? `> Lưu ý: ${bulkRejectNote}`
+    : '> Lưu ý: Sau khi nhập tệp CSV mới và duyệt đủ dòng giá hợp lệ mới trên DIMO, dùng nút **"Từ chối cả tài liệu này"** cho các tài liệu cũ bên dưới (chỉ bấm sau khi đã duyệt giá mới). Riêng hạng phòng cũ còn được tài liệu khác sử dụng sẽ được DIMO tự giữ lại.');
   lines.push('');
-  lines.push('| STT | Loại | Khách sạn | Hạng phòng | Giai đoạn | Loại ngày | Giá / nội dung cũ → mới | `record_id` cũ (cần từ chối) | `record_id` mới thay thế |');
-  lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
-  list.forEach((item, idx) => {
-    const typeLabel = item.record_type_label || REPLACEMENT_TYPE_LABELS_VI[item.record_type] || item.record_type;
-    lines.push(
-      `| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(item.hotel_name)} | ${mdCell(item.room)} | ${mdCell(item.period)} | ${mdCell(item.day_type)} | ${mdCell(item.old_value)} → ${mdCell(item.new_value)} | \`${mdCell(item.old_record_id)}\` | \`${mdCell(item.new_record_id)}\` |`,
-    );
-  });
-  lines.push('');
+
+  if (rejectedDocsList.length || prev.length) {
+    lines.push(`## Tài liệu cũ cần từ chối (${rejectedDocsList.length})`);
+    lines.push('');
+    if (rejectedDocsList.length) {
+      lines.push('| STT | `source_id` | Tên tệp gốc | Loại tài liệu | Ghi chú |');
+      lines.push('| --- | --- | --- | --- | --- |');
+      rejectedDocsList.forEach((doc, idx) => {
+        lines.push(`| ${idx + 1} | \`${mdCell(doc.source_id)}\` | ${mdCell(doc.filename)} | ${mdCell(doc.document_kind)} | ${mdCell(doc.reason || 'Từ chối cả tài liệu này sau khi duyệt tệp mới')} |`);
+      });
+    } else {
+      lines.push('Không có tài liệu cũ cần từ chối.');
+    }
+    lines.push('');
+
+    lines.push(`## Dòng cũ bị từ chối theo tài liệu cũ (không có dòng thay thế) (${unmatchedList.length})`);
+    lines.push('');
+    if (unmatchedList.length) {
+      lines.push('| STT | Loại | Mã bản ghi cũ | `source_id` cũ | Nội dung cũ | Lý do không thay thế | `REVIEW_ITEM` tương ứng trong tệp mới |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+      unmatchedList.forEach((u, idx) => {
+        lines.push(`| ${idx + 1} | ${mdCell(u.record_type_label)} | \`${mdCell(u.old_record_id)}\` | \`${mdCell(u.source_id)}\` | ${mdCell(u.summary)} | ${mdCell(u.reason)} | ${mdCell(u.review_item_note)} |`);
+      });
+    } else {
+      lines.push('Không có dòng cũ nào bị từ chối mà không có dòng thay thế.');
+    }
+    lines.push('');
+
+    if (untouchedDocsList.length) {
+      lines.push(`## Tài liệu khác của cùng khách sạn không đụng tới (${untouchedDocsList.length})`);
+      lines.push('');
+      lines.push('| STT | `source_id` | Tên tệp gốc | Trạng thái (`inclusion`) | Ghi chú |');
+      lines.push('| --- | --- | --- | --- | --- |');
+      untouchedDocsList.forEach((doc, idx) => {
+        lines.push(`| ${idx + 1} | \`${mdCell(doc.source_id)}\` | ${mdCell(doc.filename)} | ${mdCell(doc.inclusion)} | ${mdCell(doc.note)} |`);
+      });
+      lines.push('');
+    }
+  }
+
+  if (curr.length) {
+    const currMeta = collectReplacementMeta(curr);
+    const currTargets = curr.filter(r => ['ROOM_RATE', 'CHARGE', 'POLICY'].includes(r.record_type));
+    lines.push(`## Bảng dòng mới (${currTargets.length})`);
+    lines.push('');
+    if (currTargets.length) {
+      lines.push('| STT | Loại | Khách sạn | Hạng phòng | Giai đoạn | Giá / nội dung mới | Điều kiện | Trạng thái |');
+      lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+      currTargets.forEach((rec, idx) => {
+        const p = rec.payload ?? {};
+        const typeLabel = REPLACEMENT_TYPE_LABELS_VI[rec.record_type] || rec.record_type;
+        const hotelName = currMeta.hotelNames.get(rec.hotel_ref) ?? rec.hotel_ref;
+        const room = replacementRoomOnDimo(rec, currMeta.originalRoomNames);
+        const period = replacementPeriodOnDimo(rec, currMeta.periodMap);
+        const price = replacementPriceOnDimo(rec);
+        const cond = rec.record_type === 'ROOM_RATE'
+          ? (cleanText(p.conditions, 300) || (p.holiday_rule === 'EXCLUDES_HOLIDAYS' ? 'Trừ ngày lễ' : '—'))
+          : '—';
+        const state = statusText(p.effective_state ?? 'CANDIDATE');
+        lines.push(`| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(hotelName)} | ${mdCell(room)} | ${mdCell(period)} | ${mdCell(price)} | ${mdCell(cond)} | ${mdCell(state)} |`);
+      });
+    } else {
+      lines.push('Không có dòng mới.');
+    }
+    lines.push('');
+  }
+
+  if (list.length) {
+    const lineText = line => [line?.room, line?.period, line?.price].filter(Boolean).join(' · ') || 'Chưa đủ thông tin';
+    const grouped = [];
+    for (const item of list) {
+      const key = JSON.stringify([item.hotel_name, lineText(item.old_line), lineText(item.new_line)]);
+      const found = grouped.find(g => g.key === key);
+      if (found) found.count++;
+      else grouped.push({ key, item, count: 1 });
+    }
+    lines.push(`## Dòng cũ cần từ chối (${list.length})`);
+    lines.push('');
+    lines.push('| STT | Loại | Khách sạn | Hạng phòng (cũ) | Giai đoạn (cũ) | Giá / nội dung cũ | Thao tác | Thay thế bởi |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+    grouped.forEach(({ item, count }, idx) => {
+      const typeLabel = item.record_type_label || REPLACEMENT_TYPE_LABELS_VI[item.record_type] || item.record_type;
+      const oldRoom = item.old_line?.room || item.room;
+      const oldPeriod = item.old_line?.period || item.period;
+      const oldPrice = item.old_line?.price || item.old_value;
+      const action = count > 1 ? `Từ chối ${count} dòng giống nhau` : 'Từ chối';
+      lines.push(
+        `| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(item.hotel_name)} | ${mdCell(oldRoom)} | ${mdCell(oldPeriod)} | ${mdCell(oldPrice)} | ${mdCell(action)} | ${mdCell(lineText(item.new_line))} |`,
+      );
+    });
+    lines.push('');
+
+    lines.push('## Bảng đối chiếu chi tiết theo mã bản ghi');
+    lines.push('');
+    lines.push('| STT | Loại | Khách sạn | Hạng phòng | Giai đoạn | Loại ngày | Giá / nội dung cũ → mới | `record_id` cũ (cần từ chối) | `record_id` mới thay thế |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+    list.forEach((item, idx) => {
+      const typeLabel = item.record_type_label || REPLACEMENT_TYPE_LABELS_VI[item.record_type] || item.record_type;
+      lines.push(
+        `| ${idx + 1} | ${mdCell(typeLabel)} | ${mdCell(item.hotel_name)} | ${mdCell(item.room)} | ${mdCell(item.period)} | ${mdCell(item.day_type)} | ${mdCell(item.old_value)} → ${mdCell(item.new_value)} | \`${mdCell(item.old_record_id)}\` | \`${mdCell(item.new_record_id)}\` |`,
+      );
+    });
+    lines.push('');
+  }
+
+  if (curr.length) {
+    const currMeta = collectReplacementMeta(curr);
+    const reviews = curr.filter(r => r.record_type === 'REVIEW_ITEM');
+    lines.push(`## Các REVIEW_ITEM mới (${reviews.length})`);
+    lines.push('');
+    if (reviews.length) {
+      lines.push('| STT | Khách sạn | Loại | Mức độ | Chủ đề | Chi tiết |');
+      lines.push('| --- | --- | --- | --- | --- | --- |');
+      reviews.forEach((rv, idx) => {
+        const p = rv.payload ?? {};
+        const hotelName = currMeta.hotelNames.get(rv.hotel_ref) ?? rv.hotel_ref;
+        lines.push(`| ${idx + 1} | ${mdCell(hotelName)} | ${mdCell(p.kind)} | ${mdCell(p.severity)} | ${mdCell(p.subject)} | ${mdCell(p.description_vi)} |`);
+      });
+    } else {
+      lines.push('Không có REVIEW_ITEM mới.');
+    }
+    lines.push('');
+  }
+
   return lines.join('\n');
 }
 
-export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, includePromotions = true, includeSupplierUpdates = true, previousCsv = null } = {}) {
+function hotelKeyMap(records) {
+  const map = new Map();
+  for (const r of records) {
+    if (r.record_type === 'HOTEL_LINK' && r.payload?.target_hotel_id !== undefined && r.payload?.target_hotel_id !== null) {
+      const tid = String(r.payload.target_hotel_id).trim();
+      if (tid) map.set(r.hotel_ref, tid);
+    }
+  }
+  return map;
+}
+
+function collectPreviousIdIndex(prevRecords) {
+  const prevTargets = hotelKeyMap(prevRecords);
+  const byHotelAndId = new Map();
+  const bySourceId = new Map();
+  for (const r of prevRecords) {
+    const hotelKey = prevTargets.get(r.hotel_ref) ?? r.hotel_ref;
+    const payloadJson = dumpsPayload(r.payload ?? {});
+    const info = { hotel_ref: r.hotel_ref, hotel_key: hotelKey, record_type: r.record_type, payloadJson };
+    let bucket = byHotelAndId.get(hotelKey);
+    if (!bucket) { bucket = new Map(); byHotelAndId.set(hotelKey, bucket); }
+    bucket.set(r.record_id, info);
+    bySourceId.set(`${r.hotel_ref}:${r.record_id}`, info);
+  }
+  return { byHotelAndId, bySourceId };
+}
+
+export function findPreviousIdCollisions(previousInput, currentInput, { allowIdenticalUnchanged = false } = {}) {
+  const prevRecords = parseRecordsInput(previousInput);
+  const currRecords = parseRecordsInput(currentInput);
+  if (!prevRecords.length || !currRecords.length) return [];
+  const { byHotelAndId, bySourceId } = collectPreviousIdIndex(prevRecords);
+  const currTargets = hotelKeyMap(currRecords);
+  const collisions = [];
+  for (const r of currRecords) {
+    const hotelKey = currTargets.get(r.hotel_ref) ?? r.hotel_ref;
+    const sourceId = `${r.hotel_ref}:${r.record_id}`;
+    const payloadJson = dumpsPayload(r.payload ?? {});
+    const prevById = byHotelAndId.get(hotelKey)?.get(r.record_id) ?? null;
+    const prevBySrc = bySourceId.get(sourceId) ?? null;
+    const hit = prevById || prevBySrc;
+    if (!hit) continue;
+    const identical = hit.hotel_ref === r.hotel_ref && hit.record_type === r.record_type && hit.payloadJson === payloadJson;
+    if (allowIdenticalUnchanged && identical) continue;
+    collisions.push({
+      hotel_key: hotelKey,
+      record_type: r.record_type,
+      record_id: r.record_id,
+      source_id: sourceId,
+      reason: prevById && prevBySrc ? 'record_id_and_source_id_exist' : prevById ? 'record_id_exists' : 'source_id_exists',
+    });
+  }
+  return collisions;
+}
+
+export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, includePromotions = true, includeSupplierUpdates = true, previousCsv = null, replaceRevision = null, rateSheetIds = null } = {}) {
+  const rev = (replaceRevision === null || replaceRevision === undefined || replaceRevision === '')
+    ? null
+    : String(replaceRevision).trim();
+  if (rev !== null && !/^[A-Za-z0-9_-]{1,12}$/u.test(rev)) {
+    return {
+      ok: false,
+      csv: null,
+      filename: null,
+      validation: {
+        ok: false,
+        recordCount: 0,
+        issues: [{
+          row_number: 0,
+          record_id: '',
+          message: 'invalid replaceRevision',
+          message_vi: 'Mã đợt thay thế chỉ được gồm 1–12 ký tự chữ, số, dấu gạch dưới hoặc gạch ngang.',
+        }],
+        warnings: [],
+      },
+      summary: null,
+      replacements: [],
+      replacementsFilename: null,
+      replacementsMarkdown: null,
+      gaps: [],
+    };
+  }
   const prevRateByPayload = new Map();
   const prevMetaByKey = new Map();
   let prevParsedRecords = [];
+  let prevByHotelAndId = null;
+  let prevSourceIds = null;
   if (typeof previousCsv === 'string' && previousCsv.trim()) {
-    const prev = parseRows(parseCsvText(previousCsv));
+    const prev = parseRows(parseCsvText(previousCsv.replace(/^\uFEFF/u, '')));
     prevParsedRecords = prev.records;
+    const idx = collectPreviousIdIndex(prev.records);
+    prevByHotelAndId = idx.byHotelAndId;
+    prevSourceIds = idx.bySourceId;
     for (const rec of prev.records) {
       if (rec.record_type === 'ROOM_RATE') {
         prevRateByPayload.set(`${rec.hotel_ref}\u0000${dumpsPayload(rec.payload)}`, rec.record_id);
@@ -1851,8 +3002,12 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
       expectedName: override.expectedName ?? null,
       includePromotions,
       includeSupplierUpdates,
+      rateSheetIds,
       prevRateByPayload,
       prevMetaByKey,
+      prevByHotelAndId,
+      prevSourceIds,
+      replaceRevision: rev,
     });
     if (built.preErrors.length) {
       preErrors.push(...built.preErrors);
@@ -1929,7 +3084,13 @@ export function exportHotelsV3Csv(db, { propertyIds = [], targetOverrides = {}, 
   const csv = serializeCsvRows(allRows);
   const replacements = prevParsedRecords.length ? buildReplacementList(prevParsedRecords, parsed.records) : [];
   const replacementsFilename = replacements.length ? replacementsFilenameFor(baseName) : null;
-  const replacementsMarkdown = replacements.length ? formatReplacementsMarkdown(replacements, { csvFilename: baseName }) : null;
+  const replacementsMarkdown = replacements.length
+    ? formatReplacementsMarkdown(replacements, {
+        csvFilename: baseName,
+        currentRecords: parsed.records,
+        previousRecords: prevParsedRecords,
+      })
+    : null;
   return {
     ok: true,
     csv,
