@@ -12,8 +12,12 @@ import { startDashboard } from '../src/dashboard.mjs';
 import { collectPushData, pushToDimo } from '../src/dimo-sync.mjs';
 import { exportHotelV3Csv } from '../src/dimo-v3-export.mjs';
 import { answerHotelHold, dimoHotelHold, dimoHotelHolds, moveToKeptHotel, nameDistance, similarHotels } from '../src/hotel-names.mjs';
-import { ensureProperty } from '../src/properties.mjs';
+import { ensureProperty as ensureLocal } from '../src/properties.mjs';
+import { withOffer } from './offer-hotel.mjs';
 import { paths } from '../src/runtime.mjs';
+
+// Every hotel here has an offer tied to it, so the push treats it as a hotel with something to show.
+const ensureProperty = (db, input) => { const row = ensureLocal(db, input); withOffer(db, row.id); return row; };
 
 test('hotel names are compared without accents, and different hotels of one chain stay apart', () => {
   for (const [left, right] of [['Sóng Xanh Tam Coc Resort', 'Sonng Xanh Tam Cốc Resort Ninh Bình'], ['Lá Phong Hạ Long Hotel', 'Lá Phong Hạ Long Bay Hotel'],

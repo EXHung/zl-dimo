@@ -5,19 +5,22 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
 import { openStore, setSetting } from '../src/database.mjs';
-import { buildPushChunks, collectPushData, decideDimoPending, pushPayloadSchema, pushToDimo, readCachedPending } from '../src/dimo-sync.mjs';
+import { buildPushChunks, bumpRateSheetVersions, collectPushData, decideDimoPending, pushPayloadSchema, pushToDimo, readCachedPending } from '../src/dimo-sync.mjs';
 import { dimoPendingPageMarkup, dimoPushResultMarkup, hotelRatesMarkup } from '../frontend/dimo-ui.mjs';
 import { pendingCount } from '../src/manual-scans.mjs';
 import { mapsForSync, placeUrlIssue, savePropertyLocation, confirmPropertyLocation } from '../src/property-maps.mjs';
-import { amountsIn, claimMailFiles, completeMailFile, listRateSheets, mailAiAllowed, mailPendingCount,
+import { amountsIn, claimMailFiles, completeMailFile, listRateSheets, mailAiAllowed, mailPendingCount, ratePageLookup,
   getRateSheet, rateSheetMessage, readMailFile, saveRateSheet, setMailAi, verifyRateSheet } from '../src/rate-sheets.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
 import { paths, sha256 } from '../src/runtime.mjs';
 import { exportHotelV3Csv } from '../src/dimo-v3-export.mjs';
 import { normalizeDaysOfWeek } from '../src/dimo-v3-rules.mjs';
+import { invalidMealPlanLabel, normalizeRateOccupancy, occupancyLabel, v3Occupancy } from '../src/rate-occupancy.mjs';
+import { chargeScopeIssues, disputedRoomUnit, rateHolidayExclusion } from '../src/rate-scope.mjs';
 import { validateCsvText } from '../src/dimo-v3-validate.mjs';
 import { rateLineKind } from '../frontend/rate-line-kind.mjs';
 import { detectPython, runVendorValidator } from './dimo-v3-python.mjs';
+import { withOffer } from './offer-hotel.mjs';
 import { mentionsDate } from '../src/extraction.mjs';
 
 // A Word file is a zip of XML; stored (uncompressed) entries are enough for the reader and the import checks.
@@ -86,6 +89,465 @@ const sheetInput = mailFileId => ({
     { room: 'Deluxe Double', guests: 2, price: 1850000, unit: 'phòng/đêm', excerpt: 'Deluxe Double | 2 | 1.850.000' },
     { room: 'Family Suite', guests: 4, price: 3200000, unit: 'phòng/đêm', excerpt: 'Family Suite | 4 | 3.200.000' },
   ],
+});
+
+async function saleFixture(t, values = []) {
+  const ctx = store(t);
+  const { db, dirs, root } = ctx;
+  const input = sheetInput(1);
+  const bytes = wordFile(['KHÁCH SẠN SÔNG XANH', ...input.sheet_excerpts, ...values], [
+    ['Deluxe Double', '2', '1.850.000'], ['Family Suite', '4', '3.200.000'],
+    ['Giường phụ', '450.000 VNĐ/giường/đêm'],
+  ]);
+  mail(db, dirs, root, { key: 'sale', name: 'sale.docx', bytes,
+    mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'Khách sạn Sông Xanh' });
+  const [file] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, file.mail_file_id);
+  return { ...ctx, input: sheetInput(file.mail_file_id) };
+}
+
+test('Đối chiếu nguyên trích dẫn theo trang PDF, không suy trang từ số tiền hoặc bảng Word', async t => {
+  const { db, input } = await saleFixture(t);
+  const [a, b] = input.lines;
+  const src = ['=== Trang 1 ===', 'Hạng khác | 1.850.000', ...input.sheet_excerpts,
+    '=== Trang 2 ===', a.excerpt, b.excerpt, '=== Trang 4 ===', b.excerpt].join('\r\n');
+  const locate = ratePageLookup(src);
+  assert.deepEqual(locate(a), { page: 2, conflict: false });
+  assert.deepEqual(locate(b), { page: null, conflict: false });
+  assert.equal(locate({ ...b, page: 4 }).conflict, false);
+  assert.equal(locate({ ...a, page: 1 }).conflict, true);
+  assert.equal(ratePageLookup('=== Trang tính: 2 ===\n' + a.excerpt)(a).page, null);
+  db.prepare('UPDATE mail_file_analysis SET text=? WHERE mail_file_id=?').run(src, input.source.mailFileId);
+  a.page = 1;
+  b.page = 2;
+  const saved = saveRateSheet(db, input);
+  assert.ok(saved.issues.includes('excerpt_page_mismatch'));
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+  db.prepare("UPDATE rate_sheet_lines SET issues='[]',status='ok' WHERE sheet_id=?").run(saved.id);
+  db.prepare("UPDATE rate_sheets SET issues='[]' WHERE id=?").run(saved.id);
+  const exp = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.ok(exp.ok, JSON.stringify(exp.validation.issues));
+  const rates = validateCsvText(exp.csv).records.filter(x => x.record_type === 'ROOM_RATE').map(x => x.payload);
+  assert.deepEqual(rates.map(r => r.effective_state), ['BLOCKED', 'CANDIDATE']);
+  assert.match(rates[0].blocked_reason, /trang khác/u);
+});
+
+test('Giá lễ có danh sách đêm in trong nguồn xuất thành từng đợt, phụ thu theo hạng chỉ gắn hạng được nêu', async t => {
+  const dates = 'Giá ngày lễ áp dụng: 01/01, 16-17/04/2027';
+  const { db, input } = await saleFixture(t, [dates, 'Giường phụ 450.000 VNĐ/giường/đêm, chỉ áp dụng hạng Family Suite']);
+  input.sheet_excerpts.push(dates);
+  input.conditions.extra_bed = 'Giường phụ 450.000 VNĐ/giường/đêm (chỉ áp dụng hạng Family Suite)';
+  Object.assign(input.lines[0], { day_type: 'holiday', days: '01/01, 16-17/04/2027' });
+  Object.assign(input.lines[1], { day_type: 'holiday', days: 'Lễ, Tết' });
+  const saved = saveRateSheet(db, input);
+  const exp = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.ok(exp.ok, JSON.stringify(exp.validation?.issues ?? exp.preErrors));
+  const of = type => exp.csv && validateCsvText(exp.csv).records.filter(r => r.record_type === type);
+  const rate = of('ROOM_RATE').find(r => r.payload.amount === '1850000').payload;
+  const nights = of('PERIOD').filter(r => r.payload.group_code === rate.period_group).map(r => [r.payload.start_date, r.payload.end_date]);
+  assert.deepEqual(nights, [['2027-01-01', '2027-01-01'], ['2027-04-16', '2027-04-17']]);
+  assert.equal(rate.effective_state, 'CANDIDATE');
+  const unclear = of('ROOM_RATE').find(r => r.payload.amount === '3200000').payload;
+  assert.equal(unclear.effective_state, 'BLOCKED', 'không có ngày thì vẫn giữ');
+  const suite = of('ROOM_CATEGORY').find(r => r.payload.original_name === 'Family Suite').record_id;
+  const bed = of('CHARGE').find(r => r.payload.amount === '450000').payload;
+  assert.deepEqual([bed.applies_to_rooms, bed.effective_state], [[suite], 'CANDIDATE']);
+});
+
+test('Một lỗi hệ số tiền không khóa giá khác cùng hàng khi xuất V3, kể cả bảng cũ', async t => {
+  const excerpt = 'Deluxe | 1700.000 | 1.350.000';
+  const { db, dirs, input } = await saleFixture(t, [excerpt]);
+  input.lines = [1700000, 1350000].map((price, i) => ({ room: 'Deluxe', guests: i + 1, price, unit: 'phòng/đêm', excerpt }));
+  const saved = saveRateSheet(db, input);
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+  db.prepare("UPDATE rate_sheet_lines SET issues='[]',status='ok' WHERE sheet_id=?").run(saved.id);
+  db.prepare("UPDATE rate_sheets SET issues='[]' WHERE id=?").run(saved.id);
+  const exp = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.ok(exp.ok, JSON.stringify(exp.validation.issues));
+  const rates = validateCsvText(exp.csv).records.filter(x => x.record_type === 'ROOM_RATE').map(x => x.payload);
+  assert.deepEqual(rates.map(r => r.effective_state), ['BLOCKED', 'CANDIDATE']);
+  assert.match(rates[0].blocked_reason, /hệ số tiền/u);
+  assert.ok(collectPushData(db, dirs).localWarnings.some(w => w.code === 'RATE_SHEET_AMBIGUOUS_AMOUNT'));
+});
+
+test('Giới hạn thị trường của bảng cũ chặn cả phòng và giường, không lọt qua V2', async t => {
+  const note='Chỉ áp dụng thị trường Đài Loan & Trung Quốc (INBOUND).';
+  const {db,dirs,input}=await saleFixture(t,[note]);
+  input.title='Domestic';
+  input.conditions.other=note;
+  input.conditions.extra_bed='Giường phụ 450.000 VNĐ/giường/đêm';
+  const saved=saveRateSheet(db,input);
+  verifyRateSheet(db,{id:saved.id,version:saved.version,confirmed:true});
+  const result=exportHotelV3Csv(db,saved.property_id,{targetHotelId:'hotel_test',expectedName:input.property.name});
+  assert.ok(result.ok,JSON.stringify(result.validation.issues));
+  const {records}=validateCsvText(result.csv);
+  const rows=records.filter(r=>['ROOM_RATE','CHARGE'].includes(r.record_type));
+  assert.equal(rows.length,3);
+  assert.ok(rows.every(r=>r.payload.effective_state==='BLOCKED'));
+  assert.ok(collectPushData(db,dirs).localWarnings.some(w=>w.code==='RATE_SHEET_SCOPE_REVIEW'));
+});
+
+test('Ngoại lệ ở điều kiện chung tách kỳ lưu trú, giữ ngày đặt và không cộng khuyến mại', async t => {
+  const note='Đặt 1–8 phòng/đêm. Không áp dụng các ngày 01/01, 02/01, 07/02, 08/02, 09/02/2027. Không áp dụng cùng khuyến mại khác.';
+  const {db,dirs,input}=await saleFixture(t,[note]);
+  input.conditions.other=note;
+  input.booking_start='2027-01-01';
+  input.booking_end='2027-04-30';
+  const saved=saveRateSheet(db,input);
+  verifyRateSheet(db,{id:saved.id,version:saved.version,confirmed:true});
+  const result=exportHotelV3Csv(db,saved.property_id,{targetHotelId:'hotel_test',expectedName:input.property.name});
+  assert.ok(result.ok,JSON.stringify(result.validation.issues));
+  const {records}=validateCsvText(result.csv);
+  const ranges=g=>records.filter(r=>r.record_type==='PERIOD' && r.payload.group_code===g).map(r=>[r.payload.start_date,r.payload.end_date]);
+  const rate=records.find(r=>r.record_type==='ROOM_RATE').payload;
+  assert.equal(rate.segment_rule,'Khách lẻ (FIT) 1–8 phòng');
+  assert.match(rate.conditions,/Không kết hợp ưu đãi/u);
+  assert.deepEqual(ranges(rate.period_group),[['2027-01-03','2027-02-06'],['2027-02-10','2027-04-30']]);
+  assert.deepEqual(ranges(rate.booking_window_group),[['2027-01-01','2027-04-30']]);
+  assert.ok(collectPushData(db,dirs).localWarnings.some(w=>w.code==='RATE_SHEET_SCOPE_REVIEW'));
+});
+
+test('Phân biệt tiêu đề cấu hình phòng với gói ăn và tên chương trình', () => {
+  for (const name of ['Double / Twin', 'TWN/DBL', 'Double hoặc Twin', 'TWIN or DOUBLE']) {
+    assert.equal(occupancyLabel(name), 'Double/Twin');
+  }
+  for (const plan of ['BB', 'HB', 'Triple + breakfast', 'Double Points', 'Twin Deluxe', 'Single supplement', 'Gói Double/Twin có ăn sáng']) {
+    assert.deepEqual(normalizeRateOccupancy({ meal_plan: plan }), { occupancy: null, meal_plan: plan, conflict: false });
+  }
+  assert.deepEqual(normalizeRateOccupancy({ occupancy: 'Double/Twin', meal_plan: 'twin / double' }),
+    { occupancy: 'Double/Twin', meal_plan: null, conflict: false });
+  assert.deepEqual(normalizeRateOccupancy({ occupancy: 'Double/Twin', meal_plan: 'Triple' }),
+    { occupancy: 'Double/Twin', meal_plan: 'Triple', conflict: true });
+  assert.equal(v3Occupancy({ occupancy: 'Triple' }), 'Triple');
+  assert.equal(v3Occupancy({ guests: 2, occupancy: '2 khách' }), '2 khách');
+  assert.equal(v3Occupancy({ guests: 2, occupancy: 'Double' }), 'Double · 2 khách');
+  assert.equal(v3Occupancy({ guests: 2, occupancy: 'Twin' }), 'Twin · 2 khách');
+});
+
+test('Cùng gói ăn sáng giữ các cột Double/Twin và Triple khi lưu, đọc bản cũ, xuất V3 và lập dữ liệu đồng bộ', async t => {
+  const excerpts = ['Deluxe | Double / Twin | 2 | 1.020.000', 'Deluxe | Triple | 1.340.000', 'Superior | Double/Twin | 860.000'];
+  const { db, dirs, input } = await saleFixture(t, excerpts);
+  input.lines = [
+    { room: 'Deluxe', guests: 2, meal_plan: 'Double / Twin', price: 1020000, unit: 'phòng/đêm', excerpt: excerpts[0] },
+    { room: 'Deluxe', meal_plan: 'Triple', price: 1340000, unit: 'phòng/đêm', excerpt: excerpts[1] },
+    { room: 'Superior', occupancy: 'Double/Twin', meal_plan: 'BB', price: 860000, unit: 'phòng/đêm', excerpt: excerpts[2] },
+  ];
+  const saved = saveRateSheet(db, input);
+  assert.equal(saved.verification, 'unverified', JSON.stringify(saved.issues));
+  const raw = () => db.prepare('SELECT occupancy, meal_plan, guests FROM rate_sheet_lines WHERE sheet_id=? ORDER BY position')
+    .all(saved.id).map(x => [x.occupancy, x.meal_plan, x.guests]);
+  assert.deepEqual(raw(), [['Double/Twin', null, 2], ['Triple', null, null], ['Double/Twin', 'BB', null]]);
+  assert.equal(saveRateSheet(db, input).change, 'unchanged');
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+  // Restore a legacy row without rewriting its reviewed file or version.
+  db.prepare("UPDATE rate_sheet_lines SET meal_plan='Triple', occupancy=NULL WHERE sheet_id=? AND position=2").run(saved.id);
+  const exportRecords = () => {
+    const result = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+    assert.equal(result.ok, true, JSON.stringify(result.validation.issues));
+    return validateCsvText(result.csv).records;
+  };
+  const records = exportRecords();
+  const plans = records.filter(r => r.record_type === 'RATE_PLAN').map(r => r.payload);
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].meal_basis, 'BB');
+  assert.doesNotMatch(plans[0].name, /Double|Twin|Triple/iu);
+  const rates = records.filter(r => r.record_type === 'ROOM_RATE').map(r => r.payload);
+  assert.deepEqual(rates.map(r => r.occupancy), ['Double/Twin · 2 khách', 'Triple', 'Double/Twin']);
+  assert.equal(new Set(rates.map(r => r.rate_plan_ref)).size, 1);
+  assert.ok(rates.every(r => r.effective_state === 'CANDIDATE'));
+  const data = collectPushData(db, dirs);
+  assert.equal(data.rateSheets.length, 1, JSON.stringify(data.localWarnings));
+  assert.deepEqual(data.rateSheets[0].lines.map(l => [l.occupancy, l.meal_plan]), [['Double/Twin', undefined], ['Triple', undefined], ['Double/Twin', 'BB']]);
+  assert.equal(getRateSheet(db, saved.id).lines[1].occupancy, 'Triple');
+  assert.deepEqual(raw()[1], [null, 'Triple', null]);
+  db.prepare("UPDATE rate_sheet_lines SET occupancy='Double/Twin' WHERE sheet_id=? AND position=2").run(saved.id);
+  const conflict = collectPushData(db, dirs);
+  assert.equal(conflict.rateSheets.length, 0);
+  assert.ok(conflict.localWarnings.some(w => w.code === 'RATE_SHEET_OCCUPANCY_CONFLICT'));
+  const blocked = exportRecords().filter(r => r.record_type === 'ROOM_RATE').map(r => r.payload);
+  assert.deepEqual(blocked.map(r => r.effective_state), ['CANDIDATE', 'BLOCKED', 'CANDIDATE']);
+  assert.match(blocked[1].blocked_reason, /Cấu hình phòng mâu thuẫn/u);
+  input.lines[1].occupancy = 'Double/Twin';
+  const invalid = saveRateSheet(db, input);
+  assert.equal(invalid.verification, 'needs_review');
+  assert.ok(invalid.issues.some(i => i.includes('Cấu hình phòng mâu thuẫn')));
+  assert.deepEqual(raw()[1], ['Double/Twin', 'Triple', null]);
+});
+
+test('Chỉ tách hai giá khác nhau cùng phòng và cấu hình khi phạm vi lẻ và đoàn đều rõ', async t => {
+  const quotes = ['Deluxe | Double/Twin | 1.120.000', 'Deluxe | Double/Twin | 960.000'];
+  const { db, input } = await saleFixture(t, quotes);
+  const save = (retail, group) => {
+    input.lines = [retail, group].map((other, i) => ({
+      room: 'Deluxe', occupancy: 'Double/Twin', meal_plan: 'BB', conditions: { other },
+      price: i ? 960000 : 1120000, unit: 'phòng/đêm', excerpt: quotes[i],
+    }));
+    return saveRateSheet(db, input);
+  };
+  const saved = save('Khách lẻ (FIT) 1–7 phòng', 'Khách đoàn (GIT) từ 8 phòng');
+  assert.equal(saved.verification, 'unverified', JSON.stringify(saved.issues));
+  const result = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.equal(result.ok, true, JSON.stringify(result.validation.issues));
+  const rates = validateCsvText(result.csv).records.filter(r => r.record_type === 'ROOM_RATE').map(r => r.payload);
+  assert.deepEqual(rates.map(r => [r.booking_segment, r.effective_state]), [['FIT', 'CANDIDATE'], ['GIT', 'CANDIDATE']]);
+  assert.equal(save('FIT', 'GIT').verification, 'unverified');
+  for (const [a, b] of [
+    ['Nhận phòng lúc 14 giờ', 'Gồm nước chào mừng'], ['FIT', 'Gồm ăn sáng'],
+    ['FIT', 'Phí hủy khách đoàn từ 8 phòng'], ['FIT', 'Khách đoàn báo giá riêng'],
+    ['FIT', 'FIT và GIT'], ['FIT', 'Khách lẻ (FIT) dưới 8 phòng'],
+  ]) assert.ok(save(a, b).issues.includes('rate_variant_unlabeled'), a + ' / ' + b);
+});
+
+test('Nhóm, mùa và loại ngày đặt nhầm vào gói ăn phải chờ sửa kể cả bảng cũ đã xác nhận', async t => {
+  for (const scope of ['FIT (1–7 phòng)', 'GIT từ 8 phòng trở lên', 'Khách lẻ', 'High season', 'Mùa đỉnh điểm', 'T6–T7', 'Ngày lễ']) {
+    assert.ok(invalidMealPlanLabel(scope), scope);
+  }
+  for (const plan of ['BB', 'HB', 'RO', 'AI', 'FB', 'BB · FIT', 'GIT bao gồm ăn sáng', 'Summer Weekends + Dinner', 'Ưu đãi cuối tuần']) {
+    assert.equal(invalidMealPlanLabel(plan), null, plan);
+  }
+  const excerpts = ['Superior | FIT | 1.200.000', 'Superior | GIT | 960.000', 'Deluxe | 1.500.000'];
+  const { db, dirs, input } = await saleFixture(t, excerpts);
+  input.lines = ['FIT', 'GIT', 'BB'].map((meal_plan, i) => ({
+    room: i === 2 ? 'Deluxe' : 'Superior', price: [1200000, 960000, 1500000][i],
+    meal_plan, unit: 'phòng/đêm', excerpt: excerpts[i],
+  }));
+  const saved = saveRateSheet(db, input);
+  assert.equal(saved.verification, 'needs_review');
+  assert.ok(saved.issues.some(issue => issue.includes('gói ăn')));
+  const csvRates = () => {
+    const exp = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+    assert.ok(exp.ok, JSON.stringify(exp.validation.issues));
+    return validateCsvText(exp.csv).records.filter(r => r.record_type === 'ROOM_RATE').map(r => r.payload);
+  };
+  const expected = ['BLOCKED', 'BLOCKED', 'CANDIDATE'];
+  assert.deepEqual(csvRates().map(r => r.effective_state), expected);
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+  db.prepare("UPDATE rate_sheet_lines SET issues='[]',status='ok' WHERE sheet_id=?").run(saved.id);
+  db.prepare("UPDATE rate_sheets SET issues='[]' WHERE id=?").run(saved.id);
+  for (const [a,b] of [['FIT', 'GIT'], ['Mùa thấp điểm', 'Cao điểm'], ['Weekday', 'Cuối tuần']]) {
+    db.prepare('UPDATE rate_sheet_lines SET meal_plan=CASE position WHEN 1 THEN ? ELSE ? END WHERE sheet_id=? AND position<=2')
+      .run(a, b, saved.id);
+    const rates = csvRates();
+    assert.deepEqual(rates.map(r => r.effective_state), expected);
+    assert.equal(rates[2].meal_basis, 'BB');
+    assert.ok(rates.slice(0,2).every(r => r.blocked_reason.includes('gói ăn')));
+    const push = collectPushData(db, dirs);
+    assert.equal(push.rateSheets.length, 0);
+    assert.ok(push.localWarnings.some(w => w.code === 'RATE_SHEET_PLAN_SCOPE'));
+  }
+});
+
+test('Hai giá cùng hạng, gói và nhóm chỉ khác ghi chú không được dùng sau xác nhận chung', async t => {
+  const excerpts = ['Suite | 1.700.000', 'Suite | 1.500.000'];
+  const { db, dirs, input } = await saleFixture(t, excerpts);
+  input.lines = excerpts.map((excerpt, i) => ({
+    room: 'Suite', price: i ? 1500000 : 1700000, unit: 'phòng/đêm', excerpt, meal_plan: 'BB',
+    conditions: { other: i ? 'FIT · Nhận phòng lúc 14 giờ' : 'FIT · Có hồ bơi' },
+  }));
+  const saved = saveRateSheet(db, input);
+  assert.ok(saved.issues.includes('rate_variant_unlabeled'));
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+  // Model a legacy import without the new guard. Export must recompute scope.
+  db.prepare("UPDATE rate_sheet_lines SET issues='[]',status='ok' WHERE sheet_id=?").run(saved.id);
+  db.prepare("UPDATE rate_sheets SET issues='[]' WHERE id=?").run(saved.id);
+  const exp = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  const rates = validateCsvText(exp.csv).records.filter(r => r.record_type === 'ROOM_RATE');
+  assert.deepEqual(rates.map(r => r.payload.effective_state), ['BLOCKED', 'BLOCKED']);
+  const push = collectPushData(db, dirs);
+  assert.equal(push.rateSheets.length, 0);
+  assert.ok(push.localWarnings.some(w => w.code === 'RATE_SHEET_AMBIGUOUS_VARIANT'));
+  input.lines[1].meal_plan = 'Ăn sáng';
+  assert.ok(saveRateSheet(db, input).issues.includes('rate_variant_unlabeled'));
+  input.lines[1].meal_plan = 'HB';
+  assert.ok(!saveRateSheet(db, input).issues.includes('rate_variant_unlabeled'));
+});
+
+test('Sale V3 giữ quyền lợi và điều khoản riêng theo phòng, không nhân phí chung hoặc xuất log', async t => {
+  const holiday = 'Phụ thu lễ 600.000 VND (tệp không ghi ngày cụ thể)';
+  const dinners = 'Gala bắt buộc: 01/05 (800k/khách), 02/09 (800k/khách), 31/12 (350k/khách)';
+  const bed = 'Giường phụ 450.000 VNĐ/giường/đêm';
+  const cancel = 'Hủy dưới 3 ngày phạt 50% tiền phòng';
+  const { db, dirs, input } = await saleFixture(t, [holiday, dinners, bed, cancel, 'Tặng trà chiều']);
+  input.conditions.surcharge = holiday + '\n' + dinners;
+  input.conditions.inclusions = 'Đã gồm ăn sáng; OCR: 99%';
+  input.lines[0].conditions = { surcharge: input.conditions.surcharge };
+  input.lines[1].conditions = { inclusions: 'Tặng trà chiều', cancellation: cancel, extra_bed: bed };
+  const saved = saveRateSheet(db, input);
+  assert.equal(saved.condition_review[0].line, null);
+  assert.equal(saved.condition_review[0].pending_charges, 1);
+  assert.equal(getRateSheet(db, saved.id).conditions.inclusions, input.conditions.inclusions);
+  const data = collectPushData(db, dirs);
+  assert.ok(data.localWarnings.some(w => w.code === 'RATE_SHEET_SCOPE_REVIEW'));
+  assert.equal(data.rateSheets.length, 0);
+  const result = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.equal(result.ok, true, JSON.stringify(result.validation.issues));
+  const records = validateCsvText(result.csv).records;
+  const byType = type => records.filter(r => r.record_type === type);
+  const find = id => records.find(r => r.record_id === id).payload;
+  const [deluxe, suite] = byType('ROOM_RATE').map(r => r.payload);
+  assert.doesNotMatch(find(deluxe.rate_plan_ref).inclusions, /trà|OCR/u);
+  assert.match(find(suite.rate_plan_ref).inclusions, /ăn sáng.*trà chiều/u);
+  const fees = byType('CHARGE').map(r => r.payload);
+  assert.equal(fees.length, 5);
+  const extra = fees.find(x => x.charge_type === 'EXTRA_BED');
+  assert.deepEqual(extra.applies_to_rooms, [suite.room_ref]);
+  assert.equal(extra.rate_plan_ref, suite.rate_plan_ref);
+  assert.equal(extra.period_group, suite.period_group);
+  const mixed = fees.filter(x => x.amount === '600000');
+  assert.equal(mixed.length, 1);
+  assert.equal(mixed[0].effective_state, 'BLOCKED');
+  assert.equal(mixed[0].source_excerpt, holiday);
+  const meals = fees.filter(x => x.charge_type === 'MEAL_SUPPLEMENT');
+  assert.deepEqual(meals.map(x => x.amount), ['800000', '800000', '350000']);
+  assert.ok(meals.every(x => x.effective_state === 'BLOCKED' && x.source_excerpt.includes('31/12')));
+  assert.match(meals[1].conditions, /02\/09/u);
+  assert.doesNotMatch(meals[1].conditions, /01\/05|31\/12/u);
+  const policy = byType('POLICY').find(r => r.payload.policy_type === 'CANCELLATION');
+  assert.equal(policy.payload.effective_state, 'BLOCKED');
+  assert.equal(policy.payload.rate_plan_ref, suite.rate_plan_ref);
+  const rateId = byType('ROOM_RATE')[1].record_id;
+  assert.ok(byType('REVIEW_ITEM').some(r => [policy.record_id, rateId].every(id => r.payload.related_records.includes(id))));
+  const python = detectPython();
+  if (python) assert.deepEqual(runVendorValidator(python, [{ name: 'sale', csv: result.csv }])[0].issues ?? [], []);
+});
+
+test('Bản đồng bộ cũ giữ một phí chung, không chép cho mọi phòng hay cắt mất khoản quá dài', async t => {
+  const { db, dirs, input } = await saleFixture(t);
+  input.conditions.inclusions = 'Đã gồm ăn sáng; OCR: 98%';
+  input.lines[1].conditions = { inclusions: input.conditions.inclusions };
+  input.lines.push({ room: 'Giường phụ', unit: 'giường/đêm', price: 450000, excerpt: 'Giường phụ | 450.000 VNĐ/giường/đêm' });
+  let propertyId;
+  const save = () => {
+    const saved = saveRateSheet(db, input);
+    propertyId = saved.property_id;
+    verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+    return collectPushData(db, dirs);
+  };
+  const first = save();
+  const [sheet] = first.rateSheets;
+  assert.ok(sheet, JSON.stringify(first.localWarnings));
+  assert.match(sheet.conditions.extra_bed, /450\.000/u);
+  assert.equal(sheet.conditions.inclusions, 'Đã gồm ăn sáng.');
+  assert.ok(sheet.lines.every(l => !l.conditions));
+  input.lines.at(-1).meal_plan = 'Triple';
+  assert.ok(save().localWarnings.some(w => w.code === 'RATE_SHEET_SCOPE_REVIEW'));
+  const result = exportHotelV3Csv(db, propertyId,
+    { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  const bed = validateCsvText(result.csv).records.find(r => r.record_type === 'CHARGE' && r.payload.amount === '450000');
+  assert.equal(bed.payload.effective_state, 'BLOCKED');
+  assert.match(bed.payload.blocked_reason, /Phạm vi của dòng phụ thu/u);
+  delete input.lines.at(-1).meal_plan;
+  input.lines.at(-1).day_type = 'weekend';
+  assert.ok(save().localWarnings.some(w => w.code === 'RATE_SHEET_SCOPE_REVIEW'));
+  input.lines.pop();
+  for (let i = 0; i < 55; i++) input.lines.push({ room: 'Giường phụ hạng số ' + i, unit: 'giường/đêm',
+    price: 450000, excerpt: 'Giường phụ | 450.000 VNĐ/giường/đêm' });
+  const overflow = save();
+  assert.equal(overflow.rateSheets.length, 0);
+  assert.ok(overflow.localWarnings.some(w => w.code === 'RATE_SHEET_INVALID'));
+});
+
+test('Giá công bố chỉ lưu đối chiếu, không phát sinh giá hợp đồng ở hai đường xuất', async t => {
+  const { db, dirs, input } = await saleFixture(t);
+  input.rate_type = 'PUBLIC';
+  const saved = saveRateSheet(db, input);
+  const push = collectPushData(db, dirs);
+  assert.ok(push.localWarnings.some(w => w.code === 'RATE_SHEET_PUBLIC_REFERENCE'));
+  assert.equal(push.rateSheets.length, 0);
+  assert.equal(getRateSheet(db, saved.id).lines.length, 2);
+  const result = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.equal(result.ok, true, JSON.stringify(result.validation.issues));
+  const { records } = validateCsvText(result.csv);
+  assert.ok(records.some(r => r.record_type === 'REVIEW_ITEM' && /công bố/u.test(r.payload.subject)));
+  assert.ok(!records.some(r => ['ROOM_RATE', 'CHARGE', 'POLICY'].includes(r.record_type)));
+});
+
+test('Nhận diện đúng ngày, ngoại lệ và thứ tự khách sau khi bỏ dấu', () => {
+  const reasons = text => chargeScopeIssues({ text, type: 'CHILD_CHARGE' }).join(' ');
+  for (const text of ['Lưu trú 2 đêm, phụ thu 2 triệu', 'Khách cư trú tại Việt Nam', 'Khách tạm trú tại đây',
+    'Người lớn thứ 3', 'Khách phát sinh không kê giường phụ', 'Trẻ 6–11 tuổi ngủ chung: 200.000 VND/đêm']) {
+    assert.equal(reasons(text), '', text);
+  }
+  for (const text of ['Trẻ em thứ 2', 'Bé thứ hai', '02 TE dưới 12 tuổi', '01 trẻ 6-11 tuổi']) {
+    assert.match(reasons(text), /số trẻ/u, text);
+    assert.doesNotMatch(reasons(text), /theo ngày/u);
+  }
+  for (const text of ['Thứ 6 và Thứ 7', 'Fri/Sat', 'T6-T7', 'Cuối tuần', 'Đêm 31/12/2027', 'Ngày lễ', '2027-01-01']) {
+    assert.match(reasons(text), /theo ngày/u, text);
+  }
+  for (const text of ['Trừ Suite', 'Hạng nhỏ không kê được giường phụ', 'Chỉ áp dụng Deluxe', 'Phòng riêng',
+    'Giường phụ chỉ từ hạng Executive Deluxe trở lên', 'Từ hạng phòng Premier', 'From Club rooms and above']) {
+    assert.match(reasons(text), /hạng phòng/u, text);
+  }
+  assert.equal(reasons('Khách từ 12 tuổi trở lên'), '');
+  assert.equal(chargeScopeIssues({ type: 'EXTRA_BED', text: 'Chỉ từ hạng Executive Deluxe trở lên', room: 'room_executive' }).length, 0);
+  assert.match(reasons('Trả phòng muộn trước 18:00'), /khung giờ/u);
+  assert.match(reasons('Trẻ 5-11 tuổi kê giường phụ'), /cộng hai lần/u);
+  assert.equal(rateHolidayExclusion('Phiếu giảm giá không áp dụng cho ngày lễ.'), null);
+  assert.equal(rateHolidayExclusion('Giường phụ không áp dụng ngày lễ.'), null);
+  assert.equal(disputedRoomUnit('Cần xác nhận phụ thu 100.000 VND/khách/đêm'), false);
+  assert.equal(disputedRoomUnit('Nguồn thiếu đơn vị phòng/đêm.'), false);
+});
+
+test('Điều kiện chung loại trừ lễ, câu hỏi về đơn vị chỉ giữ lại đúng hạng cần duyệt', async t => {
+  const terms = 'Dành cho lữ hành. Không áp dụng cho các ngày lễ, tết.';
+  const question = 'Lưu ý: bảng ghi chung per room per night; cần xác nhận với khách sạn nếu tính theo futon/khách.';
+  const { db, dirs, input } = await saleFixture(t, [terms, question]);
+  input.conditions.other = terms;
+  input.lines[1].conditions = { other: question };
+  const saved = saveRateSheet(db, input);
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+  const result = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.equal(result.ok, true, JSON.stringify(result.validation.issues));
+  const records = validateCsvText(result.csv).records;
+  const [regular, uncertain] = records.filter(r => r.record_type === 'ROOM_RATE').map(r => r.payload);
+  assert.deepEqual([regular.holiday_rule, uncertain.holiday_rule], ['EXCLUDES_HOLIDAYS', 'EXCLUDES_HOLIDAYS']);
+  assert.deepEqual([regular.effective_state, uncertain.effective_state], ['CANDIDATE', 'BLOCKED']);
+  assert.match(uncertain.blocked_reason, /theo khách hoặc giường/u);
+  assert.equal(uncertain.amount, '3200000');
+  assert.ok(collectPushData(db, dirs).localWarnings.some(w => w.code === 'RATE_SHEET_SCOPE_REVIEW'));
+});
+
+test('Phí theo hạng, số trẻ, ngày, giờ hoặc cách ngủ không tự trở thành phí chung', async t => {
+  const bed = 'Giường phụ 450.000 VNĐ/giường/đêm, tối đa 01 giường phụ/phòng';
+  const shared = 'Trẻ >=12 tuổi và người lớn thứ 3 ngủ chung 500.000 VNĐ/người/đêm';
+  const child = 'Trẻ thứ 2 dưới 5 tuổi 200.000 VNĐ/trẻ/đêm';
+  const weekend = 'Phụ thu cuối tuần (thứ 6, thứ 7, phòng riêng) 300.000 VNĐ/phòng/đêm';
+  const holiday = 'Phụ thu lễ Tết từ 02/02 đến 08/02: 350.000 VNĐ/phòng/đêm';
+  const late = 'Trả phòng muộn sau 18:00: 100% giá phòng 1 đêm';
+  const restricted = 'Chỉ áp dụng hạng Suite, không áp dụng Deluxe | 650.000 VNĐ/giường/đêm';
+  const { db, dirs, input } = await saleFixture(t, [bed, shared, child, weekend, holiday, late, restricted]);
+  input.conditions.extra_bed = [bed, shared].join('\n');
+  input.conditions.children = child;
+  input.conditions.surcharge = [weekend, holiday, late].join('\n');
+  input.lines.push({ room: 'Giường phụ', price: 650000, unit: 'giường/đêm', excerpt: restricted });
+  const saved = saveRateSheet(db, input);
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+  const result = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.equal(result.ok, true, JSON.stringify(result.validation.issues));
+  const fees = validateCsvText(result.csv).records.filter(r => r.record_type === 'CHARGE').map(r => r.payload);
+  const standard = fees.find(f => f.source_excerpt === bed);
+  assert.deepEqual([standard.effective_state, standard.max_quantity], ['CANDIDATE', 1]);
+  for (const [quote, reason] of [[shared, /ngủ chung/u], [child, /số trẻ/u], [weekend, /theo ngày/u],
+    [holiday, /theo ngày/u], [late, /khung giờ/u], [restricted, /hạng phòng/u]]) {
+    const fee = fees.find(f => f.source_excerpt === quote);
+    assert.equal(fee?.effective_state, 'BLOCKED', quote);
+    assert.match(fee.blocked_reason, reason);
+  }
+  assert.equal(fees.find(f => f.source_excerpt === shared).age_min, 12);
+  assert.ok(collectPushData(db, dirs).localWarnings.some(w => w.code === 'RATE_SHEET_SCOPE_REVIEW'));
+});
+
+test('Bữa đã miễn, phí hủy dịch vụ và trả sớm không tạo phụ thu lưu trú', async t => {
+  const { db, input } = await saleFixture(t);
+  input.conditions.surcharge = 'Miễn phụ thu cuối tuần cho đoàn\nHủy bữa tối phạt 50% tiền bữa\nTrả phòng sớm phạt 1 đêm';
+  const saved = saveRateSheet(db, input);
+  const result = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'hotel_test', expectedName: input.property.name });
+  assert.equal(result.ok, true);
+  const { records } = validateCsvText(result.csv);
+  assert.ok(!records.some(r => r.record_type === 'CHARGE'));
+  const types = records.filter(r => r.record_type === 'POLICY').map(r => r.payload.policy_type);
+  for (const type of ['INCLUSION', 'CANCELLATION', 'SHORTENED_STAY']) assert.ok(types.includes(type));
 });
 
 test('amounts are read the way Vietnamese rate sheets write them', () => {
@@ -345,6 +807,25 @@ test('rate sheets are pushed apart from promotions, their file is uploaded once 
   assert.equal(resend.items[0].result, 'UNCHANGED');
   assert.equal(uploads.length, 1, 'the file is not uploaded again');
   assert.equal(pushes.at(-1).rate_sheets[0].ref, sheet.ref, 'same ref and version on resend');
+
+  // DIMO keeps a sheet sent before 15/12/2026 "chờ duyệt" and answers UNCHANGED to the same version (DIMO, 17/12/2026).
+  // Only a sheet a person confirmed goes again, as version + 1 under the same external_id; the local version stays.
+  const local = db.prepare('SELECT id,version FROM rate_sheets').get();
+  assert.throws(() => bumpRateSheetVersions(db, [local.id]), /RATE_SHEET_NOT_CONFIRMED/u, 'a sheet that passed checks only is not resent');
+  verifyRateSheet(db, { id: local.id, version: local.version, confirmed: true });
+  const { ensureProperty: addHotel } = await import('../src/properties.mjs');
+  withOffer(db, addHotel(db, { name: 'Khách sạn Khác Có Ưu Đãi', province_city: 'Huế' }).id);
+  assert.equal(collectPushData(db, dirs).hotels.length, 2, 'another hotel would go in a full push');
+  assert.deepEqual(bumpRateSheetVersions(db, [local.id]), [local.id]);
+  const again = await pushToDimo(db, dirs, secretStore, { rateSheetIds: [local.id], clientFactory: () => fake });
+  const body = pushes.at(-1);
+  assert.deepEqual(body.rate_sheets.map(item => [item.external_id, item.version, item.ref]),
+    [[sheet.external_id, local.version + 1, sheet.ref.replace(/:v\d+$/u, ':v' + (local.version + 1))]]);
+  assert.deepEqual(body.hotels.map(hotel => hotel.ref), [sheet.hotel_ref], 'only the hotel of that sheet');
+  assert.deepEqual(body.contracts, []);
+  assert.equal(again.items[0].result, 'UPDATED');
+  assert.equal(db.prepare('SELECT version FROM rate_sheets WHERE id=?').get(local.id).version, local.version, 'the local version is kept');
+  assert.equal(collectPushData(db, dirs).rateSheets[0].version, local.version + 1, 'later pushes keep the higher version');
 });
 
 test('contract v2 replies: a rate sheet waits for its hotel, Maps outcomes are kept, other stores stay out', async t => {
@@ -746,6 +1227,27 @@ test('a message that does not state the unit goes out per room per night with a 
   assert.equal(rateSheetMessage(db, listRateSheets(db)[0]).changed, false);
 });
 
+test('a price with no currency is VND from 10.000 up, with a note; a smaller amount stays blocked (DIMO 17/12/2026)', async t => {
+  const text = priceMessage + '\n🔹 Phòng Mẫu: 45';
+  const { db, input } = await messageStore(t, text);
+  const saved = saveRateSheet(db, { ...input, currency: null,
+    lines: [...messageLines.map(line => ({ ...line, currency: null })),
+      { room: 'Phòng Mẫu', price: 45, unit: 'phòng/đêm', day_type: 'weekday', days: 'Trong tuần', excerpt: 'Phòng Mẫu: 45' }] });
+  verifyRateSheet(db, { id: saved.id, version: saved.version, confirmed: true });
+  const exported = exportHotelV3Csv(db, saved.property_id, { targetHotelId: 'h_song_xanh', expectedName: 'Khách sạn Sông Xanh' });
+  assert.equal(exported.ok, true, JSON.stringify(exported.validation?.issues ?? exported.preErrors));
+  const rates = validateCsvText(exported.csv).records.filter(record => record.record_type === 'ROOM_RATE');
+  const row = amount => rates.find(rate => rate.payload.amount === amount).payload;
+  for (const amount of ['1400000', '1700000', '1900000', '2200000']) {
+    assert.deepEqual([row(amount).effective_state, row(amount).currency], ['CANDIDATE', 'VND'], amount);
+    assert.match(row(amount).conditions, /Hợp đồng không ghi đơn vị tiền; DIMO coi là VND\./u);
+    assert.ok(row(amount).raw_amount_text, 'the amount as written is kept');
+  }
+  assert.equal(row('45').effective_state, 'BLOCKED', 'an amount under 10.000 may be USD');
+  assert.match(row('45').blocked_reason, /đơn vị tiền tệ/u);
+  assert.doesNotMatch(row('45').conditions ?? '', /DIMO coi là VND/u);
+});
+
 test('the CSV of a message sheet has every field DIMO requires and ties its notes to the price rows', async t => {
   const { db, input } = await messageStore(t, priceMessage.replace('📅 Giai đoạn lưu trú: 01/11/2026 - 31/12/2027\n', '').replace('Giá phòng/đêm', 'Giá'));
   const saved = saveRateSheet(db, { ...input, stay_start: null, stay_end: null, rate_type: 'CONTRACT', sheet_excerpts: ['Giá Trong tuần / Thứ 6,7'] });
@@ -796,16 +1298,28 @@ test('prices in a message for foreign guests are not exported', async t => {
   assert.ok(records.some(record => record.record_type === 'REVIEW_ITEM' && /khách nước ngoài/u.test(record.payload.subject)));
 });
 
-test('the push warns before it creates a hotel on DIMO that has no price', async t => {
+test('a new hotel with no approved price, contract or offer stays local; a hotel DIMO already has is still updated', async t => {
   const { dirs, db } = store(t);
   const { ensureProperty } = await import('../src/properties.mjs');
   const hotel = ensureProperty(db, { name: 'Khách sạn Chưa Giá', province_city: 'Ninh Bình' });
-  const warning = () => collectPushData(db, dirs).localWarnings.find(item => item.code === 'HOTEL_WITHOUT_PRICE');
-  assert.match(warning().message, /^1 khách sạn mới[\s\S]*Khách sạn Chưa Giá/u);
-  // Once DIMO has answered about the hotel, the push no longer creates it.
+  const data = () => collectPushData(db, dirs);
+  const warning = () => data().localWarnings.find(item => item.code === 'HOTEL_WITHOUT_PRICE');
+  const ref = 'prop:' + hotel.property_key;
+  assert.match(warning().message, /^1 khách sạn mới chưa gửi lên DIMO[\s\S]*Khách sạn Chưa Giá[\s\S]*Duyệt bảng giá rồi đẩy lại/u);
+  assert.equal(data().hotels.some(item => item.ref === ref), false, 'the empty hotel is not sent');
+  // An offer post tied to the hotel is something to show: the hotel goes.
+  db.exec('PRAGMA foreign_keys=OFF');
+  db.prepare(`INSERT INTO offer_posts(group_id,post_key,first_message_id,sent_at,selection,text_verbatim,content_sha256,state,ai_label,
+    ai_confidence,hotel_hints,created_at,updated_at) VALUES ('g','p',1,'2026-12-17T00:00:00Z','{}','x','x','ready','offer',0.9,?,'2026-12-17T00:00:00Z','2026-12-17T00:00:00Z')`)
+    .run(JSON.stringify([{ name: hotel.name, property_id: hotel.id }]));
+  assert.equal(data().hotels.some(item => item.ref === ref), true, 'a hotel with an offer goes');
+  db.prepare('DELETE FROM offer_posts').run();
+  db.exec('PRAGMA foreign_keys=ON');
+  // Once DIMO has answered about the hotel, it is a known hotel and its profile is updated as before.
   db.prepare("INSERT INTO dimo_item_results(ref,kind,result,dimo_id,updated_at) VALUES (?,'hotel','CREATED','h_1','2026-12-11T00:00:00.000Z')")
-    .run('prop:' + hotel.property_key);
+    .run(ref);
   assert.equal(warning(), undefined);
+  assert.equal(data().hotels.some(item => item.ref === ref), true);
 });
 
 test('migration 13 keeps the sources of the rate sheets already saved', async t => {
@@ -841,4 +1355,34 @@ test('migration 13 keeps the sources of the rate sheets already saved', async t 
 test('a day list that writes "Thứ" once keeps every day', () => {
   for (const [text, days] of [['Thứ 6, 7', 'FRI,SAT'], ['T6,7', 'FRI,SAT'], ['CN, T2-5', 'SUN,MON,TUE,WED,THU'], ['Đầu tuần (CN-T5)', 'SUN,MON,TUE,WED,THU'],
     ['6, 7', null], ['24/11/2027', null], ['T6, 02/7', 'FRI']]) assert.equal(normalizeDaysOfWeek(text), days, text);
+});
+
+test('a Maps app short link is opened to the place link it points to; anything else stays as typed', async () => {
+  const { expandMapsShortLink } = await import('../src/property-maps.mjs');
+  const place = 'https://www.google.com/maps/place/Khach+San+Thu/@16.0544,108.2022,17z/data=!3m1!4b1!4m6!3m5!1s0x0:0x1!8m2!3d16.05!4d108.20';
+  const hops = new Map([
+    ['https://maps.app.goo.gl/AbCdEf123', 'https://goo.gl/maps/hop2'],
+    ['https://goo.gl/maps/hop2', place + '?entry=tts&g_ep=Eg&skid=x-y'],
+    ['https://maps.app.goo.gl/loop', 'https://maps.app.goo.gl/loop'],
+    ['https://maps.app.goo.gl/elsewhere', 'https://example.test/maps/place/x'],
+  ]);
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push([url, options.redirect]);
+    const location = hops.get(url);
+    return { status: location ? 302 : 404, headers: { get: name => name === 'location' ? location ?? null : null } };
+  };
+  const expanded = await expandMapsShortLink('https://maps.app.goo.gl/AbCdEf123', { fetchImpl });
+  assert.equal(expanded, place, 'share tracking is dropped');
+  assert.equal(placeUrlIssue(expanded), null);
+  assert.ok(calls.every(([, redirect]) => redirect === 'manual'), 'each hop is checked before it is followed');
+  for (const link of ['https://maps.app.goo.gl/loop', 'https://maps.app.goo.gl/elsewhere', 'https://maps.app.goo.gl/missing']) {
+    await assert.rejects(expandMapsShortLink(link, { fetchImpl }), /MAPS_SHORT_LINK_UNRESOLVED/u, link);
+  }
+  await assert.rejects(expandMapsShortLink('https://maps.app.goo.gl/x', { fetchImpl: async () => { throw new Error('offline'); } }),
+    /MAPS_SHORT_LINK_UNRESOLVED/u);
+  calls.length = 0;
+  assert.equal(await expandMapsShortLink(place, { fetchImpl }), place);
+  assert.equal(await expandMapsShortLink('không phải link', { fetchImpl }), 'không phải link');
+  assert.equal(calls.length, 0, 'only short links are opened');
 });

@@ -50,6 +50,35 @@ export function placeUrlIssue(value) {
   return 'maps_url_not_place';
 }
 
+const shortHosts = new Set(['maps.app.goo.gl', 'goo.gl']);
+const trackingParams = ['entry', 'g_ep', 'skid', 'g_st', 'shorturl'];
+
+// The Maps app shares short links (maps.app.goo.gl). DIMO wants the place link itself, so follow the short link's
+// redirects (at most 3, only through goo.gl to a Google Maps host) and keep the place URL without share tracking.
+// Any other link is returned as it is.
+export async function expandMapsShortLink(value, { fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+  let current;
+  try { current = new URL(value); } catch { return value; }
+  if (current.protocol !== 'https:' || !shortHosts.has(current.hostname)) return value;
+  for (let hop = 0; hop < 3; hop++) {
+    let response;
+    try {
+      response = await fetchImpl(current.href, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+    } catch { throw new Error('MAPS_SHORT_LINK_UNRESOLVED'); }
+    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+    if (!location) throw new Error('MAPS_SHORT_LINK_UNRESOLVED');
+    const next = new URL(location, current);
+    if (next.protocol !== 'https:') throw new Error('MAPS_SHORT_LINK_UNRESOLVED');
+    if (googleHosts.has(next.hostname)) {
+      for (const key of trackingParams) next.searchParams.delete(key);
+      return next.href;
+    }
+    if (!shortHosts.has(next.hostname)) throw new Error('MAPS_SHORT_LINK_UNRESOLVED');
+    current = next;
+  }
+  throw new Error('MAPS_SHORT_LINK_UNRESOLVED');
+}
+
 const words = value => fold(String(value ?? '')).replace(/[^a-z0-9]+/gu, ' ').trim().split(' ').filter(Boolean);
 const generic = new Set(['khach', 'san', 'hotel', 'resort', 'spa', 'and', 'the', 'homestay', 'villa', 'boutique', 'tp', 'thanh', 'pho',
   'tinh', 'quan', 'huyen', 'phuong', 'xa', 'duong', 'so', 'viet', 'nam', 'vietnam', 'city', 'province', 'street', 'road', 'ward']);

@@ -12,6 +12,7 @@ import { ensureProperty } from '../src/properties.mjs';
 import { sniffImage } from '../src/photo-images.mjs';
 import { photoRef, photoSourceUrl, runRoomPhotoTask, scanAlbum, setPropertyAlbum } from '../src/room-photos.mjs';
 import { createSharePointClient, SHAREPOINT_MAX_DOWNLOAD } from '../src/sharepoint.mjs';
+import { withOffer } from './offer-hotel.mjs';
 import { paths, sha256 } from '../src/runtime.mjs';
 
 const spShareUrl = 'https://contoso-my.sharepoint.com/:f:/p/sales/IgTestFolderToken123?e=AbCdEf';
@@ -116,6 +117,7 @@ test('parsePhotoAlbumUrl accepts SharePoint folders while keeping parseAlbumUrl 
   const { dirs, db } = store(t);
   const prop = ensureProperty(db, { name: "A'dor Hotel & Spa Quy Nhơn", province_city: 'Gia Lai' });
   setPropertyAlbum(db, { id: prop.id, gdrive_album_url: spShareUrl, confirmed: true });
+  withOffer(db, prop.id);
   const push = collectPushData(db, dirs);
   const pushedHotel = push.hotels.find(h => h.name === prop.name);
   assert.equal('gdrive_album_url' in pushedHotel, false, 'SharePoint URL must not leak into gdrive_album_url on DIMO push');
@@ -217,7 +219,8 @@ test('runRoomPhotoTask and scanAlbum download, cache by modified time/size, and 
 
   const saved = db.prepare('SELECT file_id, resource_key, local_status FROM room_photos WHERE property_id=?').get(prop.id);
   assert.equal(photoRef(saved.file_id), 'sp:' + uid1);
-  assert.match(photoSourceUrl(saved.file_id, saved.resource_key), /^https:\/\/contoso-my\.sharepoint\.com\/.*onedrive\.aspx/u);
+  // DIMO takes Google Drive links only (17/12/2026): a SharePoint photo is sent without source_url.
+  assert.equal(photoSourceUrl(saved.file_id, saved.resource_key), null);
 
   const second = await scanAlbum(db, dirs, { propertyId: prop.id, drive: clientFactory(), images: fakeImages() });
   assert.equal(second.cached, 1);

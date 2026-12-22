@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -92,4 +92,87 @@ test('the pending list returned after a decision keeps the file links of the car
   assert.equal(stale.pending.local_file.id, 1, 'DIMO\'s newer copy of one card also opens its file');
 
   assert.deepEqual(pendingReplyWithFiles(db, { ok: false, stale: true, pending: null }), { ok: false, stale: true, pending: null });
+});
+
+test('pending items DIMO marks with an API key id are shown, also after the key is replaced; other stores\' items stay hidden', async t => {
+  const { ownPending } = await import('../src/dimo-sync.mjs');
+  const { setSetting } = await import('../src/database.mjs');
+  const db = store(t);
+  setSetting(db, 'dimo_namespace', '00000000-0000-4000-8000-000000000001');
+  setSetting(db, 'dimo_connection', { key_id: 'zlk_0123456789abcdef', scopes: [] });
+  const items = [
+    { pending_id: 'a', namespace: '00000000-0000-4000-8000-000000000001' },
+    { pending_id: 'b', namespace: 'zlk_0123456789abcdef' },
+    { pending_id: 'c' },
+    { pending_id: 'd', namespace: 'other-store' },
+    { pending_id: 'e', namespace: 'zlk_fedcba9876543210' },
+    { pending_id: 'f', namespace: '00000000-0000-4000-8000-000000000002' },
+  ];
+  assert.deepEqual(ownPending(db, items).map(item => item.pending_id), ['a', 'b', 'c', 'e']);
+});
+
+test('when DIMO refuses "Thay hợp đồng" the page says DIMO\'s code instead of a vague error', { skip: process.env.DIMO_TEST_BROWSER !== '1' }, async t => {
+  const { startDashboard } = await import('../src/dashboard.mjs');
+  const { setSetting } = await import('../src/database.mjs');
+  const { DimoApiError } = await import('../src/dimo-client.mjs');
+  const { skipAutoTours } = await import('./tour-helper.mjs');
+  const { looksLikeCode } = await import('../frontend/friendly-text.mjs');
+  const { chromium } = await import('playwright');
+  const root = mkdtempSync(join(tmpdir(), 'dimo-decide-error-'));
+  const db = openStore(paths('mock', root));
+  let dashboard = null;
+  let browser = null;
+  t.after(async () => {
+    try { await browser?.close(); } catch {}
+    try { await dashboard?.close(); } catch {}
+    try { db.close(); } catch {}
+    rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  });
+  skipAutoTours(db);
+  setSetting(db, 'dimo_connection', { base_url: 'http://127.0.0.1:9', key_id: 'zlk_0123456789abcdef', scopes: [] });
+  setSetting(db, 'dimo_namespace', '00000000-0000-4000-8000-000000000001');
+  const item = (id, filename) => ({ pending_id: id, namespace: 'zlk_fedcba9876543210', kind: 'contract', ref: 'file:' + id, reason: 'CONTRACT_ACTIVE_EXISTS',
+    actions: ['REPLACE', 'KEEP_BOTH', 'SKIP'], incoming: { filename, valid_from: '2027-01-01', valid_to: '2027-12-31' },
+    hotel: { name: 'Khách sạn Thử' }, existing_contracts: [], message: 'Khách sạn "Khách sạn Thử" đã có hợp đồng còn hiệu lực. Thay hay giữ cả hai?' });
+  const decided = [];
+  const client = {
+    getPending: async () => ({ items: [item('pd_a', 'HOP DONG A.pdf'), item('pd_b', 'HOP DONG B.pdf')] }),
+    decidePending: async (id, body) => {
+      decided.push([id, body.action]);
+      if (id === 'pd_a') throw new DimoApiError('DIMO_HTTP_500', { status: 500 });
+      throw new DimoApiError('PENDING_NOT_FOUND', { status: 404, dimoMessage: 'Mục này không còn chờ xác nhận.' });
+    },
+    listPromotions: async () => ({ items: [] }),
+    searchHotels: async () => ({ items: [], total: 0, page: 1, per_page: 100 }),
+  };
+  dashboard = await startDashboard(paths('mock', root), { port: 0, dimoSecretStore: { read: async () => 'synthetic', has: async () => true },
+    dimoClientFactory: () => client });
+  browser = await chromium.launch({ channel: 'chrome', headless: true });
+  const page = await browser.newPage();
+  await page.goto(dashboard.url);
+  await page.locator('[data-view="dimo-pending"]').click();
+  await page.locator('[data-dimo-tab="contract"]').click();
+  const notice = page.locator('#notice');
+  await page.locator('[data-dimo-decide="REPLACE"][data-pending-id="pd_a"]').click();
+  await page.waitForFunction(() => /chưa nhận quyết định/u.test(document.querySelector('#notice')?.textContent ?? ''));
+  assert.match(await notice.textContent(), /DIMO chưa nhận quyết định này nên chưa có gì thay đổi\. Máy chủ DIMO báo lỗi/u);
+  assert.equal(looksLikeCode(await notice.textContent()), false, 'no code on screen');
+  const log = readFileSync(join(root, 'logs', 'dimo-decisions.log'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(log.map(entry => [entry.pending_id, entry.action, entry.code, entry.status]), [['pd_a', 'REPLACE', 'DIMO_HTTP_500', 500]]);
+  await page.locator('[data-dimo-decide="REPLACE"][data-pending-id="pd_b"]').click();
+  await page.waitForFunction(() => /không còn chờ xác nhận/u.test(document.querySelector('#notice')?.textContent ?? ''));
+  assert.deepEqual(decided, [['pd_a', 'REPLACE'], ['pd_b', 'REPLACE']]);
+});
+
+test('a DIMO error whose "detail" is a plain sentence still reaches the screen as DIMO\'s words', async () => {
+  const { createDimoClient, DimoApiError } = await import('../src/dimo-client.mjs');
+  const reply = (status, body) => async () => ({ ok: false, status, headers: { get: () => null }, text: async () => JSON.stringify(body) });
+  const plain = createDimoClient({ baseUrl: 'https://dimo.example.test/api/integrations/v1', apiKey: 'zlk_0123456789abcdef.secret',
+    fetchImpl: reply(409, { detail: 'Document version đã được gắn với entity' }), maxAttempts: 1 });
+  await assert.rejects(plain.decidePending('pd_1', { action: 'REPLACE' }), error => error instanceof DimoApiError &&
+    error.code === 'DIMO_HTTP_409' && error.status === 409 && error.dimoMessage === 'Document version đã được gắn với entity');
+  const shaped = createDimoClient({ baseUrl: 'https://dimo.example.test/api/integrations/v1', apiKey: 'zlk_0123456789abcdef.secret',
+    fetchImpl: reply(409, { detail: { error: 'CONFLICT', message: 'Hợp đồng này đã được gắn với khách sạn.' } }), maxAttempts: 1 });
+  await assert.rejects(shaped.decidePending('pd_1', { action: 'REPLACE' }), error => error.code === 'CONFLICT' &&
+    error.dimoMessage === 'Hợp đồng này đã được gắn với khách sạn.');
 });

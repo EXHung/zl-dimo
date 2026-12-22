@@ -103,10 +103,15 @@ async function checkZalo(db, dirs, { sharedChrome, zaloScans, signal }) {
     return ready;
   }
   if (Object.hasOwn(zaloSessionFaults, status.browser_session)) {
+    // The scan stopped because its window had left Zalo Web (a link or a redirect). The login window opens Zalo Web
+    // again in the same profile; after it closes the session is checked and the paused scan is switched back on.
+    const offPage = status.browser_session === 'WEB_ORIGIN_UNEXPECTED';
     return {
       ok: false, step: 'zalo', code: status.browser_session,
-      canLogin: status.browser_session === 'LOGIN_REQUIRED',
-      message: zaloSessionFaults[status.browser_session],
+      canLogin: status.browser_session === 'LOGIN_REQUIRED' || offPage,
+      message: offPage
+        ? 'Trình duyệt nền đã rời khỏi Zalo Web nên quét nền tạm dừng. Hãy bấm Mở đăng nhập Zalo: cửa sổ sẽ mở lại Zalo Web. Kiểm tra đúng tài khoản rồi đóng cửa sổ, DIMO sẽ kiểm tra lại và bật lại quét nền.'
+        : zaloSessionFaults[status.browser_session],
     };
   }
   if (status.enabled && !status.heartbeat_stale && status.browser_session === 'connected') {

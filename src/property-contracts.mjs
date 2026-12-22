@@ -18,6 +18,17 @@ export const ALLOWED_CONTRACT_MIME = {
 };
 export const LEGACY_BLOCKED_EXTS = new Set(['.doc', '.xls']);
 
+// A Zalo picture often has no file name, so its name was "attachment-3967": DIMO judges the type by the extension and
+// refused it. A name with no extension gets the one its stored type gives (image/jpeg → .jpg); any other name is kept.
+const MIME_EXTENSION = { 'application/pdf': '.pdf', 'image/png': '.png', 'image/jpeg': '.jpg',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx' };
+export function contractFilename(filename, mediaType) {
+  const name = String(filename ?? '');
+  if (extname(name)) return name;
+  return name + (MIME_EXTENSION[String(mediaType ?? '').split(';')[0].trim().toLowerCase()] ?? '');
+}
+
 export const contractRef = hash => 'file:' + String(hash).slice(0, 8);
 
 function magicMatches(ext, bytes) {
@@ -88,7 +99,7 @@ function readSourceFile(db, sourceKind, fileId) {
       attachment_id: row.id,
       mail_file_id: null,
       sha256: row.sha256,
-      filename: row.name || ('attachment-' + row.id + (row.mime === 'application/pdf' ? '.pdf' : '')),
+      filename: contractFilename(row.name || ('attachment-' + row.id), row.mime),
       media_type: row.mime ?? null,
       size_bytes: row.bytes,
       supplier: row.supplier ?? null,
@@ -243,7 +254,7 @@ export function listSuggestedContracts(db, dirs, propertyId) {
               WHERE a.message_id=? AND a.revision=m.revision AND a.download_status='stored' AND a.sha256 IS NOT NULL`).all(msgId);
         for (const att of attRows) {
           if (decidedAttachments.has(att.id) || seen.has('att:' + att.id)) continue;
-          const filename = att.name || ('attachment-' + att.id);
+          const filename = contractFilename(att.name || ('attachment-' + att.id), att.mime);
           if (!matchesUpdate && !samePropertyName(filename, prop.name) && !samePropertyName(att.body, prop.name)) continue;
           seen.add('att:' + att.id);
           const format = checkContractFormat(filename, att.bytes);

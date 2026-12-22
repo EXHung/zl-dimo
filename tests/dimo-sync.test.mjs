@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'playwright';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -14,15 +14,16 @@ import { createBackup, restoreBackup } from '../src/maintenance.mjs';
 import { archiveExpiredPromotion, claimBatch, completeBatch, submissionSchema, submitBatch } from '../src/extraction.mjs';
 import { createDimoClient, DimoApiError, normalizeDimoBaseUrl } from '../src/dimo-client.mjs';
 import { createDimoSecretStore, parseDimoApiKey } from '../src/dimo-secret.mjs';
-import { buildPushChunks, connectDimo, decideDimoPending, decideDimoPendingBatch, dimoNamespace,
+import { buildPushChunks, collectPushData, connectDimo, decideDimoPending, decideDimoPendingBatch, dimoNamespace,
   disconnectDimo, fetchDimoPending, getDimoConnection, maskForeignPhones, promotionDimoStatuses,
   dimoPendingLog, pushToDimo, refreshDimoPromotions, replacePendingCache, resumeDimoRun, retryContractUpload } from '../src/dimo-sync.mjs';
-import { confirmPropertyContract, listPropertyContracts } from '../src/property-contracts.mjs';
-import { propertyRef, savePropertyFacts } from '../src/properties.mjs';
+import { confirmPropertyContract, contractFilename, listPropertyContracts } from '../src/property-contracts.mjs';
+import { ensureProperty, propertyRef, savePropertyFacts } from '../src/properties.mjs';
 import { saveSupplierUpdate } from '../src/supplier-updates.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 import { fold, localDate, paths, project, sha256 } from '../src/runtime.mjs';
 import { skipAutoTours } from './tour-helper.mjs';
+import { withOffer } from './offer-hotel.mjs';
 
 const validApiKey = 'zlk_3f9a1c0d7e2b4a65.secret_test_token_99887766';
 const expiredApiKey = 'zlk_1111222233334444.expired_token_123456';
@@ -905,6 +906,11 @@ test('L2-L4b full Chrome flow: connect key, expiring warning, contracts, push, p
     rateSheets: [], policies: [],
   });
   skipAutoTours(db);
+  // These mock hotels need eligible content before the first pending-card check.
+  // The historical structured promotions below do not qualify a new hotel.
+  for (const { property_id } of db.prepare('SELECT DISTINCT property_id FROM promotions WHERE property_id IS NOT NULL').all()) {
+    withOffer(db, property_id);
+  }
   const promotions = storedPromotions(db);
   db.close();
   db = null;
@@ -1097,4 +1103,30 @@ test('DIMO pending items are logged for the weekly report with the decision the 
   assert.ok(by('pd_2').gone_at, 'an item that left DIMO list is marked gone');
   assert.deepEqual([by('pd_3').hotel, by('pd_3').decided_in_tool], ['Khách sạn Đồi Mẫu', false]);
   assert.deepEqual(dimoPendingLog(db, { days: 7, at: '2027-02-01T00:00:00Z' }), []);
+});
+
+test('a contract picture saved without a file name goes to DIMO with the extension of its stored type (A89, 17/12/2026)', t => {
+  assert.equal(contractFilename('attachment-3967', 'image/jpeg'), 'attachment-3967.jpg');
+  assert.equal(contractFilename('attachment-1', 'application/pdf'), 'attachment-1.pdf');
+  assert.equal(contractFilename('Hop dong.xlsx', 'image/jpeg'), 'Hop dong.xlsx', 'a name with an extension is kept');
+  assert.equal(contractFilename('attachment-2', 'application/zip'), 'attachment-2', 'an unknown type adds nothing');
+
+  const root = mkdtempSync(join(tmpdir(), 'dimo-ctname-'));
+  const dirs = paths('mock', root);
+  const db = openStore(dirs);
+  t.after(() => { try { db.close(); } catch {} rmSync(root, { recursive: true, force: true, maxRetries: 4 }); });
+  const propertyId = ensureProperty(db, { name: 'Khách sạn Hồ Tây Thử', province_city: 'Hà Nội' }).id;
+  // A tiny JPEG: SOI, APP0 marker, EOI.
+  const bytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+  const hash = sha256(bytes);
+  const path = blobPath(dirs, hash);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+  db.exec('PRAGMA foreign_keys=OFF');
+  db.prepare(`INSERT INTO property_contracts(property_id,source_kind,attachment_id,sha256,filename,media_type,size_bytes,status,confirmed_by,confirmed_at)
+    VALUES (?,'attachment',3967,?,'attachment-3967','image/jpeg',?,'confirmed','operator','2026-12-17T02:12:38.902Z')`).run(propertyId, hash, bytes.length);
+  db.exec('PRAGMA foreign_keys=ON');
+  const data = collectPushData(db, dirs);
+  assert.equal(data.localWarnings.some(item => item.code === 'FILE_TYPE_NOT_ALLOWED'), false);
+  assert.deepEqual(data.contracts.map(item => [item.filename, item.media_type]), [['attachment-3967.jpg', 'image/jpeg']]);
 });

@@ -54,3 +54,16 @@ test('pending queue, push result and CSV v3 screens read without codes, ids or i
   assert.match(visible(v3), /Dòng 12: Thiếu ngày bắt đầu\./u);
   assert.match(visible(push), /đã tạo mới/u);
 });
+
+test('a preview says which items DIMO will ask about and does not send the operator to an empty "Chờ xác nhận" page', () => {
+  const items = [
+    { ref: 'file:1', kind: 'contract', result: 'PENDING', pending_id: 'pd_1', message: 'Hợp đồng này đang gắn với khách sạn "Thử". Gắn thêm?' },
+    { ref: 'prop:x', kind: 'hotel', result: 'LINKED', message: 'Đã gắn' },
+  ];
+  const preview = dimoPushResultMarkup({ dry_run: true, finished_at: '2026-12-17T02:00:00Z', counts: { contracts_pending: 1 }, items });
+  assert.match(preview, /Khi đẩy thật, DIMO sẽ hỏi xác nhận 1 mục/u);
+  assert.match(preview, /Hợp đồng: Hợp đồng này đang gắn với khách sạn &quot;Thử&quot;\. Gắn thêm\?/u);
+  assert.doesNotMatch(preview, /open-pending/u, 'a preview creates nothing to open');
+  const real = dimoPushResultMarkup({ dry_run: false, finished_at: '2026-12-17T02:00:00Z', counts: { contracts_pending: 1 }, items });
+  assert.match(real, /1 mục chờ bạn xác nhận ghi đè[\s\S]*data-dimo-action="open-pending"/u);
+});

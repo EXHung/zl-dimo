@@ -2249,6 +2249,11 @@ test('contract CSV v3 push previews first, sends "verified" only after a person 
   assert.match(calls.at(-1).csv, /Deluxe Ocean/u);
   const html = contractPushResultMarkup(preview);
   assert.match(html, /Xem thử: nhập được[\s\S]*Sẽ nhập 2 dòng mới[\s\S]*Sóng Biển \(mã 9001\)/u);
+  // The file code is read as words: its first 8 characters and what they are for; the full value is folded away.
+  assert.ok(html.includes('Mã tệp: <strong>' + preview.sha256.slice(0, 8) + '</strong>. Mỗi nội dung tệp có một mã riêng'));
+  assert.ok(html.includes('<summary>Mã đầy đủ (gửi DIMO khi cần)</summary><p><code>' + preview.sha256 + '</code>'));
+  assert.doesNotMatch(html, /sha256:|>verified<|>unverified</u);
+  assert.match(html, /Đã xem trong tool, DIMO duyệt ngay/u);
 
   await assert.rejects(push({ reviewed: true, dry_run: false, sha256: 'b'.repeat(64), confirmed: true }), /CONTRACT_V3_PREVIEW_REQUIRED/u);
   await assert.rejects(push({ reviewed: false, dry_run: false, sha256: preview.sha256, confirmed: true }), /CONTRACT_V3_FILE_CHANGED/u);
@@ -2265,6 +2270,10 @@ test('contract CSV v3 push previews first, sends "verified" only after a person 
   assert.equal(done.dimo.result, 'IMPORTED');
   assert.match(contractPushResultMarkup(done), /Đã duyệt<\/dt><dd>2[\s\S]*Giá áp dụng đến 31\/12\/2027/u);
   assert.deepEqual(contractV3PushInfo(db, sheet.property_id).history.map(item => [item.result, item.verification]), [['IMPORTED', 'verified']]);
+  const [kept] = contractV3PushInfo(db, sheet.property_id).history;
+  assert.equal(kept.message, done.dimo.message, 'the import keeps DIMO\'s own words');
+  assert.ok(contractPushFormMarkup(contractV3PushInfo(db, sheet.property_id))
+    .includes('Đã xem trong tool, DIMO duyệt ngay · DIMO báo: ' + done.dimo.message + ' · mã tệp ' + fresh.sha256.slice(0, 8)));
   await assert.rejects(push({ reviewed: true, dry_run: false, sha256: fresh.sha256, confirmed: true }), /CONTRACT_V3_PREVIEW_REQUIRED/u,
     'a preview allows one import');
 
@@ -2273,4 +2282,65 @@ test('contract CSV v3 push previews first, sends "verified" only after a person 
       left_waiting: [{ hotel_id: '9001', kind: 'giá phòng', id: 'r1', reasons: ['Có điểm cần xem <BLOCKER>'] }] } });
   assert.match(blocked, /Phụ thu không ghi đơn vị: 1/u);
   assert.match(blocked, /Còn chờ duyệt trên web \(1\)[\s\S]*&lt;BLOCKER&gt;/u);
+});
+
+test('a "from N nights" offer beside the normal price of the same room and period is its own PROMOTIONAL rate plan, not a blocked duplicate', async t => {
+  const { detectStayOffer } = await import('../src/dimo-v3-rules.mjs');
+  assert.deepEqual(detectStayOffer({ season: 'Mùa thấp điểm - Offer từ 2 đêm', conditions: 'Áp dụng cho đặt phòng từ 2 đêm trở lên.' }),
+    { name: 'Offer từ 2 đêm', code: 'OFFER_2N', minNights: 2, packageConditions: 'Áp dụng cho đặt phòng từ 2 đêm trở lên.' });
+  assert.equal(detectStayOffer({ season: 'Mùa thấp điểm - Giá 1 đêm' }), null);
+  assert.equal(detectStayOffer({ season: 'Trẻ em từ 6 tuổi' }), null);
+  assert.equal(detectStayOffer({ season: 'Cao điểm', conditions: 'Minimum stay 3 nights' }).minNights, 3);
+  assert.deepEqual(detectStayOffer({ season: 'Early bird 2027' }), { name: 'Early bird 2027', code: 'OFFER', minNights: null, packageConditions: 'Early bird 2027' });
+
+  const { root, dirs, db } = makeStore(t);
+  const bytes = wordFile(['BẢNG GIÁ TA 2027 - KHÁCH SẠN NẮNG MAI', 'Mùa thấp điểm 01/01/2027 – 30/04/2027. Giá VND/phòng/đêm, gồm ăn sáng.',
+    'Áp dụng cho đặt phòng từ 2 đêm trở lên.'],
+    [['Hạng phòng', 'Mùa', 'Giá'], ['Deluxe', 'Mùa thấp điểm - Giá 1 đêm', '550.000'], ['Deluxe', 'Mùa thấp điểm - Offer từ 2 đêm', '480.000'],
+      ['Suite', 'Mùa thấp điểm - Offer từ 2 đêm', '900.000']]);
+  importDocx(db, dirs, root, { key: 'm-offer', name: 'BangGia-NangMai-2027.docx', bytes, body: 'Khách sạn Nắng Mai' });
+  const [f] = claimMailFiles(db).files;
+  await readMailFile(db, dirs, f.mail_file_id);
+  const base = { guests: 2, meal_plan: 'BB', unit: 'phòng/đêm', stay_start: '2027-01-01', stay_end: '2027-04-30', day_type: 'all' };
+  const offerNote = 'Áp dụng cho đặt phòng từ 2 đêm trở lên.';
+  const sheet = saveRateSheet(db, {
+    source: { mailFileId: f.mail_file_id }, property: { name: 'Khách sạn Nắng Mai', province_city: 'Bình Định' },
+    rate_type: 'TA', title: 'Bảng giá TA 2027', currency: 'VND', stay_start: '2027-01-01', stay_end: '2027-04-30',
+    sheet_excerpts: ['Mùa thấp điểm 01/01/2027 – 30/04/2027. Giá VND/phòng/đêm, gồm ăn sáng.'],
+    lines: [
+      { ...base, room: 'Deluxe', price: 550000, season: 'Mùa thấp điểm - Giá 1 đêm', excerpt: 'Deluxe | Mùa thấp điểm - Giá 1 đêm | 550.000' },
+      { ...base, room: 'Deluxe', price: 480000, season: 'Mùa thấp điểm - Offer từ 2 đêm', conditions: { other: offerNote }, excerpt: 'Deluxe | Mùa thấp điểm - Offer từ 2 đêm | 480.000' },
+      // An offer with no normal price beside it keeps the normal plan.
+      { ...base, room: 'Suite', price: 900000, season: 'Mùa thấp điểm - Offer từ 2 đêm', conditions: { other: offerNote }, excerpt: 'Suite | Mùa thấp điểm - Offer từ 2 đêm | 900.000' },
+    ],
+  }, { engine: 'codex' });
+  const prop = db.prepare('SELECT property_key FROM properties WHERE id=?').get(sheet.property_id);
+  linkHotel(db, prop.property_key, 'h_nang_mai');
+
+  const out = exportHotelV3Csv(db, sheet.property_id);
+  assert.equal(out.ok, true, JSON.stringify(out.validation.issues));
+  assert.equal(out.summary.blockedRates, 0);
+  const records = validateCsvText(out.csv).records;
+  const plans = records.filter(r => r.record_type === 'RATE_PLAN');
+  const offerPlan = plans.find(r => r.payload.code === 'OFFER_2N');
+  assert.ok(offerPlan, JSON.stringify(plans.map(r => r.payload.code)));
+  assert.equal(offerPlan.payload.name, 'Offer từ 2 đêm');
+  assert.equal(offerPlan.payload.package_conditions, offerNote);
+  const normalPlan = plans.find(r => r !== offerPlan);
+  assert.equal(offerPlan.payload.meal_basis, normalPlan.payload.meal_basis);
+  const rates = records.filter(r => r.record_type === 'ROOM_RATE');
+  const byAmount = amount => rates.find(r => r.payload.amount === amount).payload;
+  assert.deepEqual([byAmount('480000').rate_plan_ref, byAmount('480000').rate_kind, byAmount('480000').min_stay_nights, byAmount('480000').effective_state],
+    [offerPlan.record_id, 'PROMOTIONAL', 2, 'CANDIDATE']);
+  assert.equal(byAmount('480000').conditions, offerNote);
+  assert.deepEqual([byAmount('550000').rate_plan_ref, byAmount('550000').rate_kind, byAmount('550000').min_stay_nights],
+    [normalPlan.record_id, 'BASE_SEASONAL', null]);
+  assert.deepEqual([byAmount('900000').rate_plan_ref, byAmount('900000').rate_kind], [normalPlan.record_id, 'BASE_SEASONAL']);
+  assert.match(rates.find(r => r.payload.amount === '480000').record_id, /_v1_l2$/u, 'record ids still follow the line');
+
+  const python = detectPython();
+  if (python) {
+    const [check] = runPythonParity(python, [{ name: 'stay_offer', csv: out.csv }]);
+    assert.equal(check.issues.length, 0, `Python rejected the file: ${JSON.stringify(check.issues)}`);
+  }
 });

@@ -2,14 +2,17 @@
 // DIMO's "Hotel contract CSV v3" format, strictly validated against src/dimo-v3-validate.mjs.
 
 import { listProperties, getProperty, hasColumn, hasTable, propertyRef } from './properties.mjs';
-import { listRateSheets, rateSheetMessage } from './rate-sheets.mjs';
+import { ambiguousRateAmount, ambiguousRateVariants, listRateSheets, ratePageLookup, rateSheetMessage } from './rate-sheets.mjs';
+import { chargeScopeIssues, childBoundary, disputedRoomUnit, extraBedLimit, feeRooms, fitLimit, marketLimits, mealBookingVariant,
+  rateHolidayExclusion, saleRestrictions, sourceFeeIssues, stayExclusions } from './rate-scope.mjs';
+import { invalidMealPlanLabel, normalizeRateOccupancy, v3Occupancy } from './rate-occupancy.mjs';
 import { chosenDimoHotel, dimoHotelHold, dimoHotelName } from './hotel-names.mjs';
 import { rateLineKind } from '../frontend/rate-line-kind.mjs';
 import { rateIssueLabels } from '../frontend/dimo-ui.mjs';
 import { dateText, daysText, moneyText, statusText } from '../frontend/friendly-text.mjs';
 import { queryPromotions } from './extraction.mjs';
 import { fold, localDate, parse, sha256 } from './runtime.mjs';
-import { normalizeDaysOfWeek, segmentLabel, splitConditionNotes, splitPeriodByLabel } from './dimo-v3-rules.mjs';
+import { detectStayOffer, holidayChargeNights, holidayNights, normalizeDaysOfWeek, normalizeRateConditions, priceBeforeSurcharge, segmentLabel, splitConditionNotes, splitPeriodByLabel, sourcePages, subtractStayDates, weekendClause } from './dimo-v3-rules.mjs';
 import {
   HEADER, SCHEMA_VERSION, SINGLE_GROUP_POLICY_TYPES, dumpsPayload, parseCsvText, parseRows, serializeCsvRows,
 } from './dimo-v3-validate.mjs';
@@ -99,10 +102,13 @@ const MEAL_PLAN_NAMES = {
   UNSPECIFIED: 'Gói giá theo nguồn',
 };
 
-function detectMarketScope(...texts) {
+export function detectMarketScope(...texts) {
   const joined = fold(texts.filter(Boolean).join(' '));
   if (!joined) return { market_scope: 'UNSPECIFIED', inclusion: 'IMPORTABLE', exclusion_reason: null, market_note: null };
-  if (/(?:foreign\s*market|international\s*market|overseas\s*market|thi\s+truong\s+nuoc\s+ngoai|khach\s+nuoc\s+ngoai|foreigners?\s+only|inbound\s+market|chi\s+ap\s+dung\s+khach\s+quoc\s+te)/u.test(joined)) {
+  const limits = marketLimits(...texts);
+  if (limits.exception) return { market_scope:'UNSPECIFIED', inclusion:'IMPORTABLE', exclusion_reason:null,
+    market_note:'Có ngoại lệ thị trường. Xác minh quốc tịch áp dụng trước khi báo giá.' };
+  if (limits.exclusive || /(?:foreign\s*market|international\s*market|overseas\s*market|thi\s+truong\s+nuoc\s+ngoai|khach\s+nuoc\s+ngoai|foreigners?\s+only|inbound\s+market|chi\s+ap\s+dung\s+khach\s+quoc\s+te)/u.test(joined)) {
     return {
       market_scope: 'FOREIGN_MARKET',
       inclusion: 'EXCLUDED_FOREIGN_MARKET',
@@ -110,7 +116,7 @@ function detectMarketScope(...texts) {
       market_note: 'Phát hiện dấu hiệu thị trường nước ngoài trong nguồn.',
     };
   }
-  if (/(?:all\s*markets?|moi\s+thi\s+truong|tat\s+ca\s+thi\s+truong|noi\s+dia\s+va\s+quoc\s+te)/u.test(joined)) {
+  if (/(?:\ball\s*markets?\b|\bworld\s*wide(?:\s+markets?)?\b|thi truong toan cau|moi\s+thi\s+truong|tat\s+ca\s+(?:cac\s+)?thi\s+truong|noi\s+dia\s+va\s+quoc\s+te)/u.test(joined)) {
     return { market_scope: 'ALL_MARKETS', inclusion: 'IMPORTABLE', exclusion_reason: null, market_note: null };
   }
   if (/(?:domestic|\bnoi\s+dia\b|khach\s+viet\s+nam|vn\s+market|vietnamese\s+market)/u.test(joined)) {
@@ -167,6 +173,7 @@ const EXCLUDED_SEGMENT_CLAUSE_RE = /(?:dat\s+doan|khach\s+doan|doan\s+tu|group|m
 
 function detectBookingSegment(...texts) {
   const joined = fold(texts.filter(Boolean).join(' ; ')).replace(EXCLUDED_SEGMENT_CLAUSE_RE, ' ');
+  if (fitLimit(joined) && !/\b(?:gia doan|git|group rate)\b/u.test(joined)) return 'FIT';
   const hasFit = /\b(?:fit|khach\s+le|dat\s+phong\s+le)\b/u.test(joined);
   const hasGit = /\b(?:git|roh|run\s+of\s+house|khach\s+doan|doan\s+khach|gia\s+doan|doan\s+tap\s+the|khu\s+tap\s+the|group\s+rate)\b/u.test(joined);
   if (hasFit && hasGit) return 'ALL';
@@ -175,19 +182,66 @@ function detectBookingSegment(...texts) {
   return 'UNSPECIFIED';
 }
 
-function detectSegmentRule(segment, ...texts) {
+// Pricing thresholds must come from the room table, never cancellation deadlines.
+export function groupQuoteMinimum(text) {
+  const values = new Set();
+  for (const m of fold(text ?? '').matchAll(/(?:^|[.;\n])\s*(?:khach )?doan\s*(?:>=|≥)\s*0*(\d{1,3})\s*phong\s*(?:lien he|bao gia rieng)/gu)) values.add(Number(m[1]));
+  for (const m of fold(text ?? '').matchAll(/\b(?:gia doan|khach doan|doan|git)\b[^.;\n]{0,30}?\btu\s+0*(\d{1,3})\s*phong\b[^.;\n]{0,65}?(?:bao gia|phu luc)/gu)) {
+    values.add(Number(m[1]));
+  }
+  return values.size === 1 ? [...values][0] : null;
+}
+
+// Only use an explicit sales threshold next to the daily meal requirement.
+// Never treat "100% at booking" as a meal price or borrow the price of a gala.
+export function groupMealTerms(text) {
+  const normalized = fold(text ?? '').replace(/\s+/gu, ' ');
+  const match = /\b(?:gia khach doan|doan) (?:duoc tinh )?(?:tu|toi thieu(?: la)?) 0*(\d{1,3}) phong\b.{0,40}?\bbat buoc dat (?:bua|an) toi (?:hang|moi) ngay\b/u.exec(normalized);
+  if (!match || Number(match[1]) < 2) return null;
+  const minimum = Number(match[1]);
+  const context = normalized.slice(match.index, match.index + 200);
+  const retail = normalized.slice(match.index, match.index + 750).match(/\bkhach le (?:it hon|duoi) 0*(\d{1,3}) phong\b/u);
+  const prepaid = /thanh toan 100\s*% cung dat phong/u.test(context);
+  const sameMenu = /(?:1|mot) set menu cho ca doan|1 menu\s*\/\s*doan/u.test(context);
+  return { minimum, fitBelow: Number(retail?.[1]) === minimum,
+    note: `Đoàn từ ${minimum} phòng phải đặt bữa tối mỗi ngày` +
+      (sameMenu ? ', cùng thực đơn cho đoàn' : '') + (prepaid ? ', thanh toán 100% cùng đặt phòng' : '') + '.' };
+}
+
+// Only accept a complete, unqualified stay clause. A holiday, weekend, room
+// or booking-specific requirement must never become the default for a sheet.
+export function statedMinimumStay(note) {
+  const text = fold(note ?? '');
+  const rules = text.split(/[;\n]+/u).map(s=>s.trim()).filter(s=>/(?:toi thieu\s+\d+\s+dem|minimum (?:length of )?stay)/u.test(s));
+  if (rules.length !== 1) return null;
+  const match = /^(?:luu tru toi thieu|minimum (?:length of )?stay(?: from)?)\s+0*([1-9]\d?)\s+(?:dem|nights?(?: onwards)?)\.?$/u.exec(rules[0]);
+  return match ? Number(match[1]) : null;
+}
+
+export function fitScope(text, minimum) {
+  if (!minimum || !text) return text;
+  return text.replace(/(\bFIT\b|khách lẻ)(\s*\(?\s*)(?:từ\s*)?0*1\s*(?:[-–—]|đến|to)\s*(\d+)\s*(phòng|rooms?)/giu,
+    (original, prefix, sep, max, unit) => Number(max) === minimum ? `${prefix}${sep}dưới ${minimum} ${unit}` : original);
+}
+
+export function detectSegmentRule(segment, ...texts) {
   if (segment !== 'FIT' && segment !== 'GIT') return null;
-  const folded = fold(texts.filter(Boolean).join(' ; ')).replace(EXCLUDED_SEGMENT_CLAUSE_RE, ' ');
+  // Meal and cancellation clauses can have different thresholds in the same
+  // contract. If the clause is mixed, leave the price boundary for review.
+  const folded = fold(texts.filter(Boolean).join(' ; ')).replace(EXCLUDED_SEGMENT_CLAUSE_RE, ' ')
+    .split(/[;\n]/u).filter(s => !mealRequired(s) && !/\b(?:huy phong|phat huy|cancellation|no[ -]show)\b/u.test(s)).join(' ; ');
   if (segment === 'GIT') {
     const isRoh = /\b(?:roh|run\s+of\s+house)\b/u.test(folded);
-    const minRooms = /(?:tu\s+|>=?\s*|from\s+)(\d+)\s*(?:phong|rn|rooms?)/u.exec(folded);
+    const minRooms = /(?:tu\s+|>=\s*|≥\s*|from\s+)(\d+)\s*(?:phong|rn|rooms?)/u.exec(folded);
     if (minRooms) return (isRoh ? 'ROH đoàn từ ' : 'Khách đoàn (GIT) từ ') + Number(minRooms[1]) + ' phòng trở lên';
     const rangeRooms = /(\d+)\s*(?:[-–]|den|to)\s*(\d+)\s*(?:phong|rooms?)/u.exec(folded);
     if (rangeRooms) return (isRoh ? 'ROH đoàn ' : 'Khách đoàn (GIT) ') + Number(rangeRooms[1]) + '–' + Number(rangeRooms[2]) + ' phòng';
-    const overRooms = /(?:tren|over)\s+(\d+)\s*(?:phong|rooms?)/u.exec(folded);
+    const overRooms = /(?:(?:tren|over)\s+|>\s*)(\d+)\s*(?:phong|rooms?)/u.exec(folded);
     if (overRooms) return (isRoh ? 'ROH đoàn trên ' : 'Khách đoàn (GIT) trên ') + Number(overRooms[1]) + ' phòng';
     return isRoh ? 'ROH (đoàn tập thể)' : null;
   }
+  const limit = fitLimit(folded);
+  if (limit) return 'Khách lẻ (FIT) 1–' + limit + ' phòng';
   const rangeFit = /(?:fit|khach\s+le)[^.;\n]{0,40}?(?:tu\s+|from\s+)?(\d+)\s*(?:[-–]|den|to)\s*(\d+)\s*(?:phong|rooms?)/u.exec(folded);
   if (rangeFit) return 'Khách lẻ (FIT) ' + Number(rangeFit[1]) + '–' + Number(rangeFit[2]) + ' phòng';
   const underFit = /(?:fit|khach\s+le)[^.;\n]{0,40}?(?:<\s*|duoi\s+|under\s+)(\d+)\s*(?:phong|rooms?)/u.exec(folded);
@@ -230,7 +284,7 @@ function appendConditionNote(base, note) {
   if (!cleanBase) return note;
   const foldedBase = fold(cleanBase);
   // A source that already says the days are not named keeps its own wording instead of the day note.
-  if (foldedBase.includes(fold(note)) || (foldedBase.includes('khong ghi ro la nhung ngay nao') && note !== DEFAULT_ROOM_NIGHT_NOTE)) return cleanBase;
+  if (foldedBase.includes(fold(note)) || (foldedBase.includes('khong ghi ro la nhung ngay nao') && note !== DEFAULT_ROOM_NIGHT_NOTE && note !== DEFAULT_VND_NOTE)) return cleanBase;
   const sep = /[.!?…;]\s*$/u.test(cleanBase) ? ' ' : '. ';
   return `${cleanBase}${sep}${note}`;
 }
@@ -240,6 +294,12 @@ function appendConditionNote(base, note) {
 // surcharges keep their own rule; structured promotions are not covered.
 const DEFAULT_ROOM_NIGHT_NOTE = 'Hợp đồng không ghi đơn vị, mặc định phòng/đêm.';
 const UNIT_NOT_IN_CONTRACT = new Set(['unit_missing', 'unit_not_stated']);
+// DIMO owner's rule (17/12/2026): a domestic hotel's room rate whose source states no currency is VND when the amount is
+// 10.000 or more, kept as CANDIDATE with this note; a smaller amount may be USD and stays blocked. A stated currency
+// other than VND is kept as written (and is not exported as a VND rate).
+const DEFAULT_VND_NOTE = 'Hợp đồng không ghi đơn vị tiền; DIMO coi là VND.';
+const CURRENCY_NOT_IN_CONTRACT = new Set(['currency_missing', 'currency_not_stated']);
+const DEFAULT_VND_MIN_AMOUNT = 10000;
 const CHARGE_NO_UNIT = 'Phụ thu không ghi đơn vị';
 
 function classifyUnit(rawUnit) {
@@ -290,27 +350,138 @@ function parseVietnameseMoneyToken(token) {
   return null;
 }
 
-function extractMoneyFromClause(clause) {
-  const str = String(clause ?? '');
-  const moneyRe = /(\d{1,3}(?:[.,]\d{3})+|\d+tr\d{1,2}(?![a-zà-ỹ0-9])|\d+(?:[.,]\d{1,2})?\s*(?:triệu|trieu|tr(?![a-zà-ỹ]))|\d+(?:[.,]\d+)?\s*k(?![a-zà-ỹ]))\s*(?:vnđ|vnd|đ|d)?/giu;
-  const match = moneyRe.exec(str);
-  if (match) {
-    const value = parseVietnameseMoneyToken(match[1]);
-    if (Number.isInteger(value) && value > 0) {
-      return { amount: String(value), raw: cleanText(match[1], 100) };
+function chargeAmounts(text) {
+  const pattern = /(?<!\d)(\d{1,3}(?:[.,]\d{3})+(?!\d)|\d+tr\d{1,2}(?![a-zà-ỹ0-9])|\d+(?:[.,]\d{1,2})?\s*(?:triệu|trieu|tr(?![a-zà-ỹ]))|\d+(?:[.,]\d+)?\s*k(?![a-zà-ỹ])|\d{5,9}(?=\s*(?:vnđ|vnd|đ|₫)))|(?<!\d)(\d{1,3}(?:[.,]\d{1,2})?)\s*%/giu;
+  const values = [];
+  for (const m of String(text ?? '').matchAll(pattern)) {
+    const index = m.index;
+    const raw = m[0];
+    if (m[2]) values.push({ index, raw, percent: m[2].replace(',', '.') });
+    else {
+      const value = parseVietnameseMoneyToken(raw);
+      if (Number.isInteger(value) && value > 0) values.push({ index, raw, amount: String(value) });
     }
   }
-  const pctMatch = /(\d{1,3}(?:[.,]\d{1,2})?)\s*%/u.exec(str);
-  if (pctMatch) {
-    const normalized = pctMatch[1].replace(',', '.');
-    return { percent: normalized, raw: cleanText(pctMatch[0], 100) };
+  return values;
+}
+
+function extractMoneyFromClause(text) {
+  const values = chargeAmounts(text);
+  return values.find(v => v.amount) ?? values[0] ?? null;
+}
+
+// A semicolon inside parentheses often separates dates or age bands of the same charge.
+function chargeClauses(value) {
+  const parts = [];
+  let depth = 0, start = 0;
+  const text = String(value);
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    if (text[i] === ')') depth = Math.max(0, depth - 1);
+    if ((text[i] === ';' && !depth) || text[i] === '\n') {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
   }
-  return null;
+  return [...parts, text.slice(start).trim()].filter(Boolean);
+}
+
+const mealWords = /\b(?:bua (?:an|chinh|toi|trua|bat buoc)|an (?:toi|trua)|tiec|gala|dinner|lunch|meals?|(?:half|full)[ -]?board|com doan)\b/u;
+export function mealRequired(text) {
+  const f = fold(text).replace(/\b(?:khong (?:bat buoc|yeu cau)|not (?:compulsory|mandatory|required)|non[- ]compulsory)\b/gu, '');
+  if (/\b(?:cancellations?|phi huy|phat huy|huy (?:bua|tiec)|no[ -]show)\b/u.test(f)) return false;
+  return (mealWords.test(f) || /\b(?:an\s+0*1\s+bua|0*1 bua an)\b/u.test(f))
+    && /\b(?:bat buoc|compulsory|mandatory|required)\b/u.test(f);
+}
+
+// Identify contradictions for review only. Counts of guests, groups or
+// cancellation tiers are not room-count thresholds for the room rate.
+export function roomThresholdIssue(text) {
+  const f = fold(text);
+  const gap = /\bfit\s*\(?\s*<\s*0*(\d{1,3})\s*(?:phong|rooms?)\b.{0,50}?\bgit\s*\(?\s*>\s*0*(\d{1,3})\s*(?:phong|rooms?)\b/u.exec(f);
+  if (gap && Number(gap[1]) === Number(gap[2])) {
+    const penalty = /\b(?:phat|penalty|huy|cancellation|no[ -]show)\b/u.test(f);
+    return { kind: penalty ? 'CANCEL_GAP' : 'ROOM_GAP', rooms: [Number(gap[1])] };
+  }
+  if (!mealRequired(text)) return null;
+  const en = /\b(?:of\s+)?(\d{1,3})\s+rooms?\s+or\s+more\b/u.exec(f);
+  const vi = /\btu\s+0*(\d{1,3})\s+phong\b/u.exec(f);
+  if (!en || !vi || Number(en[1]) === Number(vi[1])) return null;
+  return { kind: 'MEAL_THRESHOLD', rooms: [Number(vi[1]), Number(en[1])].sort((a, b) => a - b) };
+}
+
+// Resolve just this meal clause. Never reuse its room count as a room-rate
+// segment, or infer the governing language from paragraph order.
+export function mealThresholdDecision(clause, document) {
+  if (roomThresholdIssue(clause)?.kind !== 'MEAL_THRESHOLD') return null;
+  const text = fold(clause);
+  const vi = [...text.matchAll(/\btu\s+0*(\d{1,3})\s+phong\b/gu)];
+  const en = [...text.matchAll(/\b(\d{1,3})\s+rooms?\s+or\s+more\b/gu)];
+  if (vi.length !== 1 || en.length !== 1) return null;
+  const source = fold(document ?? '').replace(/\s+/gu, ' ');
+  const languages = new Set();
+  for (const m of source.matchAll(/\b(vietnamese|english)(?: version| text| language)? (?:shall|will) prevail\b/gu)) {
+    languages.add(m[1] === 'vietnamese' ? 'vi' : 'en');
+  }
+  for (const m of source.matchAll(/\b(?:ban )?tieng (viet|anh) (?:se )?(?:co gia tri (?:cao )?hon|duoc uu tien(?: ap dung)?)\b/gu)) {
+    languages.add(m[1] === 'viet' ? 'vi' : 'en');
+  }
+  if (languages.size !== 1 || /\b(?:shall not prevail|khong (?:duoc uu tien|co gia tri hon))\b/u.test(source)) return null;
+  const [language] = languages;
+  const minimum = Number((language === 'vi' ? vi : en)[0][1]);
+  return minimum > 0 ? { language, minimum } : null;
+}
+
+// Localize each value without discarding the parent clause. A repeated amount can
+// refer to different dates or guests, so the occurrence is part of its identity.
+export function chargeParts(clause, fallback) {
+  const values = chargeAmounts(clause);
+  if (!values.length) return [{ type: mealRequired(clause) ? 'MEAL_SUPPLEMENT' : fallback, excerpt: clause, money: null }];
+  const breaks = [0, ...Array.from(clause.matchAll(/\.\s+|,\s+(?=(?:tiệc\s+)?gala\b|(?:full|half)[ -]?board\b)/giu), m => m.index + m[0].length), clause.length];
+  return values.map((money, i) => {
+    const endIndex = breaks.findIndex(n => n > money.index);
+    const start = breaks[endIndex - 1];
+    const stop = breaks[endIndex];
+    const excerpt = clause.slice(start, stop).trim().replace(/,$/u, '');
+    const left = i ? values[i - 1].index + values[i - 1].raw.length : 0;
+    const right = Math.min(stop, values[i + 1]?.index ?? stop);
+    const after = clause.slice(money.index + money.raw.length, right);
+    // A qualifier in parentheses immediately after a price belongs to that price.
+    // Do not let it qualify the next alternative in the same sentence.
+    const prefix = clause.slice(Math.max(start, left), money.index);
+    const local = i && left >= start ? prefix.replace(/^[^()]*\([^()]*\)\s*(?=hoặc|hay|,|\/)/iu, '') : prefix;
+    const bed = fold(after).match(/^[^(),;]{0,40}\(\s*((?:khong|co) (?:ke )?giuong phu)/u)?.[1];
+    const withoutPlan = text => fold(text).replace(/\bgoi (?:half|full)[ -]?board\b/gu, '');
+    const before = withoutPlan(local);
+    const scope = withoutPlan(clause.slice(start, money.index));
+    let type = fallback;
+    if (/\bthem gio\b/u.test(before)) type = 'OTHER_SERVICE';
+    else if (/\b(?:tra (?:phong )?(?:tre|muon)|late check)/u.test(scope)) type = 'LATE_CHECKOUT';
+    else if (/\b(?:nhan (?:phong )?som|early check)/u.test(scope)) type = 'EARLY_CHECKIN';
+    else if (mealWords.test(before) || (mealWords.test(scope) && fallback !== 'CHILD_CHARGE')) type = 'MEAL_SUPPLEMENT';
+    else if (bed && fallback === 'EXTRA_BED') type = bed.startsWith('khong') ? 'EXTRA_PERSON' : 'EXTRA_BED';
+    else if (fallback === 'EXTRA_BED' && /khong (?:ke )?giuong phu/u.test(before)) type = 'EXTRA_PERSON';
+    else if (fallback === 'EXTRA_BED' && /\btre(?: em)?\s+\d{1,2}\s*[-–]/u.test(before)) type = 'CHILD_CHARGE';
+    else if (/\b(?:bat buoc|co|them) (?:ke )?giuong phu/u.test(before)) type = 'EXTRA_BED';
+    const trailingAge = right === stop ? after.match(/^\s*(?:vnd|vnđ|đ)?\s*\/\s*(?:trẻ|bé|child)\s+[^/,;]{1,24}/iu)?.[0] : null;
+    const ageText = local + (trailingAge ?? '');
+    return { type, excerpt, money, ageText: values.length === 1 ? excerpt : ageText,
+      amountContext: money.raw + after, multiple: values.length > 1 };
+  });
+}
+
+function chargePlanHint(text) {
+  const f = fold(text);
+  if (/\bbuffet (?:le|tet)\b/u.test(f)) return 'HOLIDAY_BUFFET';
+  const match = /\bgoi\s+(bb|hb|fb|half[ -]?board|full[ -]?board)\b/u.exec(f);
+  return match ? match[1].replace(/^half.+/u, 'hb').replace(/^full.+/u, 'fb').toUpperCase() : null;
 }
 
 function extractAgeRange(clause) {
   const f = fold(String(clause ?? ''));
-  let m = /(?:tu\s*)?(\d{1,2})\s*(?:[-–—]|den|toi|to)\s*(\d{1,2})\s*(?:tuoi|years?|yrs?)/u.exec(f);
+  let m = /(\d{1,2})\s*(?:[-–—]|den|toi|to)\s*(?:duoi|under|<)\s*(\d{1,2})\s*(?:tuoi|years?|yrs?|t\b)/u.exec(f);
+  if (m && Number(m[1]) < Number(m[2]) && Number(m[2]) <= 25) return { age_min: Number(m[1]), age_max: Number(m[2]), age_max_inclusive: false };
+  m = /(?:tu\s*)?(\d{1,2})\s*(?:[-–—]|den|toi|to)\s*(\d{1,2})\s*(?:tuoi|years?|yrs?|t\b)/u.exec(f);
   if (m) {
     const a = Number(m[1]);
     const b = Number(m[2]);
@@ -321,9 +492,9 @@ function extractAgeRange(clause) {
     const b = Number(m[1]);
     if (b >= 1 && b <= 25) return { age_min: 0, age_max: b, age_max_inclusive: false };
   }
-  m = /(?:tu\s*)?(\d{1,2})\s*(?:tuoi|years?)\s*(?:tro\s+len|\+|up)/u.exec(f);
+  m = /(?:tu\s*)?(\d{1,2})\s*(?:tuoi|years?)\s*(?:tro\s+len|\+|up)|(?:>=|≥|\btu\s+)(\s*\d{1,2})\s*(?:tuoi|years?|t\b)/u.exec(f);
   if (m) {
-    const a = Number(m[1]);
+    const a = Number(m[1] ?? m[2]);
     if (a <= 25) return { age_min: a, age_max: null, age_max_inclusive: null };
   }
   return { age_min: null, age_max: null, age_max_inclusive: null };
@@ -363,10 +534,33 @@ function chargeClauseForLine(line) {
   const excerpt = cleanText(line.excerpt, 2000);
   const money = excerpt ? extractMoneyFromClause(excerpt) : null;
   const named = excerpt && fold(excerpt).includes(fold(line.room).slice(0, 12));
-  if (money?.amount && Number(money.amount) === Number(line.price) && named) return excerpt;
+  if (money?.amount && Number(money.amount) === Number(line.price) && named && chargeAmounts(excerpt).length === 1) return excerpt;
+  if (!Number.isInteger(line.price) || line.price <= 0) return line.room;
   const price = Number(line.price).toLocaleString('vi-VN').replace(/,/gu, '.');
   const unit = String(line.unit ?? '').replace(/^\s*(?:vn[dđ]|đ|₫)\s*\/\s*/iu, '').trim();
-  return cleanText(`${line.room}: ${price} đ${unit ? '/' + unit : ''}${excerpt ? ' (nguồn: ' + excerpt + ')' : ''}`, 2000);
+  return cleanText(`${line.room}: ${price} đ${unit ? '/' + unit : ''}`, 2000);
+}
+
+// Multi-price clauses stay blocked. A sentence with a single value can stand
+// alone. Otherwise leave the complete clause in evidence once per record, and
+// never present every alternative as the conditions of each amount.
+function chargeDisplay(part, text) {
+  if (!part.multiple) return text;
+  if (chargeAmounts(part.excerpt).length === 1) return part.excerpt;
+  // One date + one parenthesized amount per item. Select by occurrence, not
+  // the first matching value (several holiday dinners may cost the same).
+  const dated = /^([^:()]{2,60}):\s*(.+)$/u.exec(text);
+  if (dated && !chargeAmounts(dated[1]).length) {
+    const items = dated[2].split(/,\s+(?=[^(),]*\()/u);
+    if (items.length === chargeAmounts(text).length && items.every(item =>
+      /\d{1,2}\/\d{1,2}[^()]*\([^()]+\)\.?$/u.test(item) && chargeAmounts(item).length === 1)) {
+      const index = chargeAmounts(text).findIndex(value => value.index === part.money.index);
+      if (index >= 0) return dated[1] + ': ' + items[index];
+    }
+  }
+  return part.type === 'MEAL_SUPPLEMENT' && mealRequired(part.excerpt)
+    ? 'Bữa ăn bắt buộc. Cần xác nhận đối tượng và ngày áp dụng.'
+    : 'Cần xác nhận đối tượng và phạm vi áp dụng của mức này.';
 }
 
 function detectSurchargeType(clause) {
@@ -463,7 +657,9 @@ export function parseCancellationClauses(text) {
         if (money?.amount) flatFee = money.amount;
       }
     }
-    const policyType = /\bno[\s-]*show\b|khong\s+den\s+nhan\s+phong/u.test(f) ? 'NO_SHOW' : 'CANCELLATION';
+    const policyType = /\bno[\s-]*show\b|khong\s+den\s+nhan\s+phong/u.test(f) ? 'NO_SHOW'
+      : /\b(?:tra (?:phong )?som|rut ngan (?:ky o|thoi gian luu tru)|early departure)\b/u.test(f)
+        ? 'SHORTENED_STAY' : 'CANCELLATION';
     out.push({
       policy_type: policyType,
       days_before_min: daysMin,
@@ -576,6 +772,88 @@ function pageCountFromText(text, fallbackMaxPage = 1) {
   return maxPage;
 }
 
+// The saved sheet may have omitted a whole clause. Only report the gap and
+// location. Do not guess amounts, associate a raw page with all plans, or
+// copy arbitrary lines from a potentially shared document into the export.
+export function missingSourceTerms(docText, saved) {
+  const source = fold(docText ?? '');
+  const terms = fold(saved ?? '');
+  const found = [];
+  let pageRef = null;
+  for (const line of source.split(/\r?\n/u)) {
+    const page = /===\s*trang\s+(\d+)\s*===/u.exec(line);
+    if (page) pageRef = 'p' + page[1];
+    const issue = roomThresholdIssue(line);
+    if (!issue) continue;
+    const decided = issue.kind === 'MEAL_THRESHOLD' && mealThresholdDecision(line, source);
+    const name = issue.kind === 'ROOM_GAP' ? `Kiểm tra mốc ${issue.rooms[0]} phòng giữa FIT và GIT`
+      : issue.kind === 'CANCEL_GAP' ? `Kiểm tra mốc hủy ${issue.rooms[0]} phòng giữa FIT và GIT`
+      : decided ? `Bữa bắt buộc từ ${decided.minimum} phòng theo bản tiếng ${decided.language === 'vi' ? 'Việt' : 'Anh'} được ưu tiên. Phạm vi ngày và mức thu`
+      : `Ngưỡng bữa bắt buộc khác nhau giữa hai ngôn ngữ (${issue.rooms.join(' và ')} phòng)`;
+    if (!found.some(item => item.name === name && item.pageRef === pageRef)) found.push({ name, pageRef });
+  }
+  // A child fee is easy to lose beside "miễn phí 01 trẻ" or in a table next to the holiday list. Its amount must be
+  // somewhere in the saved terms. Meals ordered from a menu, public prices and mandatory dinners are other fees.
+  const saidAmounts = new Set(chargeAmounts(saved ?? '').map(m => m.amount));
+  for (const page of sourcePages(docText)) for (const line of page.text.split(/\r?\n/u)) {
+    const f = fold(line);
+    const second = /\btre(?: em)?\b[^.;:]{0,40}\bthu\s*(?:0?2|hai)\b|\bsecond child\b/u.test(f);
+    if (!second && !/\b(?:tre(?: em)?|child(?:ren)?)\b[^.;:|]{0,30}\b\d{1,2}\s*(?:[-–]|den|to|duoi|<)+\s*(?:duoi |under |<)?\s*\d{1,2}\b|\bphu thu tre(?: em)?\b/u.test(f)) continue;
+    if (/\b(?:set menu|buffet|gala|bua (?:trua|toi)|an (?:trua|toi)|lunch|dinner|ve |ticket|xe |bus|tour|cong bo|public|rack|thue)\b/u.test(f)) continue;
+    const child = line.search(/trẻ|tre em|child/iu);
+    for (const { amount, raw, index } of chargeAmounts(line)) {
+      if (index < child) continue; // printed before the child is named: somebody else's fee
+      const name = `Phụ thu ${second ? 'trẻ thứ hai' : 'trẻ em'} ${raw}`;
+      if (amount && !saidAmounts.has(amount) && !found.some(item => item.amount === amount)) found.push({ name, amount, pageRef: page.page ? 'p' + page.page : null });
+    }
+  }
+  for (const [name, pattern] of [
+    ['Nhận phòng sớm', /\b(?:nhan (?:phong )?som|early check[ -]?in)\b/u],
+    ['Trả phòng muộn', /\b(?:tra (?:phong )?(?:tre|muon)|late check[ -]?out)\b/u],
+    ['Số đêm tối thiểu', /\b(?:toi thieu (?:la )?\d+ dem|minimum (?:length of )?stay|min\.? stay)\b/u],
+    ['Bữa bắt buộc', /\b(?:bat buoc.{0,36}(?:bua|an toi|gala)|(?:bua an|bua toi|tiec|gala).{0,28}bat buoc|(?:compulsory|mandatory) (?:gala|meal|dinner))\b/u],
+    ['Phụ thu ăn sáng', /\b(?:phu thu (?:bua )?an sang|breakfast (?:surcharge|supplement))\b/u],
+    ['Ngày không nhận hoặc trả phòng', /\b(?:no check[ -]?(?:out|in) on|khong (?:nhan|tra) phong (?:vao )?ngay)\b/u],
+    ['Lịch đóng phòng cập nhật riêng', /\b(?:dong phong (?:tai day|theo lich cap nhat)|stop[ -]?sale (?:calendar|link))\b/u],
+  ]) {
+    if (pattern.test(terms)) continue;
+    const match = pattern.exec(source.replace(/\b(?:khong bat buoc|non[- ]compulsory|not mandatory)\b/gu, s=>' '.repeat(s.length)));
+    if (!match) continue;
+    const marker = [...source.slice(0,match.index).matchAll(/===\s*trang\s+(\d+)\s*===/gu)].at(-1);
+    found.push({ name, pageRef: marker ? 'p'+marker[1] : null });
+  }
+  return found;
+}
+
+// Half board or full board prices printed under their own heading while the saved sheet has no row of that plan:
+// rows below the heading that start with a saved room name and print other amounts than the ones saved for it.
+export function unsavedMealTables(docText, lines) {
+  const squash = text => fold(String(text ?? '')).replace(/\s+/gu, ' ').trim();
+  const rooms = new Map();
+  for (const line of lines ?? []) {
+    const name = squash(line.room);
+    if (name) rooms.set(name, (rooms.get(name) ?? new Set()).add(Number(line.price)));
+  }
+  const names = [...rooms.keys()].sort((a, b) => b.length - a.length);
+  const found = [];
+  for (const [basis, words] of [['HB', 'half'], ['FB', 'full']]) {
+    if ((lines ?? []).some(line => normalizeMealBasis(line.meal_plan) === basis)) continue;
+    const heading = new RegExp(`\\b(?:gia|goi|package|price|rates?)\\b.*\\b${words}[ -]?board\\b|\\b${words}[ -]?board\\b.*\\b(?:package|price|rates?)\\b`, 'u');
+    for (const { page, text } of sourcePages(docText)) {
+      const rows = text.split(/\r?\n/u).map(squash);
+      const at = rows.findIndex(row => heading.test(row) && !chargeAmounts(row).length);
+      if (at < 0) continue;
+      const priced = rows.slice(at + 1).filter(row => {
+        const name = names.find(n => row.startsWith(n));
+        const amounts = name ? chargeAmounts(row.slice(name.length)).map(m => Number(m.amount)).filter(n => n >= 100000) : [];
+        return amounts.length > 0 && amounts.every(n => !rooms.get(name).has(n));
+      });
+      if (priced.length >= 2) found.push({ basis, pageRef: page ? 'p' + page : null, rows: priced.length });
+    }
+  }
+  return found;
+}
+
 // A rate's source_excerpt with the notes moved out of its conditions after it, marked as notes on reading the file.
 function excerptWithNotes(excerpt, notes) {
   if (!notes?.length) return cleanText(excerpt, 2000);
@@ -610,7 +888,7 @@ function conditionNotesCollector() {
         out.push({
           kind: 'MISSING',
           severity: 'WARNING',
-          related_records: [sourceRef, ...ids],
+          related_records: [...new Set([sourceRef, ...ids])],
           subject: `Tệp có giá hoặc ưu đãi chưa nhập: ${names.join(', ')}`,
           description_vi: `Tệp gốc có ${names.join(', ')} nhưng zl-dimo chưa nhập thành dòng giá. Các dòng giá đã xuất chỉ là giá thường của tệp. Người duyệt cần xem tệp gốc nếu muốn đưa phần này lên DIMO.`,
           source_values: notes.join('; '),
@@ -622,7 +900,7 @@ function conditionNotesCollector() {
         out.push({
           kind: 'AMBIGUITY',
           severity: 'WARNING',
-          related_records: [sourceRef, ...ids],
+          related_records: [...new Set([sourceRef, ...ids])],
           subject: `Cần xác nhận với khách sạn: ${clause}`,
           description_vi: `Khi đọc tệp, zl-dimo ghi chú "${clause}". Câu này không phải điều kiện đặt phòng nên không đưa vào điều kiện cho sale. Người duyệt cần xác nhận với khách sạn.`,
           source_values: clause,
@@ -891,7 +1169,7 @@ function buildHotelRecords(db, property, options = {}) {
       sequence_no: sourceSeq,
     };
     pushRow('SOURCE_DOCUMENT', recordId, 'CREATE', payload);
-    const entry = { recordId, payload };
+    const entry = { recordId, payload, marketReview: market.market_scope === 'UNSPECIFIED' ? market.market_note : null };
     sourceBySha.set(sha, entry);
     return entry;
   };
@@ -937,15 +1215,19 @@ function buildHotelRecords(db, property, options = {}) {
 
   // Rate plans map: planKey -> { recordId, payload }
   const planEntries = new Map();
-  const ensureRatePlan = ({ mealBasis, inclusions, packageConditions, sourceRef, pageRef, excerpt }) => {
+  // offer: { name, code } of a stay offer ("Offer từ 2 đêm"), which is a rate plan of its own beside the normal one.
+  const usedPlanCodes = new Set();
+  const ensureRatePlan = ({ mealBasis, inclusions, packageConditions, sourceRef, pageRef, excerpt, offer = null }) => {
     const inc = cleanText(inclusions, 2000);
     const pkg = cleanText(packageConditions, 2000);
-    const planKey = `${mealBasis}|${inc ?? ''}|${pkg ?? ''}`;
+    const planKey = `${mealBasis}|${inc ?? ''}|${pkg ?? ''}` + (offer ? `|offer:${offer.name}` : '');
     const existing = planEntries.get(planKey);
     if (existing) return existing.recordId;
-    const suffix = (inc || pkg) ? '_' + sha256(planKey).slice(0, 6) : '';
+    const suffix = (inc || pkg || offer) ? '_' + sha256(planKey).slice(0, 6) : '';
     const recordId = makeRecordId('plan', `${mealBasis.toLowerCase()}${suffix}`);
-    const code = suffix ? `${mealBasis}_${sha256(planKey).slice(0, 4).toUpperCase()}` : mealBasis;
+    let code = offer ? offer.code : suffix ? `${mealBasis}_${sha256(planKey).slice(0, 4).toUpperCase()}` : mealBasis;
+    if (offer && usedPlanCodes.has(code)) code = `${offer.code}_${sha256(planKey).slice(0, 4).toUpperCase()}`;
+    usedPlanCodes.add(code);
     const entry = {
       recordId,
       payload: {
@@ -953,7 +1235,7 @@ function buildHotelRecords(db, property, options = {}) {
         page_ref: pageRef,
         source_excerpt: cleanText(excerpt || MEAL_PLAN_NAMES[mealBasis], 2000),
         code,
-        name: MEAL_PLAN_NAMES[mealBasis] ?? 'Gói giá theo nguồn',
+        name: offer ? cleanText(offer.name, 200) : MEAL_PLAN_NAMES[mealBasis] ?? 'Gói giá theo nguồn',
         meal_basis: mealBasis,
         inclusions: inc,
         package_conditions: pkg,
@@ -968,7 +1250,7 @@ function buildHotelRecords(db, property, options = {}) {
   const conflictedPeriodGroups = new Map();
   const yearOnlyPeriodNotes = new Map();
   const reviewDrafts = [];
-  const ensurePeriod = ({ kind, start, end, label, sourceRef, pageRef, excerpt, sourceTexts = [] }) => {
+  const ensurePeriod = ({ kind, start, end, label, sourceRef, pageRef, excerpt, sourceTexts = [], closed = [], nights = null }) => {
     const pd = periodDates(start, end, [label, ...sourceTexts, excerpt], { kind });
     const kindPrefix = kind === 'BOOKING_WINDOW' ? 'BOOK'
       : kind === 'HOLIDAY' ? 'HOL'
@@ -976,11 +1258,21 @@ function buildHotelRecords(db, property, options = {}) {
       : kind === 'CONTRACT_VALIDITY' ? 'CONTRACT' : 'STAY';
     // A label that leaves days out ("excl. 24 & 31 Dec") or lists its months is split into rows of one group_code,
     // none of them containing the other days; days the label names but that cannot be read go to a person.
-    const split = label && !pd.conflict && (kind === 'SEASON' || kind === 'HOLIDAY' || kind === 'PROMOTION_STAY')
-      ? splitPeriodByLabel({ label, start, end })
+    let split = label && !pd.conflict && (kind === 'SEASON' || kind === 'HOLIDAY' || kind === 'PROMOTION_STAY')
+      ? splitPeriodByLabel({ label, start: pd.start_date, end: pd.end_date, holiday: kind === 'HOLIDAY' })
       : { kind: 'none' };
+    // Nights listed beside the price and printed on the same source page replace the wide holiday window.
+    if (nights && kind === 'HOLIDAY' && split.kind === 'none' && pd.date_status === 'EXACT'
+      && (nights.length > 1 || nights[0].start !== pd.start_date || nights[0].end !== pd.end_date)) {
+      split = { kind: 'split', segments: nights, reason: 'chỉ gồm các đêm lễ in trong nguồn' };
+      label = [label, nights.map(segmentLabel).join(', ')].filter(Boolean).join(' · ');
+    }
+    if (closed.length && !pd.conflict) {
+      split = subtractStayDates(split, pd.start_date, pd.end_date, closed);
+      if (split.kind !== 'none') label = [label, 'Trừ ' + closed.join(', ')].filter(Boolean).join(' · ');
+    }
     const keyBody = split.kind === 'split'
-      ? `${(start ?? 'X').replace(/-/gu, '')}_${(end ?? 'X').replace(/-/gu, '')}_S${sha256(`${kind}|${label}`).slice(0, 6)}`
+      ? `${(pd.start_date ?? 'X').replace(/-/gu, '')}_${(pd.end_date ?? 'X').replace(/-/gu, '')}_S${sha256(`${kind}|${label}`).slice(0, 6)}`
       : pd.date_status === 'EXACT'
         ? `${pd.start_date.replace(/-/gu, '')}_${pd.end_date.replace(/-/gu, '')}${split.kind === 'unresolved' ? `_U${sha256(`${kind}|${label}`).slice(0, 6)}` : ''}`
         : `${pd.date_status}_${sha256(`${kind}|${label ?? ''}|${start ?? ''}|${end ?? ''}`).slice(0, 8)}`;
@@ -1016,6 +1308,9 @@ function buildHotelRecords(db, property, options = {}) {
       note: pd.note,
     };
     if (split.kind === 'split') {
+      if (kind === 'HOLIDAY' && split.segments.some(s => (Date.parse(s.end)-Date.parse(s.start))/86400000 >= HOLIDAY_SPAN_DAYS)) {
+        conflictedPeriodGroups.set(groupCode, 'Kỳ giá lễ sau tách vẫn dài hơn 16 ngày. Xác minh từng đợt lễ.');
+      }
       const original = cleanText(label, 200);
       const segments = split.segments.map((seg, i) => {
         const spd = periodDates(seg.start, seg.end);
@@ -1033,6 +1328,7 @@ function buildHotelRecords(db, property, options = {}) {
         };
       });
       periodEntries.set(groupCode, { recordId, payload, segments });
+      if (pd.yearOnlyNote) yearOnlyPeriodNotes.set(groupCode, pd.yearOnlyNote);
       for (const seg of segments) {
         if (seg.payload.date_status === 'EXACT' || seg.payload.date_status === 'END_UNSPECIFIED') continue;
         reviewDrafts.push({
@@ -1051,6 +1347,7 @@ function buildHotelRecords(db, property, options = {}) {
     periodEntries.set(groupCode, { recordId, payload, _hasExplicitLabel: Boolean(label) });
     if (pd.yearOnlyNote) yearOnlyPeriodNotes.set(groupCode, pd.yearOnlyNote);
     if (split.kind === 'unresolved') {
+      conflictedPeriodGroups.set(groupCode, split.reason);
       reviewDrafts.push({
         kind: 'AMBIGUITY',
         severity: 'WARNING',
@@ -1064,6 +1361,7 @@ function buildHotelRecords(db, property, options = {}) {
     }
     if (kind === 'HOLIDAY' && pd.date_status === 'EXACT'
       && (Date.parse(pd.end_date) - Date.parse(pd.start_date)) / 86400000 + 1 > HOLIDAY_SPAN_DAYS) {
+      conflictedPeriodGroups.set(groupCode, 'Kỳ giá lễ dài hơn 16 ngày. Tách chính xác từng đợt lễ trước khi báo giá.');
       reviewDrafts.push({
         kind: 'AMBIGUITY',
         severity: 'WARNING',
@@ -1113,17 +1411,22 @@ function buildHotelRecords(db, property, options = {}) {
   const seenPolicyKeys = new Set();
 
   // chargeLines: surcharge rows of a rate sheet, each one CHARGE of its own type, its source text kept whole.
-  const extractChargesAndPoliciesFromConditions = ({ conditions, sourceEntry, sourceSlug, version, periodGroup, segment, excerptFallback, pageRef, chargeLines = [] }) => {
+  const extractChargesAndPoliciesFromConditions = ({ conditions, sourceEntry, sourceSlug, version, periodGroup, segment, excerptFallback, pageRef, chargeLines = [], scope = null, held = [], document = '', stay = null, rooms = [] }) => {
     if (!conditions || typeof conditions !== 'object') return;
     const excluded = sourceEntry.payload.inclusion !== 'IMPORTABLE';
     let chargeIdx = 0;
     let policyIdx = 0;
 
-    const addCharge = (type, clause, extra = {}) => {
-      const text = cleanText(clause, 2000);
-      if (!text) return;
-      const money = extractMoneyFromClause(text);
-      const ages = extractAgeRange(text);
+    const emitCharge = (text, part, extra) => {
+      const { type, money, excerpt, multiple } = part;
+      // A holiday fee with its own printed nights applies on those nights, not through the whole contract.
+      const nights = !scope && !multiple && !extra.row && type === 'HOLIDAY_ADDITIVE' && money?.amount && stay
+        ? holidayChargeNights({ clause: text, amount: money.amount, ...stay, document }) : null;
+      const chargePeriod = nights ? ensurePeriod({ kind: 'HOLIDAY', start: nights[0].start, end: nights.at(-1).end, nights,
+        label: 'Phụ thu ngày lễ', sourceRef: sourceEntry.recordId, pageRef, excerpt: text }) : periodGroup;
+      const periodKind = nights ? 'HOLIDAY' : extra.periodKind;
+      const ages = extractAgeRange(part.ageText ?? text);
+      const planHint = chargePlanHint(excerpt);
       const hasAmountOrPct = Boolean(money?.amount || money?.percent);
       const needsRooms = type === 'ROOM_UPGRADE';
       let state = 'CANDIDATE';
@@ -1131,9 +1434,9 @@ function buildHotelRecords(db, property, options = {}) {
       if (excluded) {
         state = 'BLOCKED';
         blockedReason = sourceEntry.payload.exclusion_reason;
-      } else if (periodGroup && conflictedPeriodGroups.has(periodGroup)) {
+      } else if (chargePeriod && conflictedPeriodGroups.has(chargePeriod)) {
         state = 'BLOCKED';
-        blockedReason = conflictedPeriodGroups.get(periodGroup);
+        blockedReason = conflictedPeriodGroups.get(chargePeriod);
       } else if (!hasAmountOrPct) {
         state = 'BLOCKED';
         blockedReason = 'Không trích được số tiền hoặc phần trăm cụ thể cho phụ thu từ nguồn.';
@@ -1141,32 +1444,71 @@ function buildHotelRecords(db, property, options = {}) {
         state = 'BLOCKED';
         blockedReason = 'Phụ thu nâng hạng chưa xác định rõ hạng phòng gốc và hạng phòng nâng lên.';
       }
-      const dedupeKey = `${sourceEntry.recordId}|${type}|${text}`;
+      const identity = `${sourceEntry.recordId}|${type}|${text}` + (multiple ? '|' + money.index : '');
+      const dedupeKey = identity + (scope ? '|' + scope.rateId : '|' + periodGroup + '|' + segment);
       if (seenChargeKeys.has(dedupeKey)) return;
       seenChargeKeys.add(dedupeKey);
       chargeIdx++;
-      const recordId = makeRecordId('chg', `${sourceSlug}_${type.toLowerCase().slice(0, 12)}_${sha256(dedupeKey).slice(0, 8)}`);
-      const unit = detectChargeUnit(text, type, Boolean(money?.percent && !money?.amount));
+      // Preserve historical ids for unchanged rows. Only a second, different
+      // scope or a new line-specific rule needs a scoped id.
+      const idKey = scope || seenChargeKeys.has(identity) ? dedupeKey : identity;
+      seenChargeKeys.add(identity);
+      const recordId = makeRecordId('chg', `${sourceSlug}_${type.toLowerCase().slice(0, 12)}_${sha256(idKey).slice(0, 8)}`);
+      // A room/night amount and a meal price can occur in the very same sentence.
+      const unit = detectChargeUnit(multiple ? part.amountContext : excerpt, type, Boolean(money?.percent && !money?.amount));
+      const required = type === 'MEAL_SUPPLEMENT' && mealRequired(excerpt);
+      // Reconstructed add-on rows can lose the exception printed beside a
+      // price. Check the source wording too, without mining it for more prices.
+      const scopeText = extra.original && extra.original !== text ? text + ' | ' + extra.original : text;
+      // V3 can name the rooms of a fee. The words that name them are then settled; anything else in the clause is still checked.
+      const limited = !scope && !multiple && !extra.row ? feeRooms(scopeText, rooms) : null;
+      const reasons = chargeScopeIssues({ text: limited?.rest ?? scopeText, type, room: scope?.roomRef, day: scope?.day, periodKind });
+      if (sourceEntry.marketReview) reasons.push(sourceEntry.marketReview);
+      if (state === 'CANDIDATE' && !multiple && !reasons.length) reasons.push(...sourceFeeIssues(document, type, money?.amount, unit, ages, conditions.children));
+      if (extra.held) reasons.push('Mức phí lẫn với ghi chú kiểm tra. Đối chiếu lại điều kiện áp dụng.');
+      if (roomThresholdIssue(text)) {
+        const decision = mealThresholdDecision(text, document);
+        reasons.push(decision
+          ? 'Ngưỡng bữa theo bản ưu tiên từ ' + decision.minimum + ' phòng. Kiểm tra ngày áp dụng và mức thu.'
+          : 'Ngưỡng số phòng chưa thống nhất. Cần xác nhận đúng đối tượng.');
+      }
+      if (extra.restricted) reasons.push('Phạm vi của dòng phụ thu chưa được biểu diễn đầy đủ. Đối chiếu kỳ đặt, thứ và đối tượng.');
+      if (scope?.restricted) reasons.push('Phụ thu riêng của dòng giá có điều kiện chưa biểu diễn đủ trong V3. Kiểm tra trước khi tính.');
+      if (scope && planHint && planHint !== scope.mealBasis) reasons.push('Gói của phụ thu khác gói của dòng giá.');
+      if (multiple) reasons.push('Một điều khoản có nhiều mức. Đối chiếu đối tượng, kỳ và cách cộng hoặc thay thế trước khi tính.');
+      if (required) reasons.push('Có bữa bắt buộc. Xác nhận ngày, số bữa, tuổi và phần đã bao gồm trước khi tính.');
+      if (type === 'MEAL_SUPPLEMENT' && /(?:\/\s*(?:bua|meal)|per (?:person per )?meal)\b/u.test(fold(excerpt))) {
+        reasons.push('Giá theo bữa chưa có đơn vị tương ứng trong V3.');
+      }
+      if (planHint === 'HOLIDAY_BUFFET') reasons.push('Buffet lễ có mức riêng. Không tự cộng với BB hoặc HB.');
+      if (reasons.length) {
+        state = 'BLOCKED';
+        blockedReason = [blockedReason, ...reasons].filter(Boolean).join(' ');
+      }
       // DIMO (15/12/2026): a surcharge that states no unit stays blocked; amount and wording are kept for the operator.
       if (unit === 'UNSPECIFIED') {
         blockedReason = state === 'BLOCKED' && blockedReason ? `${blockedReason} ${CHARGE_NO_UNIT}` : CHARGE_NO_UNIT;
         state = 'BLOCKED';
       }
-      const includes = /(?:da\s+(?:bao\s+)?gom|bao\s+gom|gom|included)\s+an\s+sang/iu.test(fold(text)) ? 'Ăn sáng' : null;
+      const includes = /(?:da\s+(?:bao\s+)?gom|bao\s+gom|gom|included)\s+an\s+sang/iu.test(fold(multiple ? part.amountContext : text)) ? 'Ăn sáng' : null;
       charges.push({
         recordId,
+        planHint,
         payload: {
           source_ref: sourceEntry.recordId,
           page_ref: pageRef,
-          source_excerpt: cleanText(text, 2000),
+          source_excerpt: cleanText(extra.original || text, 2000),
           charge_type: type,
-          applies_to_rooms: ['ALL'],
+          applies_to_rooms: scope ? [scope.roomRef] : limited ? [...new Set(limited.rooms.map(name => {
+            const room = rooms.find(r => r.name === name);
+            return registerRoom({ rawName: name, sourceRef: sourceEntry.recordId, pageRef: room.pageRef, excerpt: room.excerpt });
+          }))] : ['ALL'],
           from_room_ref: extra.from_room_ref ?? null,
           to_room_ref: extra.to_room_ref ?? null,
-          rate_plan_ref: null,
-          period_group: periodGroup ?? null,
+          rate_plan_ref: scope?.planRef ?? null,
+          period_group: chargePeriod ?? null,
           booking_segment: segment,
-          day_applicability: 'ALL_DAYS',
+          day_applicability: scope?.day ?? 'ALL_DAYS',
           age_min: ages.age_min,
           age_max: ages.age_max,
           age_max_inclusive: ages.age_max !== null ? ages.age_max_inclusive : null,
@@ -1176,8 +1518,8 @@ function buildHotelRecords(db, property, options = {}) {
           currency: 'VND',
           charge_unit: unit,
           includes,
-          max_quantity: null,
-          conditions: text,
+          max_quantity: type === 'EXTRA_BED' ? extraBedLimit(scopeText) : null,
+          conditions: extra.held ? 'Cần xác nhận điều kiện áp dụng phụ thu.' : chargeDisplay(part, text),
           effective_state: state,
           blocked_reason: blockedReason,
         },
@@ -1186,8 +1528,8 @@ function buildHotelRecords(db, property, options = {}) {
         reviewDrafts.push({
           kind: 'AMBIGUITY',
           severity: 'WARNING',
-          related_records: [recordId],
-          subject: `Phụ thu cần kiểm tra (${type})`,
+          related_records: scope ? [recordId, scope.rateId] : [recordId],
+          subject: required ? 'Kiểm tra bữa ăn bắt buộc' : `Phụ thu cần kiểm tra (${type})`,
           description_vi: blockedReason,
           source_values: text,
           source_ref: sourceEntry.recordId,
@@ -1196,17 +1538,27 @@ function buildHotelRecords(db, property, options = {}) {
       }
     };
 
+    const addCharge = (type, clause, extra = {}) => {
+      const text = cleanText(clause, 2000);
+      if (!text) return;
+      // A priced table row has its own amount. Other numbers in its supporting quote
+      // are not additional surcharges inferred from this row.
+      const parts = extra.row ? [{ type, money: extractMoneyFromClause(text), excerpt: text }] : chargeParts(text, type);
+      for (const part of parts) emitCharge(text, part, extra);
+    };
+
     const addPolicy = (policyFields) => {
       const ruleVi = cleanText(policyFields.normalized_rule_vi, 2000);
       if (!ruleVi) return;
-      const dedupeKey = `${sourceEntry.recordId}|${policyFields.policy_type}|${ruleVi}`;
+      const dedupeKey = `${sourceEntry.recordId}|${policyFields.policy_type}|${ruleVi}` + (scope ? '|' + scope.rateId : '');
       if (seenPolicyKeys.has(dedupeKey)) return;
       seenPolicyKeys.add(dedupeKey);
       policyIdx++;
       const recordId = makeRecordId('pol', `${sourceSlug}_${policyFields.policy_type.toLowerCase().slice(0, 12)}_${sha256(dedupeKey).slice(0, 8)}`);
       const periodConflictReason = periodGroup ? conflictedPeriodGroups.get(periodGroup) ?? null : null;
-      const policyBlocked = excluded || Boolean(periodConflictReason);
-      const policyBlockedReason = excluded ? sourceEntry.payload.exclusion_reason : periodConflictReason;
+      const policyBlocked = excluded || Boolean(sourceEntry.marketReview) || Boolean(periodConflictReason) || Boolean(scope);
+      const policyBlockedReason = excluded ? sourceEntry.payload.exclusion_reason : sourceEntry.marketReview ?? periodConflictReason ??
+        (scope ? 'Điều khoản riêng của hạng phòng. V3 chưa có trường hạng phòng cho POLICY.' : null);
       policies.push({
         recordId,
         payload: {
@@ -1215,10 +1567,10 @@ function buildHotelRecords(db, property, options = {}) {
           source_excerpt: cleanText(policyFields.source_excerpt || ruleVi || excerptFallback, 2000),
           policy_type: policyFields.policy_type,
           group_code: null,
-          rate_plan_ref: null,
+          rate_plan_ref: scope?.planRef ?? null,
           period_group: periodGroup ?? null,
           booking_segment: segment,
-          day_applicability: 'ALL_DAYS',
+          day_applicability: scope?.day ?? 'ALL_DAYS',
           days_before_min: policyFields.days_before_min ?? null,
           days_before_max: policyFields.days_before_max ?? null,
           penalty_percent: policyFields.penalty_percent ?? null,
@@ -1233,17 +1585,26 @@ function buildHotelRecords(db, property, options = {}) {
           blocked_reason: policyBlockedReason,
         },
       });
+      if (scope && !excluded) reviewDrafts.push({
+        kind: 'SCOPE', severity: 'WARNING', related_records: [recordId, scope.rateId],
+        subject: 'Điều khoản riêng theo hạng phòng', description_vi: policyBlockedReason,
+        source_values: ruleVi, source_ref: sourceEntry.recordId, page_ref: pageRef,
+      });
     };
 
-    for (const { type, text } of chargeLines) addCharge(type, text);
+    for (const { type, text, ...meta } of chargeLines) addCharge(type, text, { row: true, ...meta });
+    for (const { field, text } of held) {
+      const type = field === 'extra_bed' ? 'EXTRA_BED' : field === 'children' ? 'CHILD_CHARGE' : detectSurchargeType(text);
+      addCharge(type, text, { held: true });
+    }
     if (conditions.extra_bed) {
-      for (const clause of String(conditions.extra_bed).split(/[;\n]+/u).map(s => s.trim()).filter(Boolean)) {
+      for (const clause of chargeClauses(conditions.extra_bed)) {
         if (extractMoneyFromClause(clause)) addCharge('EXTRA_BED', clause);
         else addPolicy({ policy_type: 'EXTRA_BED', normalized_rule_vi: clause });
       }
     }
     if (conditions.children) {
-      for (const clause of String(conditions.children).split(/[;\n]+/u).map(s => s.trim()).filter(Boolean)) {
+      for (const clause of chargeClauses(conditions.children)) {
         const money = extractMoneyFromClause(clause);
         if (money) {
           addCharge('CHILD_CHARGE', clause);
@@ -1254,9 +1615,36 @@ function buildHotelRecords(db, property, options = {}) {
       }
     }
     if (conditions.surcharge) {
-      for (const clause of String(conditions.surcharge).split(/[;\n]+/u).map(s => s.trim()).filter(Boolean)) {
-        const type = detectSurchargeType(clause);
-        addCharge(type, clause);
+      const clauses = chargeClauses(conditions.surcharge);
+      for (let i = 0; i < clauses.length; i++) {
+        let clause = clauses[i];
+        const folded = fold(clause);
+        if (/^(?:phi huy|phat huy|huy (?:phong|bua|tiec|xe|dich vu)|no[ -]?show|tra phong som|cancellation fee)\b/u.test(folded)) {
+          for (const rule of parseCancellationClauses(clause)) addPolicy(rule);
+          continue;
+        }
+        if (/^(?:mien (?:phi |giam )?phu thu|khong (?:thu|tinh|ap dung) phu thu|da (?:bao )?gom (?:phi|phu thu|bua|gala)|no surcharge)\b/u.test(folded)
+          && !chargeAmounts(clause).length) {
+          addPolicy({ policy_type: 'INCLUSION', normalized_rule_vi: clause });
+          continue;
+        }
+        const next = clauses[i + 1];
+        if (next && mealRequired(clause) && /^(?:tre|child)[^.]{0,50}\d\s*%/u.test(fold(next))) {
+          clause += '; ' + next;
+          i++;
+        }
+        const separate = clause.split(/(?<=\.)\s+/u);
+        const unpriced = separate.filter(s => mealRequired(s) && !chargeAmounts(s).length);
+        if (unpriced.length) {
+          for (const item of unpriced) addCharge('MEAL_SUPPLEMENT', item);
+          clause = separate.filter(s => !unpriced.includes(s)).join(' ');
+        }
+        if (clause) addCharge(detectSurchargeType(clause), clause);
+      }
+    }
+    for (const clause of chargeClauses(conditions.other ?? '')) {
+      if (mealRequired(clause) && !/chưa nhập|ưu đãi|khuyến mãi/iu.test(clause)) {
+        for (const sentence of clause.split(/(?<=\.)\s+/u).filter(mealRequired)) addCharge('MEAL_SUPPLEMENT', sentence);
       }
     }
     if (conditions.cancellation) {
@@ -1285,12 +1673,29 @@ function buildHotelRecords(db, property, options = {}) {
   const onlySheets = Array.isArray(options.rateSheetIds) ? new Set(options.rateSheetIds.map(Number)) : null;
   const sheets = (hasTable(db, 'rate_sheets') ? listRateSheets(db, { propertyId: property.id, limit: 200 }) : [])
     .filter(sheet => !onlySheets || onlySheets.has(sheet.id));
-  for (const sheet of sheets) {
+  for (const rawSheet of sheets) {
+    const common = normalizeRateConditions(rawSheet.conditions);
+    const ambiguous = ambiguousRateVariants(rawSheet.lines.filter(line => rateLineKind(line).kind === 'room'));
+    const sheet = { ...rawSheet, conditions: common.conditions, lines: rawSheet.lines.map(line => {
+      const split = normalizeRateConditions(line.conditions);
+      // Old AI output sometimes copied the entire sheet into every line.
+      // Compare field + exact clause; never collapse differences in ages or dates.
+      split.held = split.held.filter(item => !common.held.some(c => c.field === item.field && c.text === item.text));
+      split.notes = split.notes.filter(note => !common.notes.includes(note));
+      split.toCheck = split.toCheck.filter(note => !common.toCheck.includes(note));
+      split.notEntered = split.notEntered.filter(name => !common.notEntered.includes(name));
+      const { occupancy, meal_plan, conflict } = normalizeRateOccupancy(line);
+      const wrongScope = invalidMealPlanLabel(meal_plan);
+      const issues = ambiguous.has(line) ? [...new Set([...(line.issues ?? []), 'rate_variant_unlabeled'])] : line.issues;
+      return { ...line, issues, occupancy, meal_plan: conflict || wrongScope ? null : meal_plan,
+        occupancyConflict: conflict, wrongScope, conditions: split.conditions, split };
+    }) };
     const firstSource = sheet.sources?.[0] ?? null;
     const mailMeta = firstSource?.mail_file_id ? loadMailFileMeta(db, firstSource.mail_file_id) : null;
     const attMeta = firstSource?.attachment_id ? loadAttachmentMeta(db, firstSource.attachment_id) : null;
     const zaloMessage = rateSheetMessage(db, sheet);
     const docText = mailMeta?.analysis_text ?? attMeta?.doc_text ?? attMeta?.ocr_text ?? zaloMessage?.text ?? '';
+    const locate = ratePageLookup(zaloMessage ? '' : docText);
     const maxLinePage = Math.max(1, ...(sheet.lines ?? []).map(l => Number.isInteger(l.page) ? l.page : 1));
     const sourceUrl = firstSource?.mail_file_id
       ? `zl-dimo://mail-file/${firstSource.mail_file_id}`
@@ -1328,11 +1733,51 @@ function buildHotelRecords(db, property, options = {}) {
       bookingFrom: sheet.booking_start,
       bookingTo: sheet.booking_end,
       noDatesNote: zaloMessage ? 'Tin nhắn không ghi thời hạn' : null,
-      textForDetection: [sheet.title, evidenceText, mailMeta?.body, attMeta?.message_body, zaloMessage?.text, JSON.stringify(sheet.conditions ?? {})].filter(Boolean).join(' '),
+      textForDetection: [sheet.title, evidenceText, mailMeta?.body, attMeta?.message_body, zaloMessage?.text,
+        JSON.stringify({ ...rawSheet.conditions, other: rawSheet.conditions?.other?.split(/chưa nhập\s*[:：]/iu)[0] })].filter(Boolean).join(' '),
     });
 
     const sheetSlug = sheet.sheet_key.slice(0, 12);
+    if (!zaloMessage && sourceEntry.payload.inclusion === 'IMPORTABLE') {
+      const saved = JSON.stringify([sheet.conditions, sheet.lines?.map(l=>l.conditions)]);
+      for (const gap of missingSourceTerms(docText, saved)) {
+        reviewDrafts.push({ kind: 'MISSING', severity: 'WARNING', related_records: [sourceEntry.recordId],
+          subject: gap.name + ' cần đối chiếu',
+          description_vi: 'Đối chiếu điều khoản trong nguồn với phạm vi đã lưu. Xác nhận cơ sở, ngoại lệ, thời gian và mức áp dụng trước khi tính tiền.',
+          source_values: null, source_ref: sourceEntry.recordId, page_ref: gap.pageRef });
+      }
+    }
     const sheetSegment = detectBookingSegment(sheet.title, evidenceText, sheet.conditions?.other);
+    const quoteMinimum = groupQuoteMinimum(sheet.conditions?.other);
+    const sheetLimit = fitLimit(sheet.conditions?.other);
+    const restrictions = saleRestrictions(sheet.conditions?.other, sheet.conditions?.surcharge);
+    const ageIssue = childBoundary(sheet.conditions?.children);
+    if (ageIssue) reviewDrafts.push({ kind:'AMBIGUITY', severity:'WARNING', related_records:[sourceEntry.recordId],
+      subject:ageIssue, description_vi:'Đối chiếu giới hạn tuổi của trẻ và người lớn, kể cả đêm sinh nhật, bữa và giường.',
+      source_values:null, source_ref:sourceEntry.recordId, page_ref:null });
+    const holidayRows = sheet.lines.filter(l=>l.day_type === 'holiday');
+    const separateHoliday = holidayRows.length && holidayRows.every(l=>l.page) &&
+      sheet.lines.every(l=>l.day_type === 'holiday' || (l.page && l.page <= Math.min(...holidayRows.map(r=>r.page)))) &&
+      /muc gia neu tren khong ap dung cho cac ngay le\.\s*muc gia dac biet ap dung cho cac ngay le duoc neu ro trong phan ben duoi\.\s*(?:\d+\. )?danh cho cac ngay le/u.test(fold(docText).replace(/\s+/gu,' '));
+    const groupMeal = groupMealTerms(docText);
+    const savedGroupDinner = /\bdoan\s*(?:>=|≥)\s*0*(\d{1,3}) phong bat buoc dat an toi\b/u.exec(fold(sheet.conditions?.other ?? ''));
+    const fallbackMinStay = statedMinimumStay(sheet.conditions?.other);
+    const noStackHoliday = /phu thu le tet da bao gom cac phu thu khac/u.test(fold([sheet.conditions?.other, docText].join(' ')).replace(/\s+/gu, ' '));
+    const hbMissing = !sheet.lines?.some(line => normalizeMealBasis(line.meal_plan) === 'HB')
+      && /chua nhap[^.;]{0,90}(?:half[ -]?board|\bhb\b)/u.test(fold(rawSheet.conditions?.other ?? ''));
+    const mealTables = sourceEntry.payload.inclusion === 'IMPORTABLE' ? unsavedMealTables(docText, sheet.lines) : [];
+    for (const table of mealTables) {
+      reviewDrafts.push({ kind: 'MISSING', severity: 'WARNING', related_records: [sourceEntry.recordId],
+        subject: `Thiếu bảng giá ${table.basis}`,
+        description_vi: `Nguồn có bảng giá ${table.basis} riêng, ít nhất ${table.rows} hạng phòng có giá chưa nhập. Đọc từng hạng, cột ngày, thị trường, phụ thu của gói và ngày không áp dụng trước khi báo giá ${table.basis}.`,
+        source_values: null, source_ref: sourceEntry.recordId, page_ref: table.pageRef });
+    }
+    if (hbMissing && !mealTables.some(t => t.basis === 'HB') && sourceEntry.payload.inclusion === 'IMPORTABLE') {
+      reviewDrafts.push({ kind: 'MISSING', severity: 'WARNING', related_records: [sourceEntry.recordId],
+        subject: 'Thiếu bảng giá HB',
+        description_vi: 'Nguồn có gói Halfboard chưa nhập. Đọc riêng từng hạng, cột giá, thị trường, phụ thu, suất ăn và ngoại lệ ngày lễ trước khi báo giá HB.',
+        source_values: null, source_ref: sourceEntry.recordId, page_ref: null });
+    }
     const sheetTax = detectTaxAndService(sheet.conditions?.taxes_fees, evidenceText);
     const sheetPeriodGroup = ensurePeriod({
       kind: docKind === 'CONTRACT' ? 'CONTRACT_VALIDITY' : 'SEASON',
@@ -1345,12 +1790,33 @@ function buildHotelRecords(db, property, options = {}) {
       sourceTexts: [sheet.title, ...(sheet.evidence ?? [])],
     });
 
+    const firstCharge = charges.length;
+    const plansByMeal = new Map();
+    // PUBLIC has no equivalent rate kind in V3. Retain the source for
+    // comparison without treating its prices or terms as contract prices.
+    if (sheet.rate_type === 'PUBLIC') {
+      reviewDrafts.push({ kind: 'SCOPE', severity: 'WARNING', related_records: [sourceEntry.recordId],
+        subject: 'Giá công bố chỉ dùng đối chiếu',
+        description_vi: 'Bảng được phân loại PUBLIC. Không dùng làm giá hợp đồng hoặc áp chính sách cho gói khác.',
+        source_values: sheet.title, source_ref: sourceEntry.recordId, page_ref: null });
+      continue;
+    }
+    // Holiday rows may start before the sheet's own dates (31/12 of the year before).
+    const stayStarts = [sheet.stay_start, ...holidayRows.map(l => l.stay_start)].filter(Boolean).sort();
+    const stayEnds = [sheet.stay_end, ...holidayRows.map(l => l.stay_end)].filter(Boolean).sort();
     extractChargesAndPoliciesFromConditions({
       conditions: sheet.conditions,
+      stay: { start: stayStarts[0] ?? null, end: stayEnds.at(-1) ?? null },
+      rooms: sheet.lines.filter(line => rateLineKind(line).kind === 'room').map(line => {
+        const { page } = locate(line);
+        return { name: line.room, price: line.price, excerpt: line.excerpt, pageRef: page ? `p${page}` : 'p1' };
+      }),
+      held: common.held,
       sourceEntry,
       sourceSlug: sheetSlug,
       version: sheet.version,
       periodGroup: sheetPeriodGroup,
+      document: docText,
       segment: sheetSegment,
       excerptFallback: sheet.evidence?.[0] ?? sheet.title ?? sheet.file_name,
       pageRef: 'p1',
@@ -1359,6 +1825,7 @@ function buildHotelRecords(db, property, options = {}) {
     const excluded = sourceEntry.payload.inclusion !== 'IMPORTABLE';
     const sheetBlockedReasons = [];
     if (excluded) sheetBlockedReasons.push(sourceEntry.payload.exclusion_reason);
+    if (sourceEntry.marketReview) sheetBlockedReasons.push(sourceEntry.marketReview);
     const lineIssueSet = new Set((sheet.lines ?? []).flatMap(l => l.issues ?? []));
     const hasLineSpecificReview = (sheet.lines ?? []).some(l => l.status === 'needs_review' || (l.issues?.length ?? 0) > 0);
     const sheetOnlyIssues = (sheet.issues ?? []).filter(issue => !lineIssueSet.has(issue));
@@ -1370,13 +1837,20 @@ function buildHotelRecords(db, property, options = {}) {
 
     const sheetRateIds = [];
     const sheetNotes = conditionNotesCollector();
+    sheetNotes.add(common, sourceEntry.recordId);
     const sheetExcludesHolidayIds = [];
     let sheetHasHolidayPeriod = false;
     const sheetUnspecifiedDayLabels = new Set();
     let sheetUnspecifiedDayCount = 0;
     const sheetUnspecifiedDayIds = [];
+    // Normal prices of this sheet by room and period: a stay offer beside one of them is its own rate plan (DIMO, 17/12/2026).
+    const stayKey = line => JSON.stringify([line.room, line.occupancy, line.guests, line.meal_plan, line.stay_start ?? sheet.stay_start ?? null,
+      line.stay_end ?? sheet.stay_end ?? null, line.day_type, line.days, line.booking_start, line.booking_end]);
+    const lineOffer = line => detectStayOffer({ season: line.season, conditions: line.conditions?.other });
+    const normalStayKeys = new Set((sheet.lines ?? []).filter(line => !lineOffer(line)).map(stayKey));
     for (const line of sheet.lines ?? []) {
-      const pageRef = Number.isInteger(line.page) && line.page > 0 ? `p${line.page}` : 'p1';
+      const location = locate(line);
+      const pageRef = location.page ? `p${location.page}` : 'p1';
       const lineKind = rateLineKind(line);
       // A combo is an all-in bundle price, not a nightly room price, and DIMO has no place for it yet:
       // no ROOM_RATE, only a REVIEW_ITEM (kind SCOPE) telling the reviewer it was left out.
@@ -1408,8 +1882,12 @@ function buildHotelRecords(db, property, options = {}) {
         });
         extractChargesAndPoliciesFromConditions({
           conditions: {}, sourceEntry, sourceSlug: sheetSlug, version: sheet.version, periodGroup: chargePeriod,
-          segment: sheetSegment, excerptFallback: line.excerpt, pageRef,
-          chargeLines: [{ type: chargeTypeForLine(line, lineKind), text: chargeClauseForLine(line) }],
+          segment: sheetSegment, excerptFallback: line.excerpt, pageRef, document: docText,
+          chargeLines: [{ type: chargeTypeForLine(line, lineKind), text: chargeClauseForLine(line), original: line.excerpt,
+            periodKind: line.day_type === 'holiday' && line.stay_start && line.stay_end
+              && (Date.parse(line.stay_end) - Date.parse(line.stay_start)) / 86400000 + 1 <= HOLIDAY_SPAN_DAYS ? 'HOLIDAY' : null,
+            restricted: Boolean(location.conflict || ambiguousRateAmount(line.excerpt, line.price) || line.occupancy || line.guests || line.occupancyConflict || line.wrongScope || line.days || ['weekday', 'weekend'].includes(line.day_type) || line.booking_start || line.booking_end
+              || Object.entries(line.conditions).some(([k, v]) => v !== sheet.conditions[k]) || line.split.toCheck.length || !line.price) }],
         });
         continue;
       }
@@ -1444,15 +1922,25 @@ function buildHotelRecords(db, property, options = {}) {
       }
 
       const roomRef = registerRoom({ rawName: line.room, sourceRef: sourceEntry.recordId, pageRef, excerpt: line.excerpt });
-      const mealBasis = normalizeMealBasis(line.meal_plan, sheet.conditions?.inclusions, evidenceText, line.excerpt);
+      const commonBenefits = sheet.conditions?.inclusions;
+      const ownBenefits = line.conditions?.inclusions;
+      const benefits = [...new Set([commonBenefits, ownBenefits].filter(Boolean))].join('\n');
+      const mealBasis = normalizeMealBasis(line.meal_plan, ownBenefits, commonBenefits, evidenceText, line.excerpt);
+      const detectedOffer = lineOffer(line);
+      const stayOffer = detectedOffer && normalStayKeys.has(stayKey(line)) ? detectedOffer : null;
       const ratePlanRef = ensureRatePlan({
         mealBasis,
-        inclusions: sheet.conditions?.inclusions ?? null,
-        packageConditions: null,
+        inclusions: benefits.length <= 2000 ? benefits : commonBenefits,
+        packageConditions: stayOffer ? stayOffer.packageConditions : null,
         sourceRef: sourceEntry.recordId,
         pageRef,
-        excerpt: sheet.conditions?.inclusions || sheet.evidence?.[0] || line.excerpt,
+        excerpt: stayOffer || ownBenefits ? line.excerpt : rawSheet.conditions?.inclusions || sheet.evidence?.[0] || line.excerpt,
+        offer: stayOffer,
       });
+      if (!stayOffer) {
+        if (!plansByMeal.has(mealBasis)) plansByMeal.set(mealBasis, new Set());
+        plansByMeal.get(mealBasis).add(ratePlanRef);
+      }
 
       const lineStayStart = line.stay_start ?? sheet.stay_start ?? null;
       const lineStayEnd = line.stay_end ?? sheet.stay_end ?? null;
@@ -1462,7 +1950,10 @@ function buildHotelRecords(db, property, options = {}) {
         kind: periodKind,
         start: lineStayStart,
         end: lineStayEnd,
+        nights: periodKind === 'HOLIDAY'
+          ? holidayNights({ days: line.days, start: lineStayStart, end: lineStayEnd, page: location.page ?? 1, amount: line.price, document: docText }) : null,
         label: line.season || null,
+        closed: stayExclusions(sheet.conditions?.other, sheet.conditions?.blackout, line.conditions?.other, line.conditions?.blackout),
         sourceRef: sourceEntry.recordId,
         pageRef,
         excerpt: line.excerpt,
@@ -1486,6 +1977,10 @@ function buildHotelRecords(db, property, options = {}) {
       let dayApplicability = 'ALL_DAYS';
       let daysOfWeek = null;
       const lineBlockedReasons = [...sheetBlockedReasons];
+      if (location.conflict) lineBlockedReasons.push('Trích dẫn nằm ở trang khác với trang đã ghi. Kiểm tra lại nguồn.');
+      if (line.occupancyConflict) lineBlockedReasons.push('Cấu hình phòng mâu thuẫn với nhãn trong gói ăn. Kiểm tra lại tiêu đề cột.');
+      if (line.wrongScope) lineBlockedReasons.push('Đã ghi ' + line.wrongScope + ' vào gói ăn. Kiểm tra lại tiêu đề cột.');
+      if (benefits.length > 2000) lineBlockedReasons.push('Quyền lợi chung và riêng vượt giới hạn gói V3. Cần tách lại theo phạm vi.');
       if (conflictedPeriodGroups.has(periodGroup)) {
         lineBlockedReasons.push(conflictedPeriodGroups.get(periodGroup));
       }
@@ -1518,22 +2013,32 @@ function buildHotelRecords(db, property, options = {}) {
       if (unitCheck.kind === 'unknown') {
         lineBlockedReasons.push(`Đơn vị tính "${unitCheck.raw}" chưa khớp chuẩn ROOM_NIGHT.`);
       }
+      if (disputedRoomUnit(...common.notes, ...line.split.notes, sheet.conditions?.other, line.conditions?.other)) {
+        lineBlockedReasons.push('Cần xác nhận giá tính theo phòng hay theo khách hoặc giường trước khi nhân số lượng.');
+      }
       // No unit in the source (file or Zalo message): none read, or one the reader put in that the source does not state.
       const unitDefaulted = unitCheck.kind === 'missing'
         || (unitCheck.kind === 'room_night' && (line.issues ?? []).some(issue => UNIT_NOT_IN_CONTRACT.has(issue)));
       const defaultUnitNote = unitDefaulted ? DEFAULT_ROOM_NIGHT_NOTE : null;
-      if (!lineCurrency) {
+      const validPrice = Number.isInteger(line.price) && line.price > 0;
+      const currencyUnstated = !lineCurrency || (line.issues ?? []).some(issue => CURRENCY_NOT_IN_CONTRACT.has(issue));
+      const currencyDefaulted = currencyUnstated && validPrice && line.price >= DEFAULT_VND_MIN_AMOUNT;
+      const defaultCurrencyNote = currencyDefaulted ? DEFAULT_VND_NOTE : null;
+      if (!lineCurrency && !currencyDefaulted) {
         lineBlockedReasons.push('Nguồn chưa ghi rõ đơn vị tiền tệ VND.');
       }
 
-      const validPrice = Number.isInteger(line.price) && line.price > 0;
       if (!validPrice) {
         lineBlockedReasons.push('Không đọc được số tiền nguyên dương từ nguồn.');
+      } else if (ambiguousRateAmount(line.excerpt, line.price)) {
+        lineBlockedReasons.push('Dấu phân cách hoặc hệ số tiền chưa rõ. Kiểm tra đúng ô và đơn vị gốc.');
       }
       const confirmed = sheet.verification === 'verified';
       const remainingLineIssues = (line.issues ?? []).filter(issue => !(issue === 'stay_period_missing' && yearOnlyPeriodNotes.has(periodGroup)) &&
-        !(confirmed && isSettledByReview(issue)) && !(unitDefaulted && UNIT_NOT_IN_CONTRACT.has(issue)));
-      const onlyUnitIssues = unitDefaulted && (line.issues ?? []).length > 0 && line.issues.every(issue => UNIT_NOT_IN_CONTRACT.has(issue));
+        !(confirmed && isSettledByReview(issue)) && !(unitDefaulted && UNIT_NOT_IN_CONTRACT.has(issue)) &&
+        !(currencyDefaulted && CURRENCY_NOT_IN_CONTRACT.has(issue)));
+      const onlyUnitIssues = (line.issues ?? []).length > 0 && line.issues.every(issue =>
+        (unitDefaulted && UNIT_NOT_IN_CONTRACT.has(issue)) || (currencyDefaulted && CURRENCY_NOT_IN_CONTRACT.has(issue)));
       const lineNeedsReview = remainingLineIssues.length > 0
         || (!confirmed && line.status === 'needs_review' && !onlyUnitIssues && !(yearOnlyPeriodNotes.has(periodGroup) && (line.issues ?? []).includes('stay_period_missing')));
       if (lineNeedsReview) {
@@ -1545,22 +2050,65 @@ function buildHotelRecords(db, property, options = {}) {
       const lineTax = detectTaxAndService(line.conditions?.taxes_fees, sheet.conditions?.taxes_fees, evidenceText);
       const ownLineSegment = detectBookingSegment(line.room, line.occupancy, line.season, line.conditions?.other);
       const lineSegment = ownLineSegment !== 'UNSPECIFIED' ? ownLineSegment : sheetSegment;
-      const segmentRule = detectSegmentRule(
+      const scopedConditions = lineSegment === 'FIT' ? fitScope(line.conditions?.other, quoteMinimum) : line.conditions?.other;
+      const ownMarket = detectMarketScope(line.season, scopedConditions);
+      if (ownMarket.market_scope === 'UNSPECIFIED' && ownMarket.market_note) lineBlockedReasons.push(ownMarket.market_note);
+      const lineMarket = ownMarket.market_scope;
+      const marketScope = excluded || lineMarket === 'UNSPECIFIED' ? sourceEntry.payload.market_scope : lineMarket;
+      if (!excluded && marketScope === 'FOREIGN_MARKET') lineBlockedReasons.push('Dòng giá chỉ áp dụng thị trường nước ngoài.');
+      if (lineSegment === 'GIT' && (quoteMinimum || /(?:gia doan|khach doan)[^.;]{0,45}?(?:can cu|theo) bao gia/u.test(fold(scopedConditions ?? '')))) {
+        lineBlockedReasons.push('Giá đoàn cần báo giá hoặc phụ lục xác nhận.');
+      }
+      let segmentRule = detectSegmentRule(
         lineSegment,
         ...(ownLineSegment !== 'UNSPECIFIED'
-          ? [line.room, line.occupancy, line.season, line.conditions?.other]
-          : [line.conditions?.other, sheet.title, sheet.conditions?.other, evidenceText]),
+          ? [line.room, line.occupancy, line.season, scopedConditions]
+          : [scopedConditions, sheet.title, sheet.conditions?.other, evidenceText]),
       );
-      const rateKind = line.day_type === 'holiday' ? 'HOLIDAY_REPLACEMENT' : 'BASE_SEASONAL';
-      const holidayRule = detectHolidayRule(line.day_type, line.season, line.conditions?.blackout, sheet.conditions?.blackout, evidenceText, line.excerpt);
-      const lineConditions = splitConditionNotes(line.conditions?.other);
+      if (lineSegment === 'FIT' && !segmentRule && sheetLimit) segmentRule = 'Khách lẻ (FIT) 1–' + sheetLimit + ' phòng';
+      const rateKind = stayOffer ? 'PROMOTIONAL' : line.day_type === 'holiday' ? 'HOLIDAY_REPLACEMENT' : 'BASE_SEASONAL';
+      const holidayRule = detectHolidayRule(line.day_type, line.season, line.conditions?.blackout, sheet.conditions?.blackout,
+        rateHolidayExclusion(line.conditions?.other), rateHolidayExclusion(sheet.conditions?.other),
+        separateHoliday ? 'Không áp dụng cho các ngày lễ' : null, evidenceText, line.excerpt);
+      const lineConditions = { ...line.split, conditions: scopedConditions };
+      if (line.day_type === 'holiday' && priceBeforeSurcharge(line.season, line.conditions?.other)) {
+        lineConditions.conditions = appendConditionNote(lineConditions.conditions, 'Giá chưa gồm phụ thu ngày lễ. Cộng phụ thu trước khi báo tổng.');
+      }
+      const mealChoice = mealBookingVariant(line.season);
+      if (mealChoice) {
+        lineConditions.conditions = appendConditionNote(lineConditions.conditions, mealChoice);
+        lineBlockedReasons.push(mealChoice + ' Cần tách lựa chọn đặt ăn trước khi báo giá.');
+      }
+      if (!groupMeal && savedGroupDinner && lineSegment !== 'FIT') {
+        const groupNote = 'Đoàn từ ' + Number(savedGroupDinner[1]) + ' phòng phải đặt bữa tối. Xác nhận số bữa và mức thu.';
+        lineConditions.conditions = appendConditionNote(lineConditions.conditions, groupNote);
+        if (lineSegment === 'GIT') lineBlockedReasons.push(groupNote);
+      }
+      for (const note of restrictions) if (!fold(lineConditions.conditions ?? '').includes(fold(note))) {
+        lineConditions.conditions = appendConditionNote(lineConditions.conditions, note);
+      }
+      if (quoteMinimum && lineSegment === 'UNSPECIFIED') {
+        lineConditions.conditions = appendConditionNote(lineConditions.conditions, 'Đoàn từ ' + quoteMinimum + ' phòng cần báo giá riêng.');
+        lineBlockedReasons.push('Cần xác nhận phạm vi giá dưới ngưỡng đoàn ' + quoteMinimum + ' phòng.');
+      }
+      if (benefits.length > 2000) lineConditions.notes.push(ownBenefits);
+      if (groupMeal && lineSegment === 'GIT') {
+        if (groupMeal.fitBelow) segmentRule ??= `Khách đoàn (GIT) từ ${groupMeal.minimum} phòng trở lên`;
+        lineConditions.conditions = appendConditionNote(lineConditions.conditions, groupMeal.note);
+        lineBlockedReasons.push(groupMeal.note + ' Cần xác nhận tiền bữa và quan hệ với gala.');
+      } else if (groupMeal?.fitBelow && lineSegment === 'FIT') {
+        segmentRule ??= `Khách lẻ (FIT) dưới ${groupMeal.minimum} phòng`;
+      } else if (groupMeal && ['ALL', 'UNSPECIFIED'].includes(lineSegment)) {
+        // A mixed/unspecified rate must keep the group qualifier on the meal.
+        lineConditions.conditions = appendConditionNote(lineConditions.conditions, groupMeal.note + ' Xác nhận tiền bữa cho đoàn.');
+      }
       const yearOnlyNote = yearOnlyPeriodNotes.get(periodGroup) ?? null;
-      const occupancy = Number.isInteger(line.guests) && line.guests > 0
-        ? `${line.guests} khách`
-        : cleanText(line.occupancy, 100);
+      const occupancy = cleanText(v3Occupancy(line), 100);
       const minStay = Number.isInteger(line.conditions?.min_nights) && line.conditions.min_nights > 0
         ? line.conditions.min_nights
-        : (Number.isInteger(sheet.conditions?.min_nights) && sheet.conditions.min_nights > 0 ? sheet.conditions.min_nights : null);
+        : stayOffer?.minNights
+          ? stayOffer.minNights
+          : (Number.isInteger(sheet.conditions?.min_nights) && sheet.conditions.min_nights > 0 ? sheet.conditions.min_nights : fallbackMinStay);
 
       const recordId = makeRecordId('rate', `${sheetSlug}_v${sheet.version}_l${line.position}`);
       let effectiveState = lineBlockedReasons.length ? 'BLOCKED' : 'CANDIDATE';
@@ -1571,7 +2119,7 @@ function buildHotelRecords(db, property, options = {}) {
       if (effectiveState === 'CANDIDATE') {
         const scopeKey = JSON.stringify([
           hotelRef, roomRef, ratePlanRef, periodGroup, lineSegment,
-          dayApplicability, daysOfWeek, occupancy, sourceEntry.payload.market_scope, rateKind, bookingWindowGroup,
+          dayApplicability, daysOfWeek, occupancy, marketScope, rateKind, bookingWindowGroup,
         ]);
         if (seenCandidateScopes.has(scopeKey)) {
           overlapPrevId = seenCandidateScopes.get(scopeKey);
@@ -1590,7 +2138,7 @@ function buildHotelRecords(db, property, options = {}) {
         rate_plan_ref: ratePlanRef,
         period_group: periodGroup,
         rate_kind: rateKind,
-        market_scope: sourceEntry.payload.market_scope,
+        market_scope: marketScope,
         booking_segment: lineSegment,
         segment_rule: segmentRule,
         booking_window_group: bookingWindowGroup,
@@ -1606,7 +2154,7 @@ function buildHotelRecords(db, property, options = {}) {
         tax_status: lineTax.tax_status !== 'NOT_STATED' ? lineTax.tax_status : sheetTax.tax_status,
         service_charge_status: lineTax.service_charge_status !== 'NOT_STATED' ? lineTax.service_charge_status : sheetTax.service_charge_status,
         min_stay_nights: minStay,
-        conditions: cleanText(appendConditionNote(appendConditionNote(appendConditionNote(lineConditions.conditions, unspecifiedDayNote), yearOnlyNote), defaultUnitNote), 2000),
+        conditions: cleanText(appendConditionNote(appendConditionNote(appendConditionNote(appendConditionNote(lineConditions.conditions, unspecifiedDayNote), yearOnlyNote), defaultUnitNote), defaultCurrencyNote), 2000),
         effective_state: effectiveState,
         blocked_reason: blockedReason,
       };
@@ -1619,13 +2167,24 @@ function buildHotelRecords(db, property, options = {}) {
       if (effectiveState === 'CANDIDATE') {
         const scopeKey = JSON.stringify([
           hotelRef, roomRef, ratePlanRef, periodGroup, lineSegment,
-          dayApplicability, daysOfWeek, occupancy, sourceEntry.payload.market_scope, rateKind, bookingWindowGroup,
+          dayApplicability, daysOfWeek, occupancy, marketScope, rateKind, bookingWindowGroup,
         ]);
         if (seenCandidateScopes.get(scopeKey) === recordId) seenCandidateScopes.set(scopeKey, finalRecordId);
       }
       roomRates.push({ recordId: finalRecordId, payload: ratePayload });
       sheetRateIds.push(finalRecordId);
       sheetNotes.add(lineConditions, finalRecordId);
+      // V3 has room selectors on CHARGE, but not on POLICY. Never promote a
+      // room-specific clause to the entire hotel, even when the amounts match.
+      const ownTerms = Object.fromEntries(Object.entries(line.conditions)
+        .filter(([key, value]) => key !== 'inclusions' && value !== sheet.conditions[key]));
+      if (Object.keys(ownTerms).length || line.split.held.length) extractChargesAndPoliciesFromConditions({
+        conditions: ownTerms, held: line.split.held, sourceEntry, sourceSlug: sheetSlug, version: sheet.version, periodGroup,
+        segment: lineSegment, excerptFallback: line.excerpt, pageRef, document: docText,
+        scope: { roomRef, planRef: ratePlanRef, rateId: finalRecordId, day: dayApplicability, mealBasis,
+          restricted: Boolean(bookingWindowGroup || minStay || daysOfWeek || dayApplicability !== 'ALL_DAYS'
+            || effectiveState === 'BLOCKED' || marketScope !== sourceEntry.payload.market_scope || occupancy) },
+      });
       if (dayApplicability !== 'ALL_DAYS' && !daysOfWeek) sheetUnspecifiedDayIds.push(finalRecordId);
       if (holidayRule === 'EXCLUDES_HOLIDAYS') sheetExcludesHolidayIds.push(finalRecordId);
 
@@ -1654,6 +2213,21 @@ function buildHotelRecords(db, property, options = {}) {
       }
     }
 
+    for (const { planHint, recordId, payload } of charges.slice(firstCharge)) {
+      if (noStackHoliday && planHint) {
+        payload.conditions = cleanText(appendConditionNote(payload.conditions, 'Phụ thu lễ Tết đã bao gồm các phụ thu khác.'), 2000);
+      }
+      if (payload.rate_plan_ref || !planHint || planHint === 'HOLIDAY_BUFFET') continue;
+      const plans = plansByMeal.get(planHint);
+      if (plans?.size === 1) payload.rate_plan_ref = [...plans][0];
+      else if (payload.effective_state !== 'BLOCKED') {
+        payload.effective_state = 'BLOCKED';
+        payload.blocked_reason = `Chưa xác định duy nhất gói ${planHint} của khoản này trong bảng giá.`;
+        reviewDrafts.push({ kind: 'SCOPE', severity: 'WARNING', related_records: [recordId],
+          subject: 'Phụ thu chưa khớp gói', description_vi: payload.blocked_reason,
+          source_values: payload.source_excerpt, source_ref: sourceEntry.recordId, page_ref: payload.page_ref });
+      }
+    }
     reviewDrafts.push(...sheetNotes.reviews(sourceEntry.recordId));
 
     // DIMO still sees what the source itself did not prove and that a person confirmed it.
@@ -1686,12 +2260,14 @@ function buildHotelRecords(db, property, options = {}) {
     }
 
     if (sheetUnspecifiedDayCount > 0 && !excluded) {
+      const weekend = weekendClause(docText);
+      const weekendNote = weekend ? ` Nguồn${weekend.page ? ` trang ${weekend.page}` : ''} ghi: "${cleanText(weekend.text, 200)}". Hỏi khách sạn "Trong tuần" có phải là các đêm còn lại không rồi xác nhận trên bảng giá.` : '';
       reviewDrafts.push({
         kind: 'AMBIGUITY',
         severity: 'WARNING',
         related_records: [sourceEntry.recordId, ...sheetUnspecifiedDayIds],
         subject: 'Ngày trong tuần / cuối tuần chưa nêu thứ cụ thể',
-        description_vi: `Tài liệu có ${sheetUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn. Khi days_of_week trống, DIMO áp dụng giá đó cho mọi đêm, kể cả cuối tuần.`,
+        description_vi: `Tài liệu có ${sheetUnspecifiedDayCount} dòng giá phân theo đầu tuần/trong tuần/cuối tuần nhưng không ghi rõ thứ áp dụng; giữ trạng thái chờ duyệt (CANDIDATE) với days_of_week trống và nguyên văn nguồn trong conditions để sale tự chọn. Khi days_of_week trống, DIMO áp dụng giá đó cho mọi đêm, kể cả cuối tuần.${weekendNote}`,
         source_values: cleanText([...sheetUnspecifiedDayLabels].join(', '), 500),
         source_ref: sourceEntry.recordId,
         page_ref: 'p1',
@@ -1968,8 +2544,10 @@ function buildHotelRecords(db, property, options = {}) {
   if (options.includeSupplierUpdates !== false) {
     const updates = loadSupplierUpdatesForProperty(db, property);
     for (const su of updates) {
-      const suPolicies = parse(su.policies, {});
-      if (!suPolicies || !Object.keys(suPolicies).length) continue;
+      const rawPolicies = parse(su.policies, {});
+      const normalized = normalizeRateConditions(rawPolicies);
+      const suPolicies = normalized.conditions;
+      if (!rawPolicies || !Object.keys(rawPolicies).length) continue;
       const baseText = su.att_doc_text || su.att_ocr_text || su.message_body || su.excerpt || su.summary || su.title || property.name;
       const sha = su.att_sha256 && /^[0-9a-f]{64}$/u.test(su.att_sha256)
         ? su.att_sha256
@@ -1987,7 +2565,7 @@ function buildHotelRecords(db, property, options = {}) {
         stayTo: su.effective_through,
         bookingFrom: null,
         bookingTo: null,
-        textForDetection: [su.title, su.summary, baseText, JSON.stringify(suPolicies)].filter(Boolean).join(' '),
+        textForDetection: [su.title, su.summary, baseText, JSON.stringify(rawPolicies)].filter(Boolean).join(' '),
       });
       const periodGroup = (su.effective_from || su.effective_through)
         ? ensurePeriod({
@@ -2000,8 +2578,12 @@ function buildHotelRecords(db, property, options = {}) {
             excerpt: su.excerpt || su.title || property.name,
           })
         : null;
+      const policyNotes = conditionNotesCollector();
+      policyNotes.add(normalized, sourceEntry.recordId);
+      reviewDrafts.push(...policyNotes.reviews(sourceEntry.recordId));
       extractChargesAndPoliciesFromConditions({
         conditions: suPolicies,
+        held: normalized.held,
         sourceEntry,
         sourceSlug: `su${su.id}`,
         version: 1,

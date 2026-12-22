@@ -9,6 +9,17 @@ const dateFmt = new Intl.DateTimeFormat('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh',
 const at = value => value && Number.isFinite(Date.parse(value)) ? dateFmt.format(new Date(value)) : '—';
 const badge = (tone, text) => '<span class="badge ' + tone + '">' + escape(text) + '</span>';
 const fact = (label, value) => '<div><dt>' + escape(label) + '</dt><dd>' + value + '</dd></div>';
+// "verified" / "unverified" in the operator's words.
+const sentAs = verification => verification === 'verified'
+  ? 'Đã xem trong tool, DIMO duyệt ngay'
+  : 'Chưa xem trong tool, DIMO nhập rồi chờ người duyệt trên web';
+// The file's sha256 as an operator reads it: the first 8 characters, what they are for, and the full value folded away for DIMO.
+export function fileCodeMarkup(sha) {
+  if (!/^[0-9a-f]{64}$/u.test(sha ?? '')) return '';
+  return '<p class="subtle">Mã tệp: <strong>' + sha.slice(0, 8) + '</strong>. Mỗi nội dung tệp có một mã riêng, nên mã này cho biết ' +
+    'tệp nhập lên đúng là tệp đã xem thử. Khi DIMO hỏi tệp nào, đọc mã này.</p>' +
+    '<details class="fold"><summary>Mã đầy đủ (gửi DIMO khi cần)</summary><p><code>' + sha + '</code></p></details>';
+}
 
 export const contractV3ResultLabels = {
   WOULD_IMPORT: ['Xem thử: nhập được', 'info'],
@@ -30,14 +41,16 @@ export function contractPushFormMarkup(info) {
     (sheet.verification === 'verified' ? badge('success', 'Đã xác nhận trong tool') : badge('warning', 'Chưa xác nhận trong tool')) +
     '</span></label>').join('');
   const history = (info.history ?? []).map(item => '<li>' + escape(at(item.at)) + ' · ' + escape(item.filename) + ' · ' +
-    badge(...(contractV3ResultLabels[item.result] ?? [item.result ?? '—', 'info'])) + ' · ' + escape(item.verification) + '</li>').join('');
+    badge(...(contractV3ResultLabels[item.result] ?? [item.result ?? '—', 'info'])) + ' · ' + escape(sentAs(item.verification)) +
+    (item.message ? ' · DIMO báo: ' + escape(item.message) : '') + (/^[0-9a-f]{64}$/u.test(item.sha256 ?? '') ? ' · mã tệp ' + item.sha256.slice(0, 8) : '') +
+    '</li>').join('');
   return '<p><strong>' + escape(info.property?.name) + '</strong>' + (info.property?.province_city ? ' · ' + escape(info.property.province_city) : '') + '</p>' +
     link +
     (sheets.length
       ? '<fieldset class="contract-push-sheets"><legend>Bảng giá đưa vào tệp (mỗi tệp nên là một hợp đồng)</legend>' + rows + '</fieldset>'
       : '<p class="notice warning">Khách sạn này chưa có bảng giá nào trong kho.</p>') +
     '<label class="dimo-v3-check"><input type="checkbox" name="reviewed"> <span>Tôi đã xem hợp đồng này trong tool. Chỉ khi đánh dấu và mọi bảng giá ' +
-    'đã xác nhận, tệp mới gửi <code>verified</code> để DIMO duyệt ngay; nếu không, DIMO nhập và để chờ duyệt trên web.</span></label>' +
+    'đã xác nhận, DIMO mới duyệt ngay; nếu không, DIMO nhập và để chờ người duyệt trên web.</span></label>' +
     (history ? '<details class="fold"><summary>Lần đẩy trước (' + (info.history.length) + ')</summary><ul>' + history + '</ul></details>' : '');
 }
 
@@ -57,7 +70,7 @@ export function contractPushResultMarkup(res) {
     fact('Kết quả', badge(tone, label)),
     dimo.message ? fact('DIMO báo', escape(dimo.message)) : '',
     fact('Tệp', escape(res.filename) + ' · ' + Math.round((res.bytes ?? 0) / 1024) + ' KB'),
-    fact('Gửi dạng', res.verification === 'verified' ? badge('success', 'verified') : badge('info', 'unverified') +
+    fact('Gửi dạng', res.verification === 'verified' ? badge('success', sentAs('verified')) : badge('info', sentAs(res.verification)) +
       (res.verification_reason ? ' ' + escape(res.verification_reason) : '')),
     hotels ? fact('Khách sạn DIMO sẽ gắn', hotels) : '',
     dimo.new_rows !== undefined ? fact('Dòng mới', String(dimo.new_rows)) : '',
@@ -74,5 +87,5 @@ export function contractPushResultMarkup(res) {
     (waiting ? '<p><strong>Còn chờ duyệt trên web (' + dimo.left_waiting.length + ')</strong></p><ul>' + waiting + '</ul>' : '') +
     (prices ? '<p><strong>Trạng thái giá trên trang khách sạn</strong></p><ul>' + prices + '</ul>' : '') +
     (issues ? '<p><strong>Vấn đề DIMO nêu</strong></p><ul>' + issues + '</ul>' : '') +
-    '<p class="subtle">sha256: <code>' + escape(res.sha256) + '</code></p>';
+    fileCodeMarkup(res.sha256);
 }

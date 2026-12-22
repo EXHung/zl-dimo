@@ -98,8 +98,9 @@ export async function pushContractV3(db, secretStore, rawInput, { clientFactory,
   } else {
     delete previews[key];
     const history = [...(setting(db, HISTORY, []) ?? []), { property_id: input.property_id, filename: built.exported.filename,
-      sha256: built.sha, verification, result: dimo.result ?? null, batch_id: dimo.batch_id ?? null, approved_rows: dimo.approved_rows ?? null,
-      at: stamp }].slice(-200);
+      sha256: built.sha, verification, result: dimo.result ?? null, message: typeof dimo.message === 'string' ? dimo.message.slice(0, 500) : null,
+      new_rows: dimo.new_rows ?? null, blocked_rows: dimo.blocked_rows ?? null, batch_id: dimo.batch_id ?? null,
+      approved_rows: dimo.approved_rows ?? null, at: stamp }].slice(-200);
     setSetting(db, HISTORY, history);
   }
   setSetting(db, PREVIEWS, previews);

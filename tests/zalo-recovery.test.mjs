@@ -42,6 +42,11 @@ test('a scan paused by an expired Zalo login lets preflight offer the login inst
   assert.equal(zalo.code, 'LOGIN_REQUIRED');
   assert.equal(zalo.canLogin, true);
   assert.doesNotMatch(chrome.detail + zalo.message, /Collector/u);
+  // A scan stopped because its window left Zalo Web is brought back the same way.
+  setSetting(db, 'browser_session', 'WEB_ORIGIN_UNEXPECTED');
+  const offPage = await checkPreflightStep(db, dirs, 'zalo');
+  assert.deepEqual([offPage.code, offPage.canLogin], ['WEB_ORIGIN_UNEXPECTED', true]);
+  assert.match(offPage.message, /Mở đăng nhập Zalo/u);
   // A scan someone switched off on purpose is still reported as not running.
   setSetting(db, 'collector_status', 'stopped');
   setSetting(db, 'browser_session', 'closed');

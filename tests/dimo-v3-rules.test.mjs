@@ -5,14 +5,117 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32 } from 'node:zlib';
 import { openStore } from '../src/database.mjs';
-import { detectHolidayRule, exportHotelV3Csv } from '../src/dimo-v3-export.mjs';
-import { splitConditionNotes, splitPeriodByLabel } from '../src/dimo-v3-rules.mjs';
+import { chargeParts, detectHolidayRule, detectMarketScope, detectSegmentRule, exportHotelV3Csv, fitScope, groupMealTerms, groupQuoteMinimum, mealRequired, missingSourceTerms, roomThresholdIssue, statedMinimumStay } from '../src/dimo-v3-export.mjs';
+import { detectStayOffer, normalizeRateConditions, splitConditionNotes, splitPeriodByLabel } from '../src/dimo-v3-rules.mjs';
 import { validateCsvText } from '../src/dimo-v3-validate.mjs';
 import { importSupplierMail } from '../src/supplier-mail.mjs';
 import { claimMailFiles, readMailFile, saveRateSheet } from '../src/rate-sheets.mjs';
 import { propertyRef } from '../src/properties.mjs';
 import { paths } from '../src/runtime.mjs';
 import { detectPython, runVendorValidator } from './dimo-v3-python.mjs';
+
+test('Phân biệt ngưỡng giá, ngưỡng hủy và hai bản dịch của điều kiện ăn đoàn', () => {
+  const gap = 'FIT (< 9 phòng) GIT (> 9 phòng)';
+  assert.equal(detectSegmentRule('GIT', gap), 'Khách đoàn (GIT) trên 9 phòng');
+  assert.equal(detectSegmentRule('GIT', 'GIT >= 9 phòng'), 'Khách đoàn (GIT) từ 9 phòng trở lên');
+  assert.deepEqual(roomThresholdIssue(gap), { kind: 'ROOM_GAP', rooms: [9] });
+  assert.equal(roomThresholdIssue('Phạt hủy | ' + gap).kind, 'CANCEL_GAP');
+  assert.equal(roomThresholdIssue('FIT < 9 phòng, GIT >= 9 phòng'), null);
+  const rule = 'For groups of 9 rooms or more, a compulsory one-meal arrangement. Đoàn từ 06 phòng bắt buộc ăn 01 bữa.';
+  assert.deepEqual(roomThresholdIssue(rule), { kind: 'MEAL_THRESHOLD', rooms: [6, 9] });
+  assert.equal(roomThresholdIssue(rule.replace('06', '09')), null);
+  assert.equal(roomThresholdIssue(rule.replace('06 phòng', '06 khách')), null);
+  assert.ok(missingSourceTerms('=== Trang 4 ===\n' + rule, rule).some(r => r.pageRef === 'p4' && /6 và 9/u.test(r.name)));
+  assert.equal(mealRequired('All cancellations of meals are charged at 100% of total dinner required'), false);
+  assert.equal(mealRequired('Giường phụ bắt buộc, gồm ăn sáng'), false);
+  assert.equal(mealRequired('Gala không bắt buộc'), false);
+});
+
+test('Tách chứng cứ theo từng trường, giữ nguyên khoản, mốc và nghĩa vụ của khách', () => {
+  const input = {
+    inclusions: 'Trang 2, bảng 1, ô C4: Ăn sáng; Ăn sáng; Hồ bơi\nOCR: 91%',
+    cancellation: 'Trên 7 ngày miễn phí\nDưới 7 ngày phạt 50% tiền phòng',
+    payment: 'Khách cần xác nhận trước 18h; Đặt cọc 30%',
+    surcharge: 'OCR: 98%\nPhụ thu lễ 300.000 VND (tệp không ghi ngày cụ thể)\nGala 500.000 VND/khách/bữa',
+    children: 'Trẻ dưới 6 tuổi miễn phí; Trẻ từ 6 đến dưới 12 tuổi 150.000 VND/trẻ/đêm',
+    other: 'Cột hợp đồng; Chưa nhập: Early bird; Không áp dụng ngày lễ',
+  };
+  const { conditions: c, held, notEntered } = normalizeRateConditions(input);
+  assert.equal(c.inclusions, 'Ăn sáng; Hồ bơi.');
+  assert.equal(c.payment, input.payment);
+  assert.equal(c.cancellation, input.cancellation);
+  assert.equal(c.children, input.children);
+  assert.equal(c.other, 'Không áp dụng ngày lễ.');
+  assert.equal(c.surcharge, 'Gala 500.000 VND/khách/bữa.');
+  assert.deepEqual(held, [{ field: 'surcharge', text: 'Phụ thu lễ 300.000 VND (tệp không ghi ngày cụ thể)' }]);
+  assert.deepEqual(notEntered, ['Early bird']);
+  assert.match(input.inclusions, /OCR/u);
+  const offer = detectStayOffer({ conditions: 'Đặt từ 2 đêm. Phụ thu thêm ngày lễ. Không đổi ngày.' });
+  assert.equal(offer.name, 'Đặt từ 2 đêm');
+  assert.match(offer.packageConditions, /Không đổi ngày/u);
+});
+
+test('Số đêm tối thiểu chỉ áp toàn bảng nếu không kèm điều kiện', () => {
+  assert.equal(statedMinimumStay('Giá phòng NET; lưu trú tối thiểu 03 đêm; hạn đặt trước ngày 15/01.'),3);
+  assert.equal(statedMinimumStay('Lưu trú tối thiểu 2 đêm dịp lễ'),null);
+  assert.equal(statedMinimumStay('Cuối tuần lưu trú tối thiểu 3 đêm'),null);
+  assert.equal(statedMinimumStay('Lưu trú tối thiểu 2 đêm; lễ tối thiểu 3 đêm'),null);
+  assert.equal(groupMealTerms('Đoàn từ 10 phòng bắt buộc đặt ăn tối hàng ngày theo set menu').minimum,10);
+});
+
+test('Cảnh báo điều kiện chỉ có trong bản gốc, không chép nguyên trang hay suy trang 1', () => {
+  const source = 'Nhận phòng sớm\n=== Trang 5 ===\nTrả phòng trễ 40%. Bữa ăn bắt buộc. Nội dung riêng.';
+  assert.deepEqual(missingSourceTerms(source,'Bữa ăn bắt buộc.'), [
+    {name:'Nhận phòng sớm',pageRef:null}, {name:'Trả phòng muộn',pageRef:'p5'},
+  ]);
+  assert.deepEqual(missingSourceTerms('Gala không bắt buộc.',''),[]);
+});
+
+test('Kỳ tháng đủ hai đầu, mùa bù, nhiều khoảng trong năm và tên lễ ngắn', () => {
+  const split = (label, extra) => splitPeriodByLabel({ label, start:'2028-01-01', end:'2028-12-31', ...extra });
+  for (const label of ['Tháng 2 đến Tháng 4', 'Tháng 2-4/2028', 'Tháng 2 tới 4']) {
+    assert.deepEqual(split(label).segments, [{start:'2028-02-01', end:'2028-04-30'}]);
+  }
+  assert.deepEqual(split('Thấp điểm (ngoài 01/03–30/09/2028)').segments, [
+    {start:'2028-01-01', end:'2028-02-29'}, {start:'2028-10-01', end:'2028-12-31'}]);
+  assert.deepEqual(split('Cao điểm 01/11 - 31/12 & 01/01 - 28/02').segments, [
+    {start:'2028-01-01', end:'2028-02-28'}, {start:'2028-11-01', end:'2028-12-31'}]);
+  assert.equal(split('Lễ 30/4 - 01/5/2028', {holiday:true,start:'2028-04-29',end:'2028-05-04'}).kind, 'none');
+});
+
+test('Không đánh đồng giá riêng, phụ thu cho khách quốc tế và điều khoản loại trừ', () => {
+  assert.equal(detectMarketScope('Chỉ áp dụng riêng cho thị trường khách Ấn Độ (inbound)').market_scope, 'FOREIGN_MARKET');
+  assert.equal(detectMarketScope('Nội địa. Khách Ấn Độ phụ thu thêm 20%').market_scope, 'DOMESTIC_VN');
+  assert.equal(detectMarketScope('Không áp dụng khách Ấn Độ').market_scope, 'UNSPECIFIED');
+});
+
+test('Chỉ thu hẹp FIT khi có ngưỡng báo giá đoàn, không suy từ quy định hủy', () => {
+  const n = groupQuoteMinimum('Giá đoàn từ 09 phòng trở lên căn cứ báo giá hoặc phụ lục');
+  assert.equal(n,9);
+  assert.equal(groupQuoteMinimum('Hủy đoàn từ 09 phòng phạt một đêm'),null);
+  assert.equal(fitScope('Giá khách lẻ FIT (1–9 phòng).',n),'Giá khách lẻ FIT (dưới 9 phòng).');
+  assert.equal(fitScope('FIT 1–5 phòng',n),'FIT 1–5 phòng');
+  const rule=groupMealTerms('Giá khách đoàn được tính tối thiểu là 9 phòng. Bắt buộc đặt bữa tối hàng ngày theo 1 set menu cho cả đoàn và thanh toán 100% cùng đặt phòng. Khách lẻ ít hơn 9 phòng');
+  assert.equal(rule.fitBelow,true);
+  assert.match(rule.note,/100%/u);
+});
+
+test('Tách các bữa bắt buộc, tùy chọn, mức trẻ em và phần trăm trả muộn theo ngữ cảnh', () => {
+  const parts=chargeParts('Gala 10/01 980.000 (tùy chọn), Gala 20/01 1.480.000 (bắt buộc). Full-Board 545.000 / trẻ 6–<12t 290.000. Trả phòng muộn 40%, sau 19 giờ 100%.','LATE_CHECKOUT');
+  assert.deepEqual(parts.map(p=>p.money.amount??p.money.percent),['980000','1480000','545000','290000','40','100']);
+  assert.ok(parts.slice(0,4).every(p=>p.type==='MEAL_SUPPLEMENT'));
+  assert.ok(parts.slice(4).every(p=>p.type==='LATE_CHECKOUT'));
+  assert.doesNotMatch(parts[0].excerpt,/bắt buộc/u);
+  assert.match(parts[1].excerpt,/bắt buộc/u);
+  assert.equal(chargeParts('Trẻ gói Halfboard 330.000/trẻ/đêm','CHILD_CHARGE')[0].type,'CHILD_CHARGE');
+  const beds=chargeParts('Người thứ 3 có hai lựa chọn 310.000/khách/đêm (không giường phụ) hoặc 430.000/khách/đêm (có giường phụ)','EXTRA_BED');
+  assert.deepEqual(beds.map(p=>p.type),['EXTRA_PERSON','EXTRA_BED']);
+  const gala=chargeParts('Gala bắt buộc người lớn 980.000 / trẻ 6–<12t 490.000','MEAL_SUPPLEMENT');
+  assert.doesNotMatch(gala[0].ageText,/6–<12/u);
+  assert.match(gala[1].ageText,/6–<12/u);
+  const night=chargeParts('Cuối tuần 110.000/phòng/đêm và bữa ăn bắt buộc 240.000/khách/bữa','HOLIDAY_ADDITIVE');
+  assert.doesNotMatch(night[1].amountContext,/phòng/u);
+});
 
 // Stored (uncompressed) zip with a minimal Word document: one paragraph per line, then a table.
 function wordFile(paragraphs, rows) {

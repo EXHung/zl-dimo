@@ -98,6 +98,9 @@ export function createDimoClient({
         if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
           if (typeof detail.error === 'string' && detail.error) code = detail.error;
           if (typeof detail.message === 'string' && detail.message) dimoMessage = detail.message;
+        } else if (typeof detail === 'string' && detail.trim()) {
+          // Older DIMO decision errors gave a plain sentence as "detail" (409 "Document version đã được gắn với entity").
+          dimoMessage = detail.trim().slice(0, 500);
         } else if (response.status === 422 && Array.isArray(detail)) {
           code = 'INVALID_REQUEST';
           dimoMessage = 'Dữ liệu gửi lên DIMO chưa đúng định dạng kỹ thuật.';
@@ -182,7 +185,7 @@ export function createDimoClient({
     uploadRoomPhoto: (hotelId, fields, options) => {
       const form = new FormData();
       form.append('file', new Blob([fields.bytes], { type: fields.mime }), fields.filename);
-      for (const key of ['room_name', 'ref', 'source_sha256', 'source_url', 'note']) {
+      for (const key of ['room_name', 'ref', 'source_sha256', 'source_url', 'note', 'verification']) {
         if (fields[key] !== undefined && fields[key] !== null && fields[key] !== '') form.append(key, String(fields[key]));
       }
       return request('POST', '/hotels/' + encodeURIComponent(hotelId) + '/room-photos', { ...options, form, photo: true });

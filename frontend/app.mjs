@@ -347,6 +347,8 @@ const notices = {
   SECRET_STORAGE_UNSUPPORTED: 'Hệ điều hành này chưa hỗ trợ lưu khóa bảo mật tự động.',
   CONTRACT_FILE_NOT_AVAILABLE: 'Không tìm thấy tệp gốc trong kho để gắn hợp đồng.',
   CONTRACTS_NOT_AVAILABLE: 'Kho dữ liệu chưa nâng cấp bảng hợp đồng.',
+  MAPS_URL_NOT_PLACE: 'Link này không trỏ thẳng tới một địa điểm. Trên Google Maps, mở đúng khách sạn rồi chép link trên thanh địa chỉ (dạng https://www.google.com/maps/place/...).',
+  MAPS_SHORT_LINK_UNRESOLVED: 'Không mở được link rút gọn này. Hãy mở link trên Google Maps rồi chép link đầy đủ trên thanh địa chỉ (dạng https://www.google.com/maps/place/...).',
   CONTRACT_V3_PREVIEW_REQUIRED: 'Hãy bấm Xem thử trên DIMO trước; lần xem thử quá 1 giờ thì cần xem thử lại.',
   CONTRACT_V3_FILE_CHANGED: 'Dữ liệu hoặc lựa chọn đã đổi sau lần xem thử. Hãy xem thử lại trước khi xác nhận.',
   CONTRACT_V3_PREVIEW_NOT_IMPORTABLE: 'Lần xem thử không cho kết quả nhập được nên chưa thể xác nhận.',
@@ -473,6 +475,22 @@ async function runDimoPush(dryRun) {
   }
 }
 
+// DIMO's refusal of a decision: DIMO's own words when it gave any, else what the HTTP status means. The code and status
+// are kept in the tool's log (logs/dimo-decisions.log), not on screen.
+function decisionError(reply, status) {
+  const code = reply?.error ?? reply?.error_code ?? 'DASHBOARD_ERROR';
+  const err = new Error(code);
+  err.status = status;
+  if (reply?.detail) err.detail = reply.detail;
+  if (reply?.message && !looksLikeCode(reply.message)) err.dimoMessage = reply.message;
+  else if (!notices[String(code).toUpperCase()]) {
+    err.dimoMessage = 'DIMO chưa nhận quyết định này nên chưa có gì thay đổi. ' + (Number(status) >= 500
+      ? 'Máy chủ DIMO báo lỗi khi xử lý; chi tiết đã ghi vào nhật ký của tool để báo DIMO.'
+      : httpErrorText(status));
+  }
+  return err;
+}
+
 async function decideOnePending(pendingId, action, rowversion, dimoHotelId = null) {
   const response = await fetch('/api/dimo/decide', {
     method: 'POST',
@@ -501,11 +519,7 @@ async function decideOnePending(pendingId, action, rowversion, dimoHotelId = nul
     if (state.view === 'dimo-pending') renderPendingView();
     return;
   }
-  if (!response.ok) {
-    const err = new Error(reply.error ?? 'DASHBOARD_ERROR');
-    if (reply.message) err.dimoMessage = reply.message;
-    throw err;
-  }
+  if (!response.ok) throw decisionError(reply, response.status);
   dimoState.selectedPending.delete(pendingId);
   const nextItems = Array.isArray(reply.pending) ? reply.pending : (dimoState.pending?.items ?? []).filter(i => i.pending_id !== pendingId);
   dimoState.pending = { ...(dimoState.pending ?? {}), items: nextItems, offline: false };
@@ -2124,12 +2138,15 @@ dialog.addEventListener('close', async () => {
         body: JSON.stringify({ decisions: action.decisions, confirmed: true }) })).json();
       const staleCount = (reply.items ?? []).filter(item => item.error?.error === 'STALE').length;
       const okCount = (reply.items ?? []).filter(item => Array.isArray(item.results)).length;
+      const refused = (reply.items ?? []).filter(item => item.error && item.error.error !== 'STALE');
       dimoState.selectedPending.clear();
       dimoState.pending = { ...(dimoState.pending ?? {}), items: reply.pending ?? [], offline: false };
       updatePendingBadge(dimoState.pending.items.length);
       if (state.view === 'dimo-pending') renderPendingView();
-      announce('Đã xử lý ' + okCount + ' mục' + (staleCount ? ' · ' + staleCount + ' mục vừa thay đổi trên DIMO cần xem lại.' : '.'),
-        staleCount ? 'warning' : 'success');
+      const refusedText = refused.length ? ' · DIMO chưa nhận ' + refused.length + ' mục: ' + [...new Set(refused.map(item =>
+        item.error.message && !looksLikeCode(item.error.message) ? item.error.message : 'mã ' + (item.error.error ?? 'không rõ')))].slice(0, 3).join('; ') : '';
+      announce('Đã xử lý ' + okCount + ' mục' + (staleCount ? ' · ' + staleCount + ' mục vừa thay đổi trên DIMO cần xem lại' : '') + refusedText + '.',
+        refused.length ? 'error' : staleCount ? 'warning' : 'success');
       return;
     }
     await request('/api/action', { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify(action) });

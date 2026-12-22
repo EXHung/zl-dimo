@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultWebSelectors, launchProfile, readVisible, WebCollector, webSelectors } from '../src/web.mjs';
+import { defaultWebSelectors, launchProfile, offZaloFault, readVisible, WebCollector, webSelectors } from '../src/web.mjs';
 import { recognizeImage } from '../src/ocr.mjs';
 import { evidencedPrices } from '../src/price-evidence.mjs';
 import { paths } from '../src/runtime.mjs';
@@ -345,5 +345,59 @@ test('Zalo files, captioned photos, link previews and lazy photos are read with 
   } finally {
     await context?.close();
     rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  }
+});
+
+test('a page that left Zalo Web is told apart: Chrome network error page, Zalo sign-in, or a foreign site', () => {
+  assert.equal(offZaloFault(new URL('chrome-error://chromewebdata/')), 'OFFLINE');
+  assert.equal(offZaloFault(new URL('https://id.zalo.me/account?continue=x')), 'LOGIN_REQUIRED');
+  assert.equal(offZaloFault(new URL('https://example.test/somewhere')), 'WEB_ORIGIN_UNEXPECTED');
+  assert.equal(offZaloFault(new URL('http://id.zalo.me/')), 'WEB_ORIGIN_UNEXPECTED');
+});
+
+test('when the network drops, Zalo Web turns into Chrome\'s error page and the session check says OFFLINE, not a foreign page', {
+  skip: process.env.DIMO_TEST_BROWSER !== '1' && 'Run with DIMO_TEST_BROWSER=1 and desktop Chrome installed',
+  timeout: 60000,
+}, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dimo-web-offline-'));
+  const dirs = paths('mock', root);
+  const config = webSelectors.parse({
+    ready: '#ready', restricted: '#restricted', login: '#login', disconnected: '#offline',
+    account: '#account', accountIdAttribute: 'data-id', groupRow: '.group',
+    groupIdAttribute: 'data-id', groupName: 'span', messagePanel: '#panel', panelGroupIdAttribute: 'data-id',
+    messageRow: 'article', messageIdAttribute: 'data-message-id', time: 'time', timeAttribute: 'datetime', text: 'p',
+  });
+  let network = true;
+  const context = await launchProfile(dirs, true);
+  const adapter = new WebCollector(dirs, config, 'synthetic-123');
+  try {
+    await context.route('**/*', route => {
+      if (!network) return route.abort('internetdisconnected');
+      const url = route.request().url();
+      if (url === 'https://chat.zalo.me/') {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8',
+          body: '<main id="ready"><div id="account" data-id="synthetic-123">Zalo Web mẫu</div></main>' });
+      }
+      if (url === 'https://example.test/') return route.fulfill({ contentType: 'text/html', body: '<p>Trang khác</p>' });
+      return route.abort();
+    });
+    adapter.context = context;
+    adapter.page = context.pages()[0] ?? await context.newPage();
+    await adapter.page.goto('https://chat.zalo.me/');
+    await adapter.ensureSession();
+
+    network = false;
+    await adapter.page.evaluate(() => location.reload()).catch(() => {});
+    for (let i = 0; i < 50 && !adapter.page.url().startsWith('chrome-error:'); i++) await adapter.page.waitForTimeout(100);
+    assert.equal(adapter.page.url(), 'chrome-error://chromewebdata/');
+    await assert.rejects(adapter.ensureSession(), { message: 'OFFLINE' });
+
+    network = true;
+    await adapter.page.goto('https://example.test/');
+    await assert.rejects(adapter.ensureSession(), { message: 'WEB_ORIGIN_UNEXPECTED' });
+  } finally {
+    await adapter.close().catch(() => {});
+    await context.close().catch(() => {});
+    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
   }
 });

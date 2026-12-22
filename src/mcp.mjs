@@ -98,7 +98,7 @@ function definitions(db, dirs) {
       }),
     complete_mail_file: call('Close one leased email file: rate_sheet after save_rate_sheet succeeded, or promotion, policy_only, irrelevant or needs_review with a short Vietnamese reason.',
       completeMailFileInput, args => completeMailFile(db, args, { engine: engine() }), write),
-    save_rate_sheet: call('Save one TA, contract or net room-rate table read from a partner file or typed in the text of a Zalo message (source with messageId only), one row per price with its verbatim excerpt. The backend checks every row against the file or message and keeps unclear, unproven or contradicting rows in review, out of DIMO sync. Never save a promotion here.',
+    save_rate_sheet: call('Save one TA, contract or net room-rate table from a partner file or Zalo text (messageId only). One row per price with verbatim excerpt. Keep shared conditions on the sheet and only exceptions on each line. Use one self-contained fee or cancellation rule per line of text, with scope and unit. No OCR or review notes in Sale fields. Check condition_review (line null = whole sheet) for separated notes and unresolved fees. Unproven or conflicting rates need review. Never save a promotion here.',
       rateSheetInput, args => saveRateSheet(db, args, { vision: canSeeImages(engine()), engine: engine() }), write),
     get_rate_sheets: call('Read saved rate sheets of one hotel profile (rows, sources, review issues) to avoid duplicates and compare with a new file.',
       z.strictObject({ propertyId: idSchema, limit: z.number().int().min(1).max(10).default(5) }),

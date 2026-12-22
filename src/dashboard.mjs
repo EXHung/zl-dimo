@@ -30,7 +30,7 @@ import { getProperty, hasTable, listProperties, mergeProperties, propertyMergeSc
 import { listRateSheets, rateSheetMessage, verifyRateSheet } from './rate-sheets.mjs';
 import { answerHotelHold } from './hotel-names.mjs';
 import { hasNoRoomLines } from '../frontend/rate-line-kind.mjs';
-import { confirmPropertyLocation } from './property-maps.mjs';
+import { confirmPropertyLocation, expandMapsShortLink } from './property-maps.mjs';
 import { confirmPropertyContract, listPropertyContracts, listStoredContractCandidates, pendingReplyWithFiles, rejectPropertyContract, withPendingFiles } from './property-contracts.mjs';
 import { createDimoClient, DimoApiError, MAX_CONTRACT_BYTES } from './dimo-client.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
@@ -313,7 +313,8 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
   gmailScanRunner = undefined, workBrowser: injectedWorkBrowser = null, sessionFile = null, installer = null,
   visionSession = null, analysisRunner = null, readQuota = null, onShutdown = null, weatherFetch = null,
   sharedChrome = null, zaloScanOptions = {}, dimoSecretStore = null, dimoClientFactory = createDimoClient,
-  driveFactory = null, sharePointFactory = null, driveLogin = null, driveSecretStore = null, imageWorkerFactory = null, roomClassifierFactory = null } = {}) {
+  driveFactory = null, sharePointFactory = null, driveLogin = null, driveSecretStore = null, imageWorkerFactory = null, roomClassifierFactory = null,
+  mapsFetch = null } = {}) {
   const build = codeStamp();
   // Opening a real terminal is reserved for the live store unless a test supplies its own launcher.
   const installTool = installer ?? (dirs.mode === 'live' ? openInstaller : null);
@@ -563,7 +564,10 @@ export async function startDashboard(dirs, { port = 0, listCodexModels = scanCod
       }
       if (request.method === 'POST' && url.pathname === '/api/properties/maps') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');
-        return send(200, JSON.stringify(confirmPropertyLocation(db, await body(request, 16384))));
+        const input = await body(request, 16384);
+        // A short link from the Maps app is opened here so the stored link names the place itself.
+        if (typeof input?.google_maps_url === 'string') input.google_maps_url = await expandMapsShortLink(input.google_maps_url.trim(), mapsFetch ? { fetchImpl: mapsFetch } : {});
+        return send(200, JSON.stringify(confirmPropertyLocation(db, input)));
       }
       if (request.method === 'POST' && url.pathname === '/api/properties/album') {
         if (request.headers.origin !== origin) return fail(403, 'FORBIDDEN');

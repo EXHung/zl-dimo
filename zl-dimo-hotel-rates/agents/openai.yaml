@@ -1,0 +1,4 @@
+interface:
+  display_name: "ZL-DIMO · Giá khách sạn"
+  short_description: "Đọc hợp đồng, soát phụ thu và tách phần có thể nhập."
+  default_prompt: "Dùng $zl-dimo-hotel-rates để kiểm tra hợp đồng, lưu kinh nghiệm và chuẩn bị nháp V3 theo phạm vi ảnh hưởng."

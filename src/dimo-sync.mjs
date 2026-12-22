@@ -1,16 +1,21 @@
 import { randomUUID } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { z } from 'zod';
-import { setSetting, setting, transaction } from './database.mjs';
+import { attachmentText, setSetting, setting, transaction } from './database.mjs';
 import { createDimoClient, DEFAULT_DIMO_BASE_URL, DimoApiError, MAX_CONTRACT_BYTES, normalizeDimoBaseUrl } from './dimo-client.mjs';
 import { parseDimoApiKey } from './dimo-secret.mjs';
 import { backfillProperties, hasColumn, hasTable, propertyRef } from './properties.mjs';
-import { contractRef, validateContractFile } from './property-contracts.mjs';
+import { contractFilename, contractRef, validateContractFile } from './property-contracts.mjs';
 import { fetchAllHotels, listHotelsNeedingNewPrices } from './dimo-price-labels.mjs';
 import { mapsForSync, placeUrlIssue } from './property-maps.mjs';
-import { rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
+import { ambiguousRateAmount, ambiguousRateVariants, ratePageLookup, rateSheetExternalId, rateSheetRef } from './rate-sheets.mjs';
+import { normalizeRateConditions } from './dimo-v3-rules.mjs';
+import { invalidMealPlanLabel, normalizeRateOccupancy } from './rate-occupancy.mjs';
+import { chargeScopeIssues, childBoundary, disputedRoomUnit, marketLimits, mealBookingVariant, stayExclusions } from './rate-scope.mjs';
 import { hasNoRoomLines, rateLineKind } from '../frontend/rate-line-kind.mjs';
 import { dateText, moneyText } from '../frontend/friendly-text.mjs';
-import { json, now, parse } from './runtime.mjs';
+import { json, now, parse, privateDirectory } from './runtime.mjs';
 import { ALBUM_URL_MAX, albumUrlIssue, parseAlbumUrl } from '../frontend/album-url.mjs';
 import { chosenDimoHotel, dimoHotelHolds, dimoHotelListing, holdSimilarHotels, rememberDimoNames } from './hotel-names.mjs';
 
@@ -279,14 +284,32 @@ function surchargeSentence(line, sheet) {
     (line.days ? ' · ' + line.days : '') + dates;
 }
 
-// Adds surcharge sentences to a room row's conditions, each field kept within DIMO's 2000 characters.
+// Never cut off a price, date or exception. Oversized fields fail the existing
+// schema validation and stay local, with a warning for the operator.
 function withSurcharges(conditions, surchargeText) {
   const out = { ...conditions };
   for (const [field, sentences] of Object.entries(surchargeText)) {
-    const text = [out[field], ...sentences].filter(Boolean).join('; ');
-    out[field] = text.length > 2000 ? text.slice(0, 1999) + '…' : text;
+    out[field] = [...new Set([out[field], ...sentences].filter(Boolean))].join('; ');
   }
   return out;
+}
+
+const RATE_SHEET_VERSION_BUMP = 'dimo_rate_sheet_version_bump';
+
+// Sends these operator-approved sheets to DIMO once more as version + 1, so DIMO reviews them again. Only a sheet a
+// person confirmed can be bumped; the caller then pushes it with pushToDimo({ rateSheetIds }).
+export function bumpRateSheetVersions(db, ids) {
+  const bumps = { ...setting(db, RATE_SHEET_VERSION_BUMP, {}) };
+  const done = [];
+  for (const id of ids) {
+    const row = db.prepare('SELECT id,verification,reviewed_by FROM rate_sheets WHERE id=?').get(id);
+    if (!row) throw new Error('RATE_SHEET_NOT_FOUND');
+    if (row.verification !== 'verified' || row.reviewed_by !== 'operator') throw new Error('RATE_SHEET_NOT_CONFIRMED');
+    bumps[id] = (bumps[id] ?? 0) + 1;
+    done.push(id);
+  }
+  setSetting(db, RATE_SHEET_VERSION_BUMP, bumps);
+  return done;
 }
 
 export function collectPushData(db, dirs) {
@@ -336,7 +359,8 @@ export function collectPushData(db, dirs) {
   const contracts = [];
   const contractFiles = new Map();
   if (hasTable(db, 'property_contracts')) {
-    const rows = db.prepare("SELECT * FROM property_contracts WHERE status='confirmed' ORDER BY id").all();
+    const rows = db.prepare("SELECT * FROM property_contracts WHERE status='confirmed' ORDER BY id").all()
+      .map(row => ({ ...row, filename: contractFilename(row.filename, row.media_type) }));
     for (const row of rows) {
       const propInfo = propById.get(row.property_id);
       if (!propInfo) continue;
@@ -374,15 +398,27 @@ export function collectPushData(db, dirs) {
   const rateSheets = [];
   const rateSheetFiles = new Map();
   if (hasTable(db, 'rate_sheets')) {
-    const rows = db.prepare('SELECT * FROM rate_sheets ORDER BY id').all();
+    // A sheet DIMO keeps "chờ duyệt" from before 15/12/2026 goes again under the same external_id with a higher version
+    // (DIMO, 17/12/2026). The local version, which the operator's review is tied to, is left as it is.
+    const bumps = setting(db, RATE_SHEET_VERSION_BUMP, {});
+    const rows = db.prepare('SELECT * FROM rate_sheets ORDER BY id').all()
+      .map(row => bumps[row.id] ? { ...row, version: row.version + bumps[row.id] } : row);
     const lineStmt = db.prepare('SELECT * FROM rate_sheet_lines WHERE sheet_id=? ORDER BY position');
-    const sourceStmt = db.prepare(`SELECT s.source_kind,g.name AS group_name,msg.source_key,msg.sent_at,msg.collected_at,
+    const sourceStmt = db.prepare(`SELECT s.source_kind,s.mail_file_id,s.attachment_id,g.name AS group_name,msg.source_key,msg.sent_at,msg.collected_at,
       m.subject,m.received_at,m.message_key FROM rate_sheet_sources s LEFT JOIN groups g ON g.id=s.group_id
       LEFT JOIN messages msg ON msg.id=s.message_id LEFT JOIN supplier_mail_files f ON f.id=s.mail_file_id
       LEFT JOIN supplier_mail m ON m.id=f.mail_id WHERE s.sheet_id=? ORDER BY s.saved_at LIMIT 20`);
     for (const row of rows) {
       const ref = rateSheetRef(row);
-      const rawLines = lineStmt.all(row.id);
+      const rawLines = lineStmt.all(row.id).map(line => {
+        const { occupancy, meal_plan, conflict } = normalizeRateOccupancy(line);
+        return { ...line, occupancy, meal_plan, occupancyConflict: conflict };
+      });
+      if (row.rate_type === 'PUBLIC') {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PUBLIC_REFERENCE',
+          message: 'Bảng giá công bố của ' + row.property + ' chỉ lưu tại máy để đối chiếu giá hợp đồng.' });
+        continue;
+      }
       if (hasNoRoomLines(row, rawLines)) {
         localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PACKAGE_NOT_ROOM',
           message: 'Tệp ' + row.property + ' (' + row.file_name + ') chỉ có gói combo / phụ thu, không có giá hạng phòng nên không gửi vào bảng giá phòng DIMO.' });
@@ -396,7 +432,9 @@ export function collectPushData(db, dirs) {
       const propInfo = row.property_id ? propById.get(row.property_id) : null;
       if (!propInfo) continue;
       // The API needs the original file of every rate sheet; prices typed in a Zalo message have none.
-      if (!sourceStmt.all(row.id).some(src => src.source_kind !== 'message')) {
+      const sources = sourceStmt.all(row.id);
+      const fileSource = sources.find(src => src.source_kind !== 'message');
+      if (!fileSource) {
         localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_FROM_MESSAGE',
           message: 'Bảng giá ' + row.property + ' lấy từ chữ trong tin nhắn Zalo, không có tệp gốc: gửi DIMO qua CSV v3.' });
         continue;
@@ -408,7 +446,7 @@ export function collectPushData(db, dirs) {
       }
       const phone = propInfo.row.phone;
       // Combos are not room prices and DIMO has no place for them: left out, with a warning naming them.
-      // Surcharges and add-ons are contract data: written as text into the conditions of the room rows.
+      // Shared surcharges belong to the sheet. Scoped exceptions need V3.
       const kinds = new Map(rawLines.map(line => [line, rateLineKind(line)]));
       const comboLines = rawLines.filter(line => kinds.get(line).kind === 'combo');
       if (comboLines.length) {
@@ -417,24 +455,84 @@ export function collectPushData(db, dirs) {
             ' dòng là gói combo nên không gửi vào bảng giá phòng DIMO (' +
             comboLines.slice(0, 3).map(line => line.room).join(', ') + (comboLines.length > 3 ? ', …' : '') + ').' });
       }
+      const rooms = rawLines.filter(line => kinds.get(line).kind === 'room');
+      const extras = rawLines.filter(line => kinds.get(line).kind === 'surcharge');
+      if (rawLines.some(line => line.occupancyConflict)) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_OCCUPANCY_CONFLICT',
+          message: 'Bảng giá ' + row.property + ' có cấu hình phòng mâu thuẫn với nhãn trong gói ăn. Cần kiểm tra lại tiêu đề cột.' });
+        continue;
+      }
+      if ([...rooms, ...extras].some(line => invalidMealPlanLabel(line.meal_plan))) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PLAN_SCOPE',
+          message: 'Bảng giá ' + row.property + ' có nhãn nhóm, mùa hoặc loại ngày trong gói ăn. Cần đối chiếu cột giá.' });
+        continue;
+      }
+      if (row.file_mime === 'application/pdf' || /\.pdf$/iu.test(row.file_name)) {
+        const text = fileSource.attachment_id ? attachmentText(db, fileSource.attachment_id) :
+          hasTable(db, 'mail_file_analysis') ? db.prepare('SELECT text FROM mail_file_analysis WHERE mail_file_id=?').get(fileSource.mail_file_id)?.text : '';
+        const locate = ratePageLookup(text);
+        if ([...rooms, ...extras].some(line => locate(line).conflict)) {
+          localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_PAGE_MISMATCH',
+            message: 'Bảng giá ' + row.property + ' có trích dẫn nằm ở trang khác với trang đã ghi.' });
+          continue;
+        }
+      }
+      if ([...rooms, ...extras].some(line => ambiguousRateAmount(line.excerpt, line.price))) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_AMBIGUOUS_AMOUNT',
+          message: 'Bảng giá ' + row.property + ' có số tiền cần kiểm tra lại dấu phân cách hoặc hệ số.' });
+        continue;
+      }
+      if (ambiguousRateVariants(rooms).size) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_AMBIGUOUS_VARIANT',
+          message: 'Bảng giá ' + row.property + ' có nhiều giá cùng phạm vi. Cần phân biệt trước khi gửi.' });
+        continue;
+      }
+      const common = normalizeRateConditions(parse(row.conditions ?? '{}'));
+      const roomTerms = rooms.map(line => normalizeRateConditions(parse(line.conditions ?? '{}')));
+      const restrictions = [row.title, ...rooms.map(l=>l.season), ...[common,...roomTerms].flatMap(x=>[x.conditions.other,x.conditions.blackout])];
+      const markets = marketLimits(...restrictions);
+      if (markets.exclusive || markets.exception || stayExclusions(...restrictions).length || rooms.some(l=>mealBookingVariant(l.season)) ||
+          [common,...roomTerms].some(x=>childBoundary(x.conditions.children)) ||
+          rooms.some(l=>l.day_type === 'holiday' && (Date.parse(l.stay_end ?? row.stay_end)-Date.parse(l.stay_start ?? row.stay_start)) >= 16*86400000)) {
+        localWarnings.push({ kind:'rate_sheet', ref, code:'RATE_SHEET_SCOPE_REVIEW',
+          message:'Kiểm tra thị trường, lịch đóng phòng và từng kỳ giá lễ trước khi dùng bảng giá ' + row.property + '.' });
+        continue;
+      }
+      // V2 has no separate scope for add-on rows. Do not distribute a seasonal
+      // fee, one with its own booking window, or an unresolved question to all rooms.
+      const scoped = extras.some(line => line.occupancy || line.guests || line.season || line.days || (line.day_type && line.day_type !== 'all')
+        || line.stay_start !== row.stay_start || line.stay_end !== row.stay_end
+        || line.booking_start !== row.booking_start || line.booking_end !== row.booking_end
+        || chargeScopeIssues({ text: [line.room, line.excerpt].join(' | '),
+          type: kinds.get(line).field === 'extra_bed' ? 'EXTRA_BED' : null }).length
+        || Object.values(parse(line.conditions ?? '{}')).some(Boolean));
+      if (scoped || [common, ...roomTerms].some(term => term.toCheck.length || term.notEntered.length
+        || disputedRoomUnit(...term.notes, term.conditions.other))) {
+        localWarnings.push({ kind: 'rate_sheet', ref, code: 'RATE_SHEET_SCOPE_REVIEW',
+          message: 'Bảng giá ' + row.property + ' có phụ thu riêng hoặc điều kiện cần đối chiếu. Kiểm tra từng khoản qua CSV V3.' });
+        continue;
+      }
       const surchargeText = {};
-      for (const line of rawLines.filter(item => kinds.get(item).kind === 'surcharge')) {
+      for (const line of extras) {
         const field = kinds.get(line).field;
         (surchargeText[field] ??= []).push(surchargeSentence(line, row));
       }
-      const lines = rawLines.filter(line => kinds.get(line).kind === 'room').map(line => {
-        const conditions = withSurcharges(parse(line.conditions ?? '{}'), surchargeText);
+      // Keep the original single-room representation. Across several rooms a
+      // shared add-on is recorded once, in the sheet's existing conditions field.
+      const conditions = withSurcharges(common.conditions, rooms.length > 1 ? surchargeText : {});
+      const lines = rooms.map((line, index) => {
+        const own = withSurcharges(roomTerms[index].conditions, rooms.length === 1 ? surchargeText : {});
+        const specific = Object.fromEntries(Object.entries(own).filter(([k, v]) => conditions[k] !== v));
         return cleanObject({
           room: line.room.slice(0, 250), guests: line.guests ?? undefined, occupancy: line.occupancy ?? undefined,
           meal_plan: line.meal_plan ?? undefined, price: line.price, currency: line.currency, unit: line.unit?.trim() || 'phòng/đêm',
           booking_from: line.booking_start ?? undefined, booking_to: line.booking_end ?? undefined,
           stay_from: line.stay_start, stay_to: line.stay_end, season: line.season ?? undefined,
           day_type: line.day_type ?? undefined, days: line.days ?? undefined,
-          ...(Object.keys(conditions).length ? { conditions } : {}),
+          ...(Object.keys(specific).length ? { conditions: specific } : {}),
           source: cleanObject({ excerpt: maskForeignPhones(line.excerpt, phone).slice(0, 500), page: line.page ?? undefined }),
         });
       });
-      const conditions = parse(row.conditions ?? '{}');
       const evidence = parse(row.evidence ?? '[]').map(item => maskForeignPhones(item, phone).slice(0, 500));
       const sheet = cleanObject({
         ref, external_id: rateSheetExternalId(row), version: row.version, hotel_ref: propInfo.ref, rate_type: row.rate_type,
@@ -445,7 +543,7 @@ export function collectPushData(db, dirs) {
         lines,
         file: cleanObject({ ref: contractRef(row.file_sha256), filename: row.file_name.slice(0, 260), sha256: row.file_sha256,
           size_bytes: row.file_bytes, media_type: check.media_type ?? row.file_mime ?? undefined }),
-        sources: sourceStmt.all(row.id).map(src => cleanObject(src.source_kind === 'mail_file'
+        sources: sources.map(src => cleanObject(src.source_kind === 'mail_file'
           ? { channel: 'email', subject: src.subject?.slice(0, 300), message_key: src.message_key?.slice(0, 200),
             at: src.received_at?.slice(0, 40), file_sha256: row.file_sha256 }
           : { channel: 'zalo', group: src.group_name?.slice(0, 200), message_key: src.source_key?.slice(0, 200),
@@ -469,15 +567,30 @@ export function collectPushData(db, dirs) {
     }
   }
 
-  // A hotel DIMO has never answered about is created there; without a rate sheet or contract its page has no price.
+  // A hotel DIMO has never answered about would be created there. It goes only with something to show: an approved rate
+  // sheet or a confirmed contract in this push, or an offer post tied to it. Otherwise it waits locally (user, 17/12/2026:
+  // new hotels with no price kept appearing on DIMO), and goes in a later push once its rate sheet is approved.
   const answered = hasTable(db, 'dimo_item_results')
     ? new Set(db.prepare("SELECT ref FROM dimo_item_results WHERE kind='hotel'").all().map(row => row.ref)) : new Set();
   const priced = new Set([...rateSheets, ...contracts].map(item => item.hotel_ref));
-  const empty = hotels.filter(hotel => !hotel.dimo_hotel_id && !answered.has(hotel.ref) && !priced.has(hotel.ref));
+  const offered = new Set();
+  if (hasTable(db, 'offer_posts')) {
+    for (const post of db.prepare('SELECT hotel_hints FROM offer_posts WHERE hotel_hints IS NOT NULL').all()) {
+      try {
+        for (const hint of parse(post.hotel_hints) ?? []) {
+          const info = hint?.property_id ? propById.get(hint.property_id) : null;
+          if (info) offered.add(info.ref);
+        }
+      } catch {}
+    }
+  }
+  const empty = hotels.filter(hotel => !hotel.dimo_hotel_id && !answered.has(hotel.ref) && !priced.has(hotel.ref) && !offered.has(hotel.ref));
   if (empty.length) {
+    const held = new Set(empty.map(hotel => hotel.ref));
+    hotels.splice(0, hotels.length, ...hotels.filter(hotel => !held.has(hotel.ref)));
     localWarnings.unshift({ kind: 'hotel', code: 'HOTEL_WITHOUT_PRICE',
-      message: empty.length + ' khách sạn mới chưa có giá hay hợp đồng gửi kèm, nên trang trên DIMO sẽ trống giá: ' +
-        empty.map(hotel => hotel.name).join(', ') + '.' });
+      message: empty.length + ' khách sạn mới chưa gửi lên DIMO vì chưa có bảng giá đã duyệt, hợp đồng hay ưu đãi: ' +
+        empty.map(hotel => hotel.name).join(', ') + '. Duyệt bảng giá rồi đẩy lại thì khách sạn lên DIMO cùng giá.' });
   }
 
   return { hotels, contracts, contractFiles, rateSheets, rateSheetFiles, localWarnings };
@@ -623,10 +736,14 @@ export function saveItemResults(db, items) {
   });
 }
 
+// Items another store pushed under its own namespace are not ours to decide. Contracts that DIMO received without a
+// store namespace carry the id of the API key that sent them ("zlk_" + 16 hex), and DIMO keeps them after the key is
+// replaced (17 contracts of 11–12/12/2026 stayed hidden this way): those are shown, since only the key's owner sees them.
+const KEY_NAMESPACE = /^zlk_[0-9a-f]{16}$/u;
 export function ownPending(db, items) {
   if (!Array.isArray(items)) return items;
   const namespace = setting(db, 'dimo_namespace', null);
-  return items.filter(item => !item?.namespace || !namespace || item.namespace === namespace);
+  return items.filter(item => !item?.namespace || !namespace || item.namespace === namespace || KEY_NAMESPACE.test(item.namespace));
 }
 
 export function replacePendingCache(db, pendingItems) {
@@ -771,6 +888,8 @@ export async function pushToDimo(db, dirs, secretStore, {
   dryRun = false,
   // Hotel refs sent without their contracts and rate sheets, which wait until DIMO has linked the hotel.
   hotelsOnly = [],
+  // Only these rate sheets, with their hotels and no contracts or other hotels.
+  rateSheetIds = null,
   clientFactory = createDimoClient,
   onProgress = null,
   signal = undefined,
@@ -787,6 +906,14 @@ export async function pushToDimo(db, dirs, secretStore, {
     collected.hotels = collected.hotels.filter(hotel => !held.has(hotel.ref));
     collected.contracts = collected.contracts.filter(item => !held.has(item.hotel_ref));
     collected.rateSheets = collected.rateSheets.filter(item => !held.has(item.hotel_ref));
+  }
+  if (rateSheetIds) {
+    const refs = new Set(db.prepare('SELECT * FROM rate_sheets').all().filter(row => rateSheetIds.includes(row.id))
+      .map(row => rateSheetExternalId(row)));
+    collected.rateSheets = collected.rateSheets.filter(sheet => refs.has(sheet.external_id));
+    const hotelRefs = new Set(collected.rateSheets.map(sheet => sheet.hotel_ref));
+    collected.hotels = collected.hotels.filter(hotel => hotelRefs.has(hotel.ref));
+    collected.contracts = [];
   }
   if (hotelsOnly.length) {
     const only = new Set(hotelsOnly);
@@ -942,7 +1069,8 @@ function uploadRow(db, ref, kind) {
     return sheet ? { filename: sheet.file_name, sha256: sheet.file_sha256, size_bytes: sheet.file_bytes } : null;
   }
   if (!hasTable(db, 'property_contracts')) return null;
-  return db.prepare("SELECT * FROM property_contracts WHERE status='confirmed'").all().find(item => contractRef(item.sha256) === ref) ?? null;
+  const row = db.prepare("SELECT * FROM property_contracts WHERE status='confirmed'").all().find(item => contractRef(item.sha256) === ref);
+  return row ? { ...row, filename: contractFilename(row.filename, row.media_type) } : null;
 }
 
 export async function retryContractUpload(db, dirs, secretStore, ref, { clientFactory = createDimoClient, signal = undefined } = {}) {
@@ -1064,6 +1192,16 @@ export async function checkTypedDimoHotels(db, secretStore, targetOverrides, { c
   if (hotels.length) await requireListedHotels(db, await dimoClient(db, secretStore, { clientFactory }), hotels, { signal });
 }
 
+// DIMO's refusals of a decision are kept in logs/dimo-decisions.log (code, HTTP status and DIMO's sentence), since the
+// screen shows people a plain sentence rather than codes.
+function logDecisionRefusal(dirs, entry) {
+  if (!dirs?.logs) return;
+  try {
+    privateDirectory(dirs.logs);
+    appendFileSync(join(dirs.logs, 'dimo-decisions.log'), json({ at: now(), ...entry }) + '\n', { mode: 0o600 });
+  } catch {}
+}
+
 export async function decideDimoPending(db, dirs, secretStore, pendingId, payload, {
   clientFactory = createDimoClient,
   signal = undefined,
@@ -1100,6 +1238,10 @@ export async function decideDimoPending(db, dirs, secretStore, pendingId, payloa
 
     return { ok: true, stale: false, results, pending: pending ?? readCachedPending(db) };
   } catch (error) {
+    if (error instanceof DimoApiError && error.code !== 'STALE') {
+      logDecisionRefusal(dirs, { pending_id: pendingId, action: payload?.action ?? null, code: error.code, status: error.status ?? null,
+        message: error.dimoMessage ?? null, detail: error.detail ?? null });
+    }
     if (error instanceof DimoApiError && error.code === 'STALE') {
       const latest = error.detail?.pending ?? null;
       if (latest) updateCachedPendingItem(db, latest);
@@ -1138,6 +1280,10 @@ export async function decideDimoPendingBatch(db, dirs, secretStore, decisions, {
       }
     } else if (entry.error?.error === 'STALE' && entry.error?.pending) {
       updateCachedPendingItem(db, entry.error.pending);
+    } else if (entry.error) {
+      const decision = decisions.find(item => item.pending_id === entry.pending_id);
+      logDecisionRefusal(dirs, { pending_id: entry.pending_id ?? null, action: decision?.action ?? null, code: entry.error.error ?? null,
+        status: null, message: entry.error.message ?? null, detail: entry.error.detail ?? null });
     }
   }
   let pending = null;

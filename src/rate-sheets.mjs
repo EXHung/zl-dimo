@@ -12,7 +12,8 @@ import { extractDocumentText, maxDocumentText } from './documents.mjs';
 import { dateSchema, idSchema, mentionsDate } from './extraction.mjs';
 import { recognizeImage } from './ocr.mjs';
 import { ensureProperty, hasColumn, hasTable, propertyKey } from './properties.mjs';
-import { SUN_TO_THU, weekdayDaysUnclear } from './dimo-v3-rules.mjs';
+import { normalizeRateConditions, SUN_TO_THU, weekdayDaysUnclear } from './dimo-v3-rules.mjs';
+import { invalidMealPlanLabel, mealPlanKey, normalizeRateOccupancy } from './rate-occupancy.mjs';
 import { fold, json, now, parse, sha256 } from './runtime.mjs';
 
 // Same pattern as collector.mjs, kept here so this module does not import the collector (and its scan loop) in a cycle.
@@ -214,6 +215,20 @@ export function completeMailFile(db, input, { engine = null } = {}) {
 
 const flat = text => String(text ?? '').normalize('NFC').replace(/\s+/gu, ' ').trim().toLowerCase();
 
+// PDF extraction writes a marker for each physical page with text. Only a
+// verbatim excerpt on another page proves a contradiction. An OCR gap, Word
+// section, repeated amount or page without a marker cannot establish a page.
+export function ratePageLookup(text) {
+  const parts = String(text ?? '').split(/^=== Trang (\d+) ===\r?$/gmu);
+  const pages = [];
+  for (let i = 1; i < parts.length; i += 2) pages.push([Number(parts[i]), flat(parts[i + 1])]);
+  return ({ excerpt, page }) => {
+    const needle = flat(excerpt);
+    const hits = needle ? pages.filter(([, body]) => body.includes(needle)).map(([n]) => n) : [];
+    return { conflict: Boolean(page && hits.length && !hits.includes(page)), page: page ?? (hits.length === 1 ? hits[0] : null) };
+  };
+}
+
 // Collapse PDF glyph-kerning spaces inside formatted numbers (e.g. "1. 920 .000", "5 5 0,000")
 // without merging a separate count column like "2 1.850.000" or "2 550,000".
 function normalizeSpacedNumbers(source) {
@@ -229,28 +244,66 @@ function normalizeSpacedNumbers(source) {
   return out;
 }
 
-// Every amount a quote can mean: 1.250.000, 1,250,000, 1250000, 1. 920 .000, 5 5 0,000, 1.250k, 1250K, 1tr2, 1,2 triệu, 1.2tr.
-export function amountsIn(text) {
-  const values = new Set();
-  const base = fold(String(text ?? '')).replace(/ /gu, ' ');
-  const normalized = normalizeSpacedNumbers(base);
-  const sources = normalized === base ? [base] : [base, normalized];
-  for (const source of sources) {
-    for (const match of source.matchAll(/(\d+)\s*tr\s*(\d{1,3})(?![\d.,])/gu)) {
-      values.add(Number(match[1]) * 1_000_000 + Number(match[2].padEnd(3, '0')) * 1000);
+// Consume a complete token once. Alternative readings are evidence of a
+// formatting mistake, never additional candidate prices for this row.
+function rateAmountEvidence(text) {
+  const values = new Set(), mistakes = new Set();
+  const base = fold(String(text ?? '')).replace(/[\u00a0\u202f]/gu, ' ')
+    .replace(/\b(?:\d{1,2}([./-])\d{1,2}\1\d{4}|\d{4}([/-])\d{1,2}\2\d{1,2})\b/gu, ' ')
+    .replace(/\d+(?:[.,]\d+)?\s*(?:m2\b|m²|cm\b|mm\b)/gu, ' ')
+    .replace(/(\d[.,]\d{3}|\d+tr\d{1,3}|\d{4,}),[ \t]+(?=\d)/gu, '$1 | ');
+  const source = normalizeSpacedNumbers(base);
+  const token = /(\d+)[ \t]*tr[ \t]*(\d{1,3})(?!\d|[.,]\d)|(\d+(?:[.,]\d+)*)(?:[ \t]*(trieu|tr|nghin|ngan|k|m)\b)?/gu;
+  for (const match of source.matchAll(token)) {
+    const [, millions, tail, raw, suffix] = match;
+    if (millions) {
+      values.add(Number(millions) * 1_000_000 + Number(tail.padEnd(3, '0')) * 1000);
+      mistakes.add(Number(millions));
+      mistakes.add(Number(tail));
+      continue;
     }
-    for (const match of source.matchAll(/(\d[\d.,]*\d|\d)(\s*(?:k|nghin|ngan|tr|trieu|m)\b)?/gu)) {
-      const raw = match[1];
-      const suffix = (match[2] ?? '').trim();
-      const digits = Number(raw.replace(/[.,]/gu, ''));
-      const decimal = Number(raw.replace(/[.,](?=\d{1,2}$)/u, '.').replace(/[.,](?=\d{3}(?:\D|$))/gu, ''));
-      const factor = ['k', 'nghin', 'ngan'].includes(suffix) ? 1000 : ['tr', 'trieu', 'm'].includes(suffix) ? 1_000_000 : 1;
-      for (const value of [digits, decimal, Number(raw.replace(',', '.'))]) {
-        if (Number.isFinite(value)) values.add(Math.round(value * factor));
-      }
+    const after = source.slice(match.index + match[0].length);
+    if (/^\s*%/u.test(after)) continue;
+    const factor = !suffix ? 1 : ['k', 'nghin', 'ngan'].includes(suffix) ? 1000 : 1_000_000;
+    const digits = Number(raw.replace(/[.,]/gu, ''));
+    const decimal = Number(raw.replace(',', '.'));
+    if (suffix === 'm' && !/^\s*(?:vnd\b|dong\b|d\b|₫)/u.test(after)
+        && !/\bvnd\s*$/u.test(source.slice(0, match.index))) {
+      // "m" alone can be metres, including the sizes of beds and rooms.
+      mistakes.add(decimal * factor);
+      mistakes.add(digits * factor);
+      continue;
+    }
+    if (/^\d+$/u.test(raw)) {
+      values.add(digits * factor);
+    } else if (/^\d{1,3}([.,])\d{3}(?:\1\d{3})*$/u.test(raw)) {
+      // 950,000 is 950000, never 950. 1.250k means 1250 thousand.
+      if (factor !== 1_000_000) values.add(digits * factor);
+      else mistakes.add(digits * factor);
+      if (Number.isFinite(decimal)) mistakes.add(Math.round(decimal * factor));
+    } else if (/^\d+[.,]\d{1,2}$/u.test(raw)) {
+      // Integer money only. Compute 1,2 triệu without rounding decimals
+      // or dropping the separator and multiplying the result by ten.
+      const scale = 10 ** raw.split(/[.,]/u)[1].length;
+      if (Number.isSafeInteger(digits * factor / scale)) values.add(digits * factor / scale);
+      mistakes.add(digits * factor);
+    } else {
+      // Bad grouping such as 1700.000: do not silently rewrite the source.
+      mistakes.add(digits * factor);
+      if (Number.isFinite(decimal)) mistakes.add(Math.round(decimal * factor));
     }
   }
-  return values;
+  return { values, mistakes };
+}
+
+export function amountsIn(text) {
+  return rateAmountEvidence(text).values;
+}
+
+export function ambiguousRateAmount(excerpt, price) {
+  const { values, mistakes } = rateAmountEvidence(excerpt);
+  const amount = Number(price);
+  return Number.isSafeInteger(amount) && amount > 0 && !values.has(amount) && mistakes.has(amount);
 }
 
 const nightWords = /\b(dem|night|nights|rn|r\/n)\b|\/\s*dem|ngay\s*\d+\s*dem|\d\s*n\s*\d\s*d\b/u;
@@ -332,8 +385,57 @@ function sourceFor(db, input, { vision }) {
 const nameExtensions = { 'image/jpeg': '.jpg', 'image/png': '.png', 'application/pdf': '.pdf' };
 
 const overlaps = (a, b) => (!a.stay_start || !b.stay_end || a.stay_start <= b.stay_end) && (!b.stay_start || !a.stay_end || b.stay_start <= a.stay_end);
-const variantKey = line => json([fold(line.room), line.guests, line.occupancy && fold(line.occupancy), line.meal_plan && fold(line.meal_plan),
-  line.unit && fold(line.unit), line.day_type, line.days && fold(line.days), line.season && fold(line.season)]);
+const variantKey = line => {
+  const { occupancy, meal_plan } = normalizeRateOccupancy(line);
+  return json([fold(line.room), line.guests, occupancy && fold(occupancy), mealPlanKey(meal_plan),
+    line.unit && fold(line.unit), line.day_type, line.days && fold(line.days), line.season && fold(line.season)]);
+};
+
+// Only a positive pricing scope separates overlapping rates. Do not use the
+// whole note as a key: different amenities, cancellation terms, or a request
+// for a separate group quotation cannot explain two different prices.
+function explicitPriceSegment(line) {
+  const conditions = typeof line.conditions === 'string' ? parse(line.conditions) : line.conditions;
+  const text = fold(conditions?.other ?? '');
+  const fit = /\b(?:fit|khach le)\b/u.test(text);
+  const git = /\b(?:git|khach doan|gia doan|group rate)\b/u.test(text);
+  if (fit === git) return null;
+  for (const clause of text.split(/[;\n·]/u)) {
+    const clean = clause.replace(/[():,.]/gu, ' ').replace(/\s+/gu, ' ').trim();
+    const label = /^(?:gia )?(?:(?:ap dung|danh) cho )?(?:khach le(?: fit)?|fit|khach doan(?: git)?|git|gia doan|group rate)\b/u.exec(clean);
+    if (!label) continue;
+    const range = clean.slice(label[0].length).trim();
+    if (!range || /^(?:(?:tu|duoi|tren|from|under|over|[<>]=?|[≥≤])\s*)?\d{1,3}(?:\s*(?:[-–]|den|to)\s*\d{1,3})?\s*(?:phong|rooms?)(?: tro len)?$/u.test(range)) {
+      return fit ? 'FIT' : 'GIT';
+    }
+  }
+  return null;
+}
+
+function variantsOverlap(a, b) {
+  if (variantKey(a) !== variantKey(b) || !overlaps(a, b)) return false;
+  const left = explicitPriceSegment(a), right = explicitPriceSegment(b);
+  return !left || !right || left === right;
+}
+
+// Recheck legacy lines at export too. A sheet-level confirmation cannot
+// distinguish two amounts with the same scope and unrelated amenities.
+export function ambiguousRateVariants(lines) {
+  const groups = new Map(), ambiguous = new Set();
+  for (const line of lines) {
+    const key = variantKey(line);
+    const previous = groups.get(key) ?? [];
+    for (const other of previous) {
+      if (line.price !== other.price && variantsOverlap(line, other)) {
+        ambiguous.add(line);
+        ambiguous.add(other);
+      }
+    }
+    previous.push(line);
+    groups.set(key, previous);
+  }
+  return ambiguous;
+}
 
 // Validates the model's reading against the file and returns the rows with their issues. Throws when a quote is not
 // in the file at all, so the model has to quote it again rather than leave an unverifiable row behind.
@@ -353,14 +455,18 @@ export function checkRateSheet(db, input, { vision = true } = {}) {
   if (!namesProperty(value.property.name, source.text + '\n' + source.context)) sheetIssues.push('property_not_in_source');
   if (value.unclear) sheetIssues.push('ai: ' + value.unclear);
   const sheetText = value.sheet_excerpts.join('\n');
+  const locate = ratePageLookup(source.kind === 'message' ? '' : source.text);
   const lines = value.lines.map((line, index) => {
     const issues = [];
+    const location = locate(line);
+    if (location.conflict) issues.push('excerpt_page_mismatch');
     if (!inFile(line.excerpt)) {
       if (source.image && vision) issues.push('image_quote_not_in_ocr');
       else throw new Error('EVIDENCE_EXCERPT_MISMATCH');
     }
     const lineCurrency = line.currency ?? value.currency ?? null;
     if (line.price === null) issues.push('price_missing');
+    else if (ambiguousRateAmount(line.excerpt, line.price)) issues.push('price_format_ambiguous');
     else if (!amountsIn(line.excerpt).has(line.price)) issues.push('price_not_in_excerpt');
     if (!lineCurrency) issues.push('currency_missing');
     else if (!currencyStated(lineCurrency, line.excerpt + '\n' + sheetText)) issues.push('currency_not_stated');
@@ -377,17 +483,15 @@ export function checkRateSheet(db, input, { vision = true } = {}) {
       if (day && !mentionsDate(source.text, day) && !mentionsDate(source.context, day)) { issues.push('date_not_in_source'); break; }
     }
     if (line.unclear) issues.push('ai: ' + line.unclear);
-    return { ...line, position: index + 1, currency: lineCurrency, stay_start: stayStart, stay_end: stayEnd,
+    const { occupancy, meal_plan, conflict } = normalizeRateOccupancy(line);
+    if (conflict) issues.push('ai: Cấu hình phòng mâu thuẫn với nhãn đặt nhầm ở gói ăn. Kiểm tra lại tiêu đề cột.');
+    const wrongScope = invalidMealPlanLabel(meal_plan);
+    if (wrongScope) issues.push('ai: Đã ghi ' + wrongScope + ' vào gói ăn. Kiểm tra lại tiêu đề cột.');
+    return { ...line, page: location.page, occupancy, meal_plan, position: index + 1, currency: lineCurrency, stay_start: stayStart, stay_end: stayEnd,
       booking_start: line.booking_start ?? value.booking_start ?? null, booking_end: line.booking_end ?? value.booking_end ?? null, issues };
   });
   // Two prices for the same room, guests, unit and period need a label telling them apart.
-  for (const [index, line] of lines.entries()) {
-    for (const other of lines.slice(index + 1)) {
-      if (variantKey(line) === variantKey(other) && overlaps(line, other) && line.price !== other.price) {
-        for (const item of [line, other]) if (!item.issues.includes('rate_variant_unlabeled')) item.issues.push('rate_variant_unlabeled');
-      }
-    }
-  }
+  for (const line of ambiguousRateVariants(lines)) line.issues.push('rate_variant_unlabeled');
   return { value, source, lines, sheetIssues };
 }
 
@@ -426,7 +530,7 @@ export function saveRateSheet(db, input, { vision = true, engine = null } = {}) 
     const conflicting = new Set();
     for (const line of lines) {
       for (const other of others) {
-        if (variantKey(line) === variantKey(other) && overlaps(line, other) && other.price !== null && line.price !== other.price) {
+        if (other.price !== null && line.price !== other.price && variantsOverlap(line, other)) {
           if (!line.issues.includes('conflicting_source')) line.issues.push('conflicting_source');
           conflicting.add(other.other_sheet);
         }
@@ -487,14 +591,25 @@ export function saveRateSheet(db, input, { vision = true, engine = null } = {}) 
     db.prepare(`INSERT OR IGNORE INTO rate_sheet_sources(sheet_id,source_kind,group_id,message_id,attachment_id,mail_file_id,saved_at)
       VALUES (?,?,?,?,?,?,?)`).run(id, source.kind, source.groupId ?? null, source.messageId ?? null, source.attachmentId ?? null,
       source.mailFileId ?? null, time);
+    // Give the extracting agent feedback on the same projection used by V3.
+    // This receipt never changes the saved evidence, version or approval.
+    const conditionReview = [value, ...lines].flatMap((item, index) => {
+      const split = normalizeRateConditions(item.conditions);
+      return split.notes.length ? [{ line: index || null, internal_notes: split.notes.length,
+        pending_charges: split.held.length, questions: split.toCheck.length, missing_offers: split.notEntered }] : [];
+    });
     return { id, property_id: property.id, version, change, verification, lines: lines.length, review_lines: reviewLines,
-      issues: [...new Set(issues)], conflicts_with: [...conflicting] };
+      issues: [...new Set(issues)], conflicts_with: [...conflicting],
+      ...(conditionReview.length ? { condition_review: conditionReview } : {}) };
   });
 }
 
 function hydrate(db, row) {
   const lines = db.prepare('SELECT * FROM rate_sheet_lines WHERE sheet_id=? ORDER BY position').all(row.id)
-    .map(line => ({ ...line, conditions: parse(line.conditions), issues: parse(line.issues) }));
+    .map(line => {
+      const { occupancy, meal_plan } = normalizeRateOccupancy(line);
+      return { ...line, occupancy, meal_plan, conditions: parse(line.conditions), issues: parse(line.issues) };
+    });
   const sources = db.prepare(`SELECT s.source_kind,s.group_id,s.message_id,s.attachment_id,s.mail_file_id,s.saved_at,
     g.name AS group_name,m.sender,m.subject,m.received_at,m.source_url
     FROM rate_sheet_sources s LEFT JOIN groups g ON g.id=s.group_id LEFT JOIN supplier_mail_files f ON f.id=s.mail_file_id

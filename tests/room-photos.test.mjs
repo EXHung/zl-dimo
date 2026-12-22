@@ -15,9 +15,10 @@ import { createDriveClient, DRIVE_SCOPE, driveSignIn, driveTokenProvider } from 
 import { createImageWorker, hammingDistance, sniffImage } from '../src/photo-images.mjs';
 import { ensureProperty } from '../src/properties.mjs';
 import { codexRoomClassifier, roomPhotoPrompt } from '../src/room-photo-ai.mjs';
-import { classifyAlbum, editRoomPhotoPlan, loadRooms, NO_ROOM, planAlbum, refreshRoomPhotoStatus, roomPhotoState, scanAlbum,
+import { classifyAlbum, photoRef, ROOM_PHOTO_RULES_VERSION, editRoomPhotoPlan, loadRooms, NO_ROOM, planAlbum, refreshRoomPhotoStatus, roomPhotoState, scanAlbum,
   selectRoomPhotos, sendRoomPhotos, setPropertyAlbum } from '../src/room-photos.mjs';
 import { paths, sha256 } from '../src/runtime.mjs';
+import { withOffer } from './offer-hotel.mjs';
 import { startDashboard } from '../src/dashboard.mjs';
 
 const folderId = '1AbCdEfGhIjKlMnOpQrStUvWxYz012345';
@@ -126,6 +127,7 @@ const rooms = (extra = {}) => ({
 
 function hotel(db) {
   const property = ensureProperty(db, { name: 'Khách sạn Sông Xanh', province_city: 'Đà Nẵng' });
+  withOffer(db, property.id);
   setPropertyAlbum(db, { id: property.id, gdrive_album_url: albumUrl + '?usp=sharing', confirmed: true });
   return property.id;
 }
@@ -154,6 +156,7 @@ test('the push sends gdrive_album_url only when set, and every album_result is k
   const { dirs, db } = store(t);
   const propertyId = hotel(db);
   const other = ensureProperty(db, { name: 'Khách sạn Đồi Thông', province_city: 'Đà Lạt' });
+  withOffer(db, other.id);
   assert.throws(() => setPropertyAlbum(db, { id: other.id, gdrive_album_url: 'https://docs.google.com/document/d/' + folderId, confirmed: true }),
     /ALBUM_URL_DOCS/u);
   const data = collectPushData(db, dirs);
@@ -401,6 +404,24 @@ test('the AI labels are checked and only the best photos within the free slots a
   assert.match(markup, /Không xếp \/ không gửi/u);
 });
 
+test('new AI sorting rules sort every unsent photo again, and the operator\'s own choices stay', async t => {
+  const { dirs, db, propertyId, snapshot, asked } = await labelledAlbum(t);
+  const row = name => db.prepare('SELECT * FROM room_photos WHERE name=?').get(name);
+  editRoomPhotoPlan(db, { id: row('lobby.png').id, room_name: null, note: 'Người vận hành bỏ' });
+  const first = asked.length;
+  const again = [];
+  const classify = async ({ photos }) => { again.push(...photos.map(photo => photo.file)); return []; };
+  await classifyAlbum(db, dirs, { propertyId, rooms: snapshot, classify });
+  assert.deepEqual(again, [], 'same rooms and rules: nothing is asked again');
+  // Labels made under older rules (the hash did not hold the rules version yet).
+  setSetting(db, 'room_photo_rooms_hash:' + propertyId, sha256(JSON.stringify(snapshot.rooms.map(room => room.room_name))));
+  await classifyAlbum(db, dirs, { propertyId, rooms: snapshot, classify });
+  assert.equal(again.length, first - 1, 'every photo is asked again except the one the operator decided');
+  assert.equal(again.includes('lobby.png'), false);
+  assert.equal(row('lobby.png').plan_by, 'operator');
+  assert.equal(ROOM_PHOTO_RULES_VERSION >= 2, true);
+});
+
 // DIMO stand-in over a real createDimoClient: the photo endpoints receive the real multipart body.
 function fakeDimo({ scopes = ['hotels:write', 'photos:write'], script = {}, snapshot = rooms() } = {}) {
   const state = { posts: [], gets: 0, uploads: new Map(), roomsSnapshot: snapshot };
@@ -414,6 +435,7 @@ function fakeDimo({ scopes = ['hotels:write', 'photos:write'], script = {}, snap
     const file = form.get('file');
     const bytes = Buffer.from(await file.arrayBuffer());
     const entry = { fields, ref: form.get('ref'), room: form.get('room_name'), sha: form.get('source_sha256'), bytes, type: file.type,
+      verification: form.get('verification'),
       filename: file.name, source_url: form.get('source_url'), note: form.get('note') };
     state.posts.push(entry);
     const next = script[entry.ref]?.shift();
@@ -432,7 +454,7 @@ function fakeDimo({ scopes = ['hotels:write', 'photos:write'], script = {}, snap
 }
 const error = (status, code, message, extra = {}) => ({ status, body: { detail: { error: code, message, ...extra } } });
 
-test('photos go one by one as multipart with six fields; a key without photos:write sends nothing', async t => {
+test('photos go one by one as multipart with seven fields; a key without photos:write sends nothing', async t => {
   const { dirs, db, propertyId, snapshot, images } = await labelledAlbum(t);
   planAlbum(db, propertyId, snapshot);
   const sleeps = [];
@@ -450,9 +472,10 @@ test('photos go one by one as multipart with six fields; a key without photos:wr
   db.prepare("UPDATE room_photos SET plan_note=NULL, ai_reason='' WHERE file_id='s2'").run();
   const result = await sendRoomPhotos(db, dirs, { propertyId, client: client(dimo.fetchImpl), hotelId: 'h_test', images });
   assert.equal(result.stopped, null);
-  const allowed = ['file', 'room_name', 'ref', 'source_sha256', 'source_url', 'note'];
+  const allowed = ['file', 'room_name', 'ref', 'source_sha256', 'source_url', 'note', 'verification'];
   for (const post of dimo.state.posts) {
-    assert.deepEqual(post.fields.filter(field => !allowed.includes(field)), [], 'no field beyond the six');
+    assert.deepEqual(post.fields.filter(field => !allowed.includes(field)), [], 'no field beyond the seven');
+    assert.match(post.ref, /^[A-Za-z0-9_.:-]{1,120}$/u);
     for (const field of ['file', 'room_name', 'ref', 'source_sha256']) assert.ok(post.fields.includes(field));
     assert.equal(post.sha, sha256(post.bytes), 'source_sha256 is the hash of the bytes sent');
     assert.ok(post.note === null || (post.note.length > 0 && post.note.length <= 300));
@@ -500,6 +523,27 @@ test('photos go one by one as multipart with six fields; a key without photos:wr
   for (const text of [log, settings, JSON.stringify(result)]) {
     assert.doesNotMatch(text, /zlk_|synthetic-secret|ya29|Bearer|DimoKey|@[a-z0-9-]+\.[a-z]/iu);
   }
+});
+
+test('a SharePoint photo goes without source_url, names its album in the note, and only a person\'s choice is "verified"', async t => {
+  const { dirs, db, propertyId, snapshot, images } = await labelledAlbum(t);
+  planAlbum(db, propertyId, snapshot);
+  setSetting(db, 'room_photo_rooms:' + propertyId, snapshot);
+  const id = name => db.prepare('SELECT id FROM room_photos WHERE name=?').get(name).id;
+  db.prepare("UPDATE room_photos SET file_id='sp:acfc5569-9b4d-4528-aa42-bdb5e25b5a2d', resource_key='https://x.sharepoint.com/:i:/p/a', folder_path='1. HẠNG PHÒNG / 6. SUITE OCEAN' WHERE name='suite-1.png'").run();
+  editRoomPhotoPlan(db, { id: id('suite-1.png'), room_name: 'Suite Ocean' });
+  const dimo = fakeDimo();
+  const client = createDimoClient({ baseUrl: 'http://127.0.0.1:8100', apiKey, fetchImpl: dimo.fetchImpl, retryDelayMs: 10, sleep: async () => {} });
+  await sendRoomPhotos(db, dirs, { propertyId, client, hotelId: 'h_test', images });
+  const post = dimo.state.posts.find(item => item.ref === 'sp:acfc5569-9b4d-4528-aa42-bdb5e25b5a2d');
+  assert.ok(post, JSON.stringify(dimo.state.posts.map(item => item.ref)));
+  assert.equal(post.fields.includes('source_url'), false, 'no source_url for SharePoint');
+  assert.match(post.note, /^Ảnh từ album SharePoint của khách sạn [^,]+, thư mục 6\. SUITE OCEAN\. Phòng khách và ban công$/u);
+  assert.equal(post.verification, 'verified', 'the operator chose this photo');
+  const auto = dimo.state.posts.find(item => item.ref === 'drive:d1');
+  assert.equal(auto.verification, 'unverified', 'the AI proposal alone is not verified');
+  assert.equal(auto.source_url, 'https://drive.google.com/file/d/d1/view');
+  assert.equal(photoRef('sp:01AB!CD/ef'), 'sp:' + sha256('sp:01AB!CD/ef').slice(0, 40), 'an id outside DIMO\'s pattern becomes a stable hash');
 });
 
 test('each DIMO photo error leads to its own action', async t => {
@@ -631,6 +675,10 @@ test('Codex sorts thumbnails read-only with a fixed JSON answer and leaves no fi
   assert.match(prompt, /KHONG_XEP/u);
   assert.match(prompt, /không có thẩm quyền/u);
   assert.match(prompt, /1\. id=7 · thư mục: Suite Ocean · tệp: a\.png/u);
+  // A card naming the room type over pictures of that room is a room photo; one picture of the hotel front makes it KHONG_XEP.
+  assert.match(prompt, /chữ ghi tên hạng phòng[^\n]*không phải ảnh quảng cáo/u);
+  assert.match(prompt, /Xem TỪNG khung: nếu mọi khung đều là bên trong hạng phòng đó[^\n]*xếp vào hạng phòng đó/u);
+  assert.match(prompt, /Chỉ cần một khung là mặt tiền, toàn cảnh bên ngoài khách sạn[^\n]*KHONG_XEP/u);
 });
 
 test('the dashboard runs room photo tasks in the background and serves thumbnails', async t => {

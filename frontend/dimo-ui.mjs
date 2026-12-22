@@ -81,6 +81,9 @@ export function dimoConnectMarkup(status, { error = null, compact = false } = {}
   return (compact ? '' : '<h2>Kết nối DIMO</h2>') + info + errBox + form;
 }
 
+const pendingKindLabel = kind => ({ hotel: 'Khách sạn', hotel_maps: 'Link Google Maps', hotel_album: 'Album ảnh', promotion: 'Ưu đãi',
+  contract: 'Hợp đồng', rate_sheet: 'Bảng giá' })[kind] ?? 'Mục khác';
+
 function summarizeCounts(counts = {}) {
   const specs = [
     ['promotions_created', 'ưu đãi mới'],
@@ -122,7 +125,15 @@ export function dimoPushResultMarkup(run, promoTypeLabels = {}) {
 
   const lines = [];
   if (okParts.length) lines.push('<p class="dimo-line ok">✔ ' + escape(okParts.join(' · ')) + '</p>');
-  if (pendingCount > 0) {
+  if (pendingCount > 0 && run.dry_run) {
+    // A preview writes nothing on DIMO, so these questions are not in "Chờ xác nhận" yet: list them here instead.
+    const asked = items.filter(item => item.result === 'PENDING' || item.maps_result === 'PENDING' || item.album_result === 'PENDING');
+    lines.push('<p class="dimo-line pending">⏸ Khi đẩy thật, DIMO sẽ hỏi xác nhận ' + escape(pendingCount) + ' mục. ' +
+      'Xem trước không ghi gì lên DIMO nên các mục này chưa có trong trang Chờ xác nhận.</p>' +
+      (asked.length ? '<details class="fold"><summary>Các mục DIMO sẽ hỏi (' + asked.length + ')</summary><ul>' +
+        asked.map(item => '<li>' + escape(pendingKindLabel(item.kind)) + ': ' + escape(item.message ?? item.ref) + '</li>').join('') +
+        '</ul></details>' : ''));
+  } else if (pendingCount > 0) {
     lines.push('<p class="dimo-line pending">⏸ ' + escape(pendingCount) + ' mục chờ bạn xác nhận ghi đè ' +
       '<button type="button" class="button secondary" data-dimo-action="open-pending">Xem ngay</button></p>');
   }
@@ -436,6 +447,8 @@ export const rateIssueLabels = {
   currency_not_stated: 'Nguồn không ghi rõ tiền tệ',
   price_missing: 'Thiếu giá',
   price_not_in_excerpt: 'Giá không khớp với trích dẫn',
+  price_format_ambiguous: 'Kiểm tra dấu phân cách và hệ số trong ô tiền gốc',
+  excerpt_page_mismatch: 'Trích dẫn nằm ở trang khác với trang đã ghi',
   stay_period_missing: 'Thiếu ngày bắt đầu kỳ ở',
   date_not_in_source: 'Ngày áp dụng không có trong nguồn',
   rate_variant_unlabeled: 'Hai giá cùng hạng phòng chưa phân biệt',
@@ -632,7 +645,7 @@ export function hotelMapsMarkup(property) {
     evidence.candidates.map(item => escape(item.name + (item.address ? ' (' + item.address + ')' : ''))).join('; ') + '</p>' : '';
   const form = '<form class="hotel-form" data-form="property-maps"><input type="hidden" name="id" value="' + property.id + '">' +
     '<label class="wide">Link địa điểm Google Maps<input name="google_maps_url" type="url" maxlength="1000" value="' +
-    escape(property.google_maps_url ?? '') + '" placeholder="https://www.google.com/maps/place/..."></label>' +
+    escape(property.google_maps_url ?? '') + '" placeholder="https://www.google.com/maps/place/... hoặc link chia sẻ maps.app.goo.gl"></label>' +
     '<div class="actions"><button type="submit" class="button outline">Xác nhận link</button></div></form>';
   return '<div class="hotel-maps"><div class="contract-head"><strong>Google Maps</strong> ' + status + ' · ' + link + '</div>' +
     proof + issues + candidates + '<details class="fold"><summary>Sửa link địa điểm</summary>' + form + '</details></div>';

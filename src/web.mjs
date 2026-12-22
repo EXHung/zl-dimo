@@ -94,6 +94,14 @@ export async function launchProfile(dirs, headless, { acceptDownloads = false, v
   }
 }
 
+// The page is not on Zalo Web. Chrome shows its own error page (chrome-error://chromewebdata/) when a load fails for lack
+// of network or an unreachable server: that is OFFLINE, retried by the next round, not a foreign page that stops the scan.
+export function offZaloFault(url) {
+  if (url.protocol === 'chrome-error:') return 'OFFLINE';
+  if (url.protocol === 'https:' && ['id.zalo.me', 'account.zalo.me'].includes(url.hostname)) return 'LOGIN_REQUIRED';
+  return 'WEB_ORIGIN_UNEXPECTED';
+}
+
 async function loadHome(page) {
   try {
     await page.goto(zaloUrl, { waitUntil: 'commit', timeout: 25000 });
@@ -169,12 +177,7 @@ export class WebCollector {
   async ensureSession() {
     await this.connect();
     let url = new URL(this.page.url());
-    if (url.origin !== origin) {
-      if (url.protocol === 'https:' && ['id.zalo.me','account.zalo.me'].includes(url.hostname)) {
-        throw fault('LOGIN_REQUIRED');
-      }
-      throw fault('WEB_ORIGIN_UNEXPECTED');
-    }
+    if (url.origin !== origin) throw fault(offZaloFault(url));
     const s = this.config;
     const located = key => this.page.locator(s[key]).first();
     const visible = key => s[key] ? located(key).isVisible() : false;
@@ -183,12 +186,7 @@ export class WebCollector {
         .some(selector => document.querySelector(selector)?.getClientRects().length);
     }, s, { timeout: 25000 }).catch(() => {});
     url = new URL(this.page.url());
-    if (url.origin !== origin) {
-      if (url.protocol === 'https:' && ['id.zalo.me','account.zalo.me'].includes(url.hostname)) {
-        throw fault('LOGIN_REQUIRED');
-      }
-      throw fault('WEB_ORIGIN_UNEXPECTED');
-    }
+    if (url.origin !== origin) throw fault(offZaloFault(url));
     if (await visible('restricted')) throw fault('ACCOUNT_RESTRICTED');
     if (await visible('login')) throw fault('LOGIN_REQUIRED');
     if (await visible('disconnected') || !(await this.page.evaluate(() => navigator.onLine))) throw fault('OFFLINE');
