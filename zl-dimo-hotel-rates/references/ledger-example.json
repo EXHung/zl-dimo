@@ -1,0 +1,30 @@
+{
+  "expected": [
+    "p1"
+  ],
+  "units": [
+    {
+      "id": "p1.r03",
+      "part": "p1",
+      "text": "Phụ thu giường 200.000 đồng mỗi đêm, miễn khi gói đã gồm."
+    }
+  ],
+  "mapping": {
+    "p1.r03": {
+      "refs": [
+        "fee01"
+      ],
+      "money": [
+        {
+          "token": "200.000",
+          "ref": "fee01",
+          "field": "amount"
+        }
+      ],
+      "rule_check": "Chỉ thu khi kê giường và gói chưa bao gồm."
+    }
+  },
+  "records": [
+    "fee01"
+  ]
+}

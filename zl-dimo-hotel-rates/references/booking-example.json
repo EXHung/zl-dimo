@@ -1,0 +1,31 @@
+{
+  "ledger_complete": true,
+  "prices_complete": true,
+  "request": {
+    "hotel": "H",
+    "room": "A",
+    "plan": "P",
+    "nights": [
+      "2027-01-02",
+      "2027-01-03"
+    ],
+    "extra_bed": false,
+    "has_child": false
+  },
+  "issues": [
+    {
+      "id": "FEE-BED",
+      "scope": {
+        "hotel": [
+          "H"
+        ],
+        "room": [
+          "A"
+        ],
+        "extra_bed": [
+          true
+        ]
+      }
+    }
+  ]
+}

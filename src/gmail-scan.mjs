@@ -196,6 +196,10 @@ export function isPriceRequestSubject(subject) {
   return /\bdimo\b/u.test(text) && /\bxin (?:bao )?gia\b/u.test(text);
 }
 
+const driveFileLink = /^https:\/\/(?:drive\.google\.com\/(?:file|open|drive)|docs\.google\.com\/(?:document|presentation|spreadsheets))/u;
+const rateSheetWords = /\b(bang gia|chinh sach gia|gia ta|gia lu hanh|gia hop dong|bao gia|rate sheet|contract rate|price list)\b/u;
+// English promotion wording in hotel newsletters, whose offers are often pictures with almost no text.
+const promotionWords = /\b(promotions?|special offers?|exclusive offers?|early bird|last minute)\b/u;
 const priceFigure = /\d{1,3}(?:[.,]\d{3})+|\b\d+(?:[.,]\d+)?\s*(?:k|tr|trieu|vnd|vnđ|usd|đ|d)\b|\b(?:vnd|usd|net|gia|rate)\b[^\n]{0,24}\d{3,}/u;
 
 export function classifyEmailMessage(msg) {
@@ -220,9 +224,13 @@ export function classifyEmailMessage(msg) {
     if (priceFigure.test(body) || (msg.links ?? []).some(l => /docs\.google\.com\/spreadsheets/iu.test(l.href ?? ''))) {
       return { relevant: true, category: 'quote_reply', reason: 'Thư trong chuỗi xin giá có số liệu giá' };
     }
+    // A reply that sends its rate sheet as a Google Drive folder or file link instead of an attachment.
+    if ((msg.links ?? []).some(l => driveFileLink.test(l.href ?? '')) && rateSheetWords.test(body)) {
+      return { relevant: true, category: 'rate_sheet_or_promo', reason: 'Thư trong chuỗi xin giá gửi bảng giá qua link Google Drive' };
+    }
     return { relevant: false, category: 'price_request_reply_no_price', reason: 'Thư trả lời xin giá chưa có số liệu giá' };
   }
-  const hasHotelRateSignal = /\b(hotel|resort|villa|suites?|khach san|khu nghi duong|du thuyen|cruise|contract rate|rate sheet|bang gia|gia ta|gia lu hanh|gia doan|xin gia|khuyen mai|uu dai|ctkm|hang phong|luu tru|check-in|check-out|booking period|stay period|danh muc san pham|vinpearl|altara|hyatt|fusion|traveloka|trani|ihg|voco|anamandara)\b/u.test(combined);
+  const hasHotelRateSignal = promotionWords.test(combined) || /\b(hotel|resort|villa|suites?|khach san|khu nghi duong|du thuyen|cruise|contract rate|rate sheet|bang gia|gia ta|gia lu hanh|gia doan|xin gia|khuyen mai|uu dai|ctkm|hang phong|luu tru|check-in|check-out|booking period|stay period|danh muc san pham|vinpearl|altara|hyatt|fusion|traveloka|trani|ihg|voco|anamandara)\b/u.test(combined);
   if (!hasHotelRateSignal) {
     return { relevant: false, category: 'non_travel', reason: 'Không có tín hiệu giá phòng, ưu đãi hoặc chính sách lưu trú' };
   }
@@ -242,7 +250,7 @@ export function classifyEmailMessage(msg) {
   if ((msg.attachments ?? []).some(a => supportedDocExt.has(extname(a.name ?? '').toLowerCase()))) {
     return { relevant: true, category: 'rate_sheet_or_promo', reason: 'Thư nhà cung cấp có tệp bảng giá / khuyến mãi đính kèm' };
   }
-  if (/\b(vnd|usd|net\/night|rate per night|gia phong|contract rate|gia ta|uu dai|khuyen mai|ctkm|gia han|thoi gian dat phong|cancellation|payment schedule)\b/u.test(combined)) {
+  if (promotionWords.test(combined) || /\b(vnd|usd|net\/night|rate per night|gia phong|contract rate|gia ta|uu dai|khuyen mai|ctkm|gia han|thoi gian dat phong|cancellation|payment schedule)\b/u.test(combined)) {
     return { relevant: true, category: 'quote_or_policy', reason: 'Thư đối tác chứa báo giá, ưu đãi hoặc chính sách lưu trú' };
   }
   return { relevant: false, category: 'travel_other', reason: 'Thư trao đổi du lịch không có số liệu giá hoặc chính sách lưu trú' };
@@ -429,8 +437,11 @@ export async function readThreadMessages(page, threadId, { signal, referenceNow 
   await page.goto(`https://mail.google.com/mail/u/0/#all/${threadId}`, { waitUntil: 'domcontentloaded', timeout: 25000 });
   await page.waitForFunction(() => {
     const main = document.querySelector('div[role="main"]');
-    return Boolean(main?.querySelector('h2.hP') && main?.querySelector('[data-legacy-message-id], .adn[data-message-id], .kv, .kQ'));
+    return /[?&]compose=/u.test(location.hash)
+      || Boolean(main?.querySelector('h2.hP') && main?.querySelector('[data-legacy-message-id], .adn[data-message-id], .kv, .kQ'));
   }, null, { timeout: 20000 });
+  // A thread holding only the user's own unsent draft opens as a compose window: there is no message to read.
+  if (/[?&]compose=/u.test(await page.evaluate(() => location.hash))) throw new Error('DRAFT_ONLY');
   await delay(600);
 
   const expandAll = page.locator(
@@ -703,6 +714,7 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
       let updatedRateSources = 0;
       const failedReads = [];
       const failedDownloads = [];
+      let draftThreads = 0;
       const sheets = [];
       const items = [];
       const seenSheetUrls = new Set();
@@ -728,6 +740,7 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
           detail = await readThreadMessages(page, thread.threadId, { signal, referenceNow: startedAt });
         } catch (error) {
           if (error.message === 'PREFLIGHT_ABORTED') throw error;
+          if (error.message === 'DRAFT_ONLY') { draftThreads++; continue; }
           failedReads.push({ threadId: thread.threadId, subject: thread.subject, reason: error.message || 'READ_FAILED' });
           continue;
         }
@@ -985,6 +998,7 @@ export async function runGmailScan(db, dirs, workBrowser, options = {}) {
         updatedRateSources,
         sheets,
         failedReads: [...listingIssues, ...failedReads],
+        draftThreads,
         failedDownloads,
         items,
       };

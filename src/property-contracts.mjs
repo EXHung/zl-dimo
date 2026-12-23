@@ -18,6 +18,17 @@ export const ALLOWED_CONTRACT_MIME = {
 };
 export const LEGACY_BLOCKED_EXTS = new Set(['.doc', '.xls']);
 
+// A Zalo picture often has no file name, so its name was "attachment-3967": DIMO judges the type by the extension and
+// refused it. A name with no extension gets the one its stored type gives (image/jpeg → .jpg); any other name is kept.
+const MIME_EXTENSION = { 'application/pdf': '.pdf', 'image/png': '.png', 'image/jpeg': '.jpg',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx' };
+export function contractFilename(filename, mediaType) {
+  const name = String(filename ?? '');
+  if (extname(name)) return name;
+  return name + (MIME_EXTENSION[String(mediaType ?? '').split(';')[0].trim().toLowerCase()] ?? '');
+}
+
 export const contractRef = hash => 'file:' + String(hash).slice(0, 8);
 
 function magicMatches(ext, bytes) {
@@ -88,7 +99,7 @@ function readSourceFile(db, sourceKind, fileId) {
       attachment_id: row.id,
       mail_file_id: null,
       sha256: row.sha256,
-      filename: row.name || ('attachment-' + row.id + (row.mime === 'application/pdf' ? '.pdf' : '')),
+      filename: contractFilename(row.name || ('attachment-' + row.id), row.mime),
       media_type: row.mime ?? null,
       size_bytes: row.bytes,
       supplier: row.supplier ?? null,
@@ -243,7 +254,7 @@ export function listSuggestedContracts(db, dirs, propertyId) {
               WHERE a.message_id=? AND a.revision=m.revision AND a.download_status='stored' AND a.sha256 IS NOT NULL`).all(msgId);
         for (const att of attRows) {
           if (decidedAttachments.has(att.id) || seen.has('att:' + att.id)) continue;
-          const filename = att.name || ('attachment-' + att.id);
+          const filename = contractFilename(att.name || ('attachment-' + att.id), att.mime);
           if (!matchesUpdate && !samePropertyName(filename, prop.name) && !samePropertyName(att.body, prop.name)) continue;
           seen.add('att:' + att.id);
           const format = checkContractFormat(filename, att.bytes);
@@ -361,4 +372,46 @@ export function listStoredContractCandidates(db, { term = '', limit = 60 } = {})
     }
   }
   return items.slice(0, limit);
+}
+
+// The stored copy of a file DIMO asks about (a pending contract or rate sheet names it only by SHA-256), as a source the
+// dashboard's "open file" ticket accepts: a Zalo attachment of a group still followed, a supplier mail file, or a rate
+// sheet file. Null when no stored copy has that hash.
+export function storedFileBySha256(db, hash) {
+  const value = String(hash ?? '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/u.test(value)) return null;
+  const attachment = db.prepare(`SELECT a.id,a.name FROM attachments a JOIN messages m ON m.id=a.message_id JOIN groups g ON g.id=m.group_id
+    WHERE a.sha256=? AND a.download_status='stored' AND g.state!='removed' ORDER BY a.id DESC LIMIT 1`).get(value);
+  if (attachment) return { kind: 'attachment', id: attachment.id, name: attachment.name || null };
+  if (hasTable(db, 'supplier_mail_files')) {
+    const mail = db.prepare('SELECT id,name FROM supplier_mail_files WHERE sha256=? ORDER BY id DESC LIMIT 1').get(value);
+    if (mail) return { kind: 'mail_file', id: mail.id, name: mail.name || null };
+  }
+  if (hasTable(db, 'rate_sheets')) {
+    const sheet = db.prepare('SELECT id,file_name FROM rate_sheets WHERE file_sha256=? ORDER BY id DESC LIMIT 1').get(value);
+    if (sheet) return { kind: 'rate_sheet', id: sheet.id, name: sheet.file_name || null };
+  }
+  return null;
+}
+
+// Pending DIMO items with the stored file each one is about, so the operator can open it before deciding.
+export function withPendingFiles(db, pending) {
+  if (!Array.isArray(pending?.items)) return pending;
+  return {
+    ...pending,
+    items: pending.items.map(item => {
+      const hash = item?.kind === 'contract' ? item.incoming?.sha256 : item?.kind === 'rate_sheet' ? item.incoming?.file?.sha256 : null;
+      const file = hash ? storedFileBySha256(db, hash) : null;
+      return file ? { ...item, local_file: file } : item;
+    }),
+  };
+}
+
+// A decide reply carries DIMO's refreshed pending list (or, when stale, DIMO's new copy of one item); give it the stored
+// files too, or the file names on the cards that stay on screen stop being links after every decision.
+export function pendingReplyWithFiles(db, reply) {
+  const pending = reply?.pending;
+  if (Array.isArray(pending)) return { ...reply, pending: withPendingFiles(db, { items: pending }).items };
+  if (pending && typeof pending === 'object') return { ...reply, pending: withPendingFiles(db, { items: [pending] }).items[0] };
+  return reply;
 }

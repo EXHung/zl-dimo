@@ -917,6 +917,14 @@ dialog form { justify-content: end; }
 @keyframes sky-twinkle { 0%, 100% { opacity:.35; } 50% { opacity:1; } }
 @keyframes sky-bob-x { from { translate:0 0; } to { translate:6px 0; } }
 .hotel-facts { margin-top:var(--space-sm); margin-bottom:var(--space-sm); }
+/* Each hotel is its own card: a strong frame, a coloured title bar and clear space before the next hotel. */
+.hotel-list { padding:var(--space-lg); }
+.entry.hotel-card { padding:0; border:var(--border-width) solid var(--border-primary); border-radius:var(--radius-lg); background:var(--bg-primary); box-shadow:var(--shadow-sm); }
+.entry.hotel-card + .entry.hotel-card { margin-top:var(--space-2xl); }
+.hotel-card > .entry-top { align-items:center; padding:var(--space-md) var(--space-lg); background:var(--accent-blue); border-bottom:var(--border-width) solid var(--border-primary); border-radius:12px 12px 0 0; }
+.hotel-card > .entry-top h3 { font-size:1.125rem; }
+.hotel-card-body { padding:var(--space-md) var(--space-lg) var(--space-lg); }
+.hotel-card-body > .hotel-facts:first-child { margin-top:0; }
 .hotel-form { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap:var(--space-md); margin-top:var(--space-sm); }
 .hotel-form label { display:grid; gap:var(--space-xs); font-size:.875rem; font-weight:600; min-width:0; }
 .hotel-form .wide { grid-column:1 / -1; }
@@ -940,6 +948,9 @@ dialog form { justify-content: end; }
 .pending-card { display:grid; gap:var(--space-sm); }
 .pending-check { display:inline-flex; align-items:center; margin-right:6px; vertical-align:middle; }
 .pending-question { font-weight:600; }
+.file-link { padding: 0; border: 0; background: none; font: inherit; font-weight: inherit; color: inherit; text-align: left;
+  text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.file-link:not(:disabled):hover { color: #1d4ed8; }
 .candidate-list { display:grid; gap:var(--space-xs); }
 .candidate-option { display:flex; align-items:center; gap:var(--space-sm); padding:var(--space-sm); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); background:var(--bg-primary); cursor:pointer; }
 .dimo-hotel-search { display:flex; flex-wrap:wrap; gap:var(--space-sm); align-items:center; }
@@ -956,6 +967,8 @@ dialog form { justify-content: end; }
 .rate-sheet, .hotel-maps { padding:var(--space-sm) var(--space-md); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); background:var(--bg-primary); display:grid; gap:var(--space-xs); margin-block:var(--space-xs); }
 .rate-lines { min-width:640px; }
 .rate-lines td.num { white-space:nowrap; text-align:end; }
+/* Unit, stay and booking columns: break between words only, never inside a date. */
+.rate-lines td:nth-child(n+4):nth-child(-n+6) { overflow-wrap:normal; }
 .rate-lines tr.needs-review td { background:color-mix(in srgb, var(--bg-primary) 88%, #f0b429); }
 .rate-issues { margin:0; padding-inline-start:var(--space-lg); }
 .hotel-album { padding:var(--space-sm) var(--space-md); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); background:var(--bg-primary); display:grid; gap:var(--space-xs); margin-block:var(--space-xs); }
@@ -965,6 +978,8 @@ dialog form { justify-content: end; }
 .photo-table input { width:100%; min-width:220px; }
 .photo-thumb img { display:block; width:120px; height:80px; object-fit:cover; border-radius:var(--radius-sm); background:var(--bg-secondary, #eee); }
 #dimo-v3-export-dialog { max-width:52rem; width:min(94vw, 52rem); }
+#dimo-contract-push-dialog { max-width:52rem; width:min(94vw, 52rem); }
+.contract-push-sheets { display:flex; flex-direction:column; gap:var(--space-xs); margin:var(--space-md) 0; border:1px solid var(--line); border-radius:var(--radius-sm); padding:var(--space-sm) var(--space-md); }
 .dimo-v3-hotels { display:flex; flex-direction:column; gap:var(--space-sm); max-height:42vh; overflow:auto; margin:var(--space-md) 0; }
 .dimo-v3-hotel-row { border:1px solid var(--line); border-radius:var(--radius-sm); padding:var(--space-sm) var(--space-md); background:var(--surface-soft); display:flex; flex-direction:column; gap:var(--space-xs); }
 .dimo-v3-check { display:flex; gap:var(--space-sm); align-items:flex-start; cursor:pointer; }

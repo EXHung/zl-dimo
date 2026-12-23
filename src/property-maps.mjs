@@ -50,6 +50,35 @@ export function placeUrlIssue(value) {
   return 'maps_url_not_place';
 }
 
+const shortHosts = new Set(['maps.app.goo.gl', 'goo.gl']);
+const trackingParams = ['entry', 'g_ep', 'skid', 'g_st', 'shorturl'];
+
+// The Maps app shares short links (maps.app.goo.gl). DIMO wants the place link itself, so follow the short link's
+// redirects (at most 3, only through goo.gl to a Google Maps host) and keep the place URL without share tracking.
+// Any other link is returned as it is.
+export async function expandMapsShortLink(value, { fetchImpl = fetch, timeoutMs = 10_000 } = {}) {
+  let current;
+  try { current = new URL(value); } catch { return value; }
+  if (current.protocol !== 'https:' || !shortHosts.has(current.hostname)) return value;
+  for (let hop = 0; hop < 3; hop++) {
+    let response;
+    try {
+      response = await fetchImpl(current.href, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+    } catch { throw new Error('MAPS_SHORT_LINK_UNRESOLVED'); }
+    const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+    if (!location) throw new Error('MAPS_SHORT_LINK_UNRESOLVED');
+    const next = new URL(location, current);
+    if (next.protocol !== 'https:') throw new Error('MAPS_SHORT_LINK_UNRESOLVED');
+    if (googleHosts.has(next.hostname)) {
+      for (const key of trackingParams) next.searchParams.delete(key);
+      return next.href;
+    }
+    if (!shortHosts.has(next.hostname)) throw new Error('MAPS_SHORT_LINK_UNRESOLVED');
+    current = next;
+  }
+  throw new Error('MAPS_SHORT_LINK_UNRESOLVED');
+}
+
 const words = value => fold(String(value ?? '')).replace(/[^a-z0-9]+/gu, ' ').trim().split(' ').filter(Boolean);
 const generic = new Set(['khach', 'san', 'hotel', 'resort', 'spa', 'and', 'the', 'homestay', 'villa', 'boutique', 'tp', 'thanh', 'pho',
   'tinh', 'quan', 'huyen', 'phuong', 'xa', 'duong', 'so', 'viet', 'nam', 'vietnam', 'city', 'province', 'street', 'road', 'ward']);
@@ -99,9 +128,19 @@ export function savePropertyLocation(db, input, { engine = null } = {}) {
         }
         if (property.province_city && !contains(value.evidence.official_address, property.province_city)) issues.push('province_mismatch');
         if (property.address && !sameAddress(property.address, value.evidence.official_address)) issues.push('profile_address_mismatch');
-        // Other places with the hotel's name in the same area: the model has to tell them apart before a link is kept.
+        // Other places with the hotel's name in the same area: when the partner's contract/profile already pins
+        // the exact address (agreeing with both the official site and Maps), another branch at a different address
+        // is already ruled out and does not block matching.
+        const disambiguatedByProfile = Boolean(
+          property.address &&
+          sameAddress(property.address, value.evidence.official_address) &&
+          value.evidence.maps_address &&
+          sameAddress(property.address, value.evidence.maps_address),
+        );
         const branches = value.candidates.filter(item => contains(item.name, property.name) &&
-          (!item.url || item.url !== value.google_maps_url) && (!item.address || !sameAddress(item.address, value.evidence.maps_address ?? '')));
+          (!item.url || item.url !== value.google_maps_url) &&
+          (!item.address || !sameAddress(item.address, value.evidence.maps_address ?? '')) &&
+          !(disambiguatedByProfile && item.address && !sameAddress(item.address, property.address)));
         if (branches.length) issues.push('maps_other_branches');
       }
     }

@@ -176,5 +176,18 @@
       </div>
     </form>
   </dialog>
+  <dialog id="dimo-contract-push-dialog" aria-labelledby="dimo-contract-push-title">
+    <div class="panel-head"><h2 id="dimo-contract-push-title">Đẩy hợp đồng lên DIMO</h2></div>
+    <form id="dimo-contract-push-form">
+      <p class="subtle">Tool xuất hợp đồng CSV v3 của khách sạn, gửi DIMO xem thử trước. Chỉ khi bạn bấm Xác nhận, đúng tệp đã xem thử mới được nhập.</p>
+      <div id="dimo-contract-push-body"></div>
+      <div id="dimo-contract-push-result" class="dimo-v3-result" role="status" aria-live="polite"></div>
+      <div class="actions">
+        <button id="dimo-contract-push-cancel" class="button outline" type="button">Đóng</button>
+        <button id="dimo-contract-push-preview" class="button secondary" type="submit">Xem thử trên DIMO</button>
+        <button id="dimo-contract-push-confirm" class="button" type="button" disabled>Xác nhận nhập lên DIMO</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

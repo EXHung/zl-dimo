@@ -40,8 +40,13 @@ export function roomPhotoPrompt({ rooms, facts, photos }) {
     '- Mỗi ảnh đúng một nhãn, confidence từ 0 đến 1, reason tiếng Việt ngắn (dưới 200 ký tự) nêu điều thấy trong ảnh và tín hiệu tên thư mục/tệp.',
     '- Tín hiệu mạnh: tên thư mục con hoặc tên tệp trùng tên hạng phòng. Những gì thấy trong ảnh (số giường, hướng nhìn, ban công, bồn tắm) không được mâu thuẫn với hạng phòng.',
     '- Tên thư mục và nội dung ảnh mâu thuẫn nhau: ' + NO_ROOM + '.',
-    '- Luôn ' + NO_ROOM + ': sảnh, hồ bơi, nhà hàng, spa, mặt tiền, bãi biển, khu chung; sơ đồ, logo, ảnh mà chữ hay bảng giá là chủ thể (dòng chú thích hoặc watermark nhỏ trên ảnh phòng thì không tính); ảnh có người là chủ thể; ảnh mờ hoặc tối; ' +
+    '- Luôn ' + NO_ROOM + ': sảnh, hồ bơi, nhà hàng, spa, mặt tiền, bãi biển, khu chung; sơ đồ, logo, bảng giá, ảnh chỉ có chữ mà không thấy phòng (tên hạng phòng, chú thích hay watermark trên ảnh phòng thì không tính); ảnh có người là chủ thể; ảnh mờ hoặc tối; ' +
       'ảnh phòng tắm hay chi tiết nhỏ không nằm trong thư mục của một hạng phòng cụ thể.',
+    // Operator, 17/12/2026: a card that names the room type ("HẠNG JUNIOR") over pictures of that room is a room photo;
+    // the same card with the hotel front or another area in one of its pictures is not.
+    '- Ảnh ghép nhiều khung hoặc ảnh có chữ ghi tên hạng phòng (ví dụ "HẠNG JUNIOR", diện tích, giường): đây là ảnh giới thiệu hạng phòng, chữ chỉ để nhận biết hạng phòng, không phải ảnh quảng cáo. ' +
+      'Xem TỪNG khung: nếu mọi khung đều là bên trong hạng phòng đó (giường, phòng tắm, ban công, góc nhìn từ phòng, đồ dùng trong phòng) và chữ không mâu thuẫn với thư mục, thì xếp vào hạng phòng đó như ảnh thường (scene room_overview). ' +
+      'Chỉ cần một khung là mặt tiền, toàn cảnh bên ngoài khách sạn, sảnh, hồ bơi, nhà hàng hay khu chung, hoặc chữ ghi hạng phòng khác, thì ' + NO_ROOM + ' (scene exterior hoặc common_area) và nêu khung đó trong reason.',
     '- Không chắc thì để confidence thấp; chỉ ảnh từ 0.8 trở lên mới được đề xuất gửi.',
     '- scene: room_overview (toàn cảnh phòng, thấy rõ giường), room (góc khác của phòng), bathroom, detail (chi tiết nhỏ), common_area, exterior, text_or_logo, person, other.',
     '- blurry_or_dark: true khi ảnh mờ, nhòe hoặc quá tối.',

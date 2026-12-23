@@ -20,6 +20,7 @@ import { readCodexRateLimits } from './codex-quota.mjs';
 import { fetchOpenMeteo } from './weather.mjs';
 import { importSupplierMail,listSupplierMail } from './supplier-mail.mjs';
 import { getRateSheet, listRateSheets, queueMailFiles, setMailAi, verifyRateSheet } from './rate-sheets.mjs';
+import { answerHotelHold, dimoHotelHolds } from './hotel-names.mjs';
 import { runGmailScan } from './gmail-scan.mjs';
 import { excludedGroupKey } from './group-exclusions.mjs';
 import { createWorkBrowser, dashboardChromeProfile, desktopChromeExecutable, launchVisibleChrome, workChromeProfile } from './work-browser.mjs';
@@ -28,14 +29,17 @@ import { buildReport, renderReport, writeReport } from './reporting.mjs';
 import { codeStamp, json, localDate, nativeCommand, parse, paths, project } from './runtime.mjs';
 import { defaultWebSelectors, identifyGroup, WebCollector, interactiveLogin, loadWebSelectors, webSelectors } from './web.mjs';
 import { createDimoSecretStore } from './dimo-secret.mjs';
-import { connectDimo, dimoClient, disconnectDimo, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
+import { checkTypedDimoHotels, connectDimo, dimoClient, disconnectDimo, dimoPendingLog, fetchDimoPending, getDimoConnection, pushToDimo } from './dimo-sync.mjs';
 import { createDriveClient, driveSignIn, driveTokenProvider } from './gdrive.mjs';
+import { createSharePointClient } from './sharepoint.mjs';
 import { createImageWorker } from './photo-images.mjs';
 import { codexRoomClassifier } from './room-photo-ai.mjs';
 import { editRoomPhotoPlan, roomPhotoState, runRoomPhotoTask, setPropertyAlbum } from './room-photos.mjs';
 import { exportHotelsV3Csv, replacementsFilenameFor } from './dimo-v3-export.mjs';
-import { listOfferPosts, offerPostAction, publishOfferPosts, refreshOfferPosts, refreshOfferPostStatuses, setOfferPublish,
+import { pushContractV3 } from './dimo-v3-push.mjs';
+import { listOfferPosts, offerPostAction, publishOfferPosts, refreshOfferPosts, refreshOfferPostStatuses, resendOfferPostsWithPlaces, sharpenOfferImages, setOfferPublish,
   setOfferPublishingPaused } from './offer-posts.mjs';
+import { offerPlacesReport, savePlaceLookup } from './offer-places.mjs';
 
 const textOption = {type: 'string'};
 const flagOption = {type: 'boolean'};
@@ -53,7 +57,9 @@ const { positionals: [command = 'help', action], values: options } = parseArgs({
     url: textOption, key: textOption, 'dry-run': flagOption, help: flagOption,
     hotel: textOption, ids: textOption, room: textOption, note: textOption, skip: flagOption,
     'target-hotel-id': textOption, 'expected-name': textOption, out: textOption, previous: textOption,
-    label: textOption, state: textOption, 'show-sender': flagOption, 'hide-sender': flagOption,
+    label: textOption, state: textOption, 'show-sender': flagOption, 'hide-sender': flagOption, ref: textOption, separate: flagOption,
+    source: { type: 'string', multiple: true }, unsure: textOption, place: textOption, minutes: textOption,
+    sheets: textOption, reviewed: flagOption, sha256: textOption,
   },
 });
 
@@ -91,7 +97,9 @@ const help = `DIMO Zalo Intelligence
   analyze --live [--data-dir PATH]   (phân tích hàng đợi bằng model đã chọn, như sau một lượt quét)
   report [--from YYYY-MM-DD --through YYYY-MM-DD --group ID --property NAME --location NAME --format md|json|csv --save]
   ocr --id ID [--languages vie+eng]
-  dimo status|connect|disconnect|push|pending [--live] [--url URL] [--dry-run] [--confirmed]
+  dimo status|connect|disconnect|push|pending|holds [--live] [--url URL] [--dry-run] [--confirmed]
+  dimo pending-log [--days 7] [--live]   (các mục DIMO hỏi xác nhận trong N ngày, kèm quyết định đã có trong tool)
+  dimo hold --ref HOTEL_REF --hotel DIMO_HOTEL_ID|--separate --confirmed   (trả lời khách sạn bị giữ vì giống khách sạn đã có trên DIMO)
   drive login|status|logout   (Google Drive chỉ đọc; login cần DIMO_GDRIVE_CLIENT_ID và DIMO_GDRIVE_CLIENT_SECRET)
   photos album --property ID --url DRIVE_FOLDER_URL | photos list --property ID
   photos scan|classify|refresh --property ID [--hotel DIMO_HOTEL_ID] | photos send --property ID [--ids 1,2] --confirmed
@@ -100,7 +108,12 @@ const help = `DIMO Zalo Intelligence
   offers enable|disable --group ID [--label "TÊN NGUỒN"] [--show-sender|--hide-sender] --confirmed
   offers stop|publish|retract --id POST_ID --confirmed   (bài ưu đãi nguyên văn)
   offers pause|resume --confirmed | offers sync --confirmed   (đăng/thu hồi trên DIMO bằng khóa đã lưu)
+  offers sharpen-images [--dry-run] [--minutes N] --confirmed   (một lần: lấy ảnh lớn từ trình xem Zalo cho bài còn hạn, gửi lại bài có ảnh lớn hơn)
+  offers resend-places [--dry-run] --confirmed   (gửi lại bài đã đăng còn hạn, version+1, nội dung giữ nguyên, kèm places)
+  offers places [--limit N]   (địa điểm tool sẽ gắn cho các bài còn hạn mới nhất; chỉ xem, không gửi)
+  offers place-lookup --hotel "TÊN" (--place "Phú Quốc" --source URL [--source URL] [--ref prop:...] | --unsure "LÝ DO") --confirmed
   dimo export-v3 --id PROPERTY_ID [--target-hotel-id ID --expected-name NAME] [--previous FILE] [--out FILE]
+  dimo push-v3 --id PROPERTY_ID [--sheets 57,58] [--reviewed] (--dry-run | --sha256 SHA256_CỦA_LẦN_XEM_THỬ --confirmed)   (hợp đồng CSV v3 qua API; --reviewed chỉ khi người vận hành đã xem hợp đồng)
   backup | restore --file BACKUP_DIRECTORY --data-dir NEW_DIRECTORY --confirmed
   mcp
 Tùy chọn chung: --live, --data-dir ABSOLUTE_PATH. Mặc định dùng kho synthetic riêng.
@@ -584,11 +597,21 @@ async function run() {
           out(await pushToDimo(db, dirs, secretStore, { dryRun: Boolean(options['dry-run']) }));
         } else if (action === 'pending') {
           out(await fetchDimoPending(db, secretStore));
+        } else if (action === 'pending-log') {
+          out(dimoPendingLog(db, { days: z.coerce.number().int().min(1).max(30).parse(options.days ?? 7) }));
+        } else if (action === 'holds') {
+          out(dimoHotelHolds(db));
+        } else if (action === 'hold') {
+          confirmed();
+          // Exactly one answer: the DIMO hotel it is, or --separate for a hotel different from every one shown.
+          if (!options.ref || Boolean(options.hotel) === Boolean(options.separate)) throw new Error('HOLD_ANSWER_REQUIRED');
+          out(answerHotelHold(db, { ref: String(options.ref), hotelId: options.separate ? null : String(options.hotel) }));
         } else if (action === 'export-v3') {
           const propId = requireId('id');
           const overrides = options['target-hotel-id'] || options['expected-name']
             ? { [propId]: { targetHotelId: options['target-hotel-id'], expectedName: options['expected-name'] } }
             : {};
+          await checkTypedDimoHotels(db, secretStore, overrides);
           const previousCsv = options.previous ? readFileSync(options.previous, 'utf8') : null;
           const res = exportHotelsV3Csv(db, { propertyIds: [propId], targetOverrides: overrides, previousCsv });
           if (res.ok && options.out) {
@@ -611,6 +634,16 @@ async function run() {
             out(res);
             if (!res.ok) process.exitCode = 1;
           }
+        } else if (action === 'push-v3') {
+          const dryRun = Boolean(options['dry-run']);
+          if (!dryRun) confirmed();
+          out(await pushContractV3(db, secretStore, {
+            property_id: requireId('id'),
+            ...(options.sheets ? { sheet_ids: String(options.sheets).split(',').map(Number) } : {}),
+            reviewed: Boolean(options.reviewed),
+            dry_run: dryRun,
+            ...(dryRun ? {} : { sha256: String(options.sha256 ?? ''), confirmed: true }),
+          }));
         } else throw new Error('UNKNOWN_DIMO_COMMAND');
         break;
       }
@@ -644,6 +677,7 @@ async function run() {
           out(await runRoomPhotoTask(db, dirs, { task: action, propertyId: requireId('property'), ids,
             hotelId: options.hotel ? z.string().min(1).max(100).parse(String(options.hotel)) : null,
             makeDrive: async () => createDriveClient({ token: driveTokenProvider({ secretStore: createDimoSecretStore(dirs, { purpose: 'gdrive' }) }) }),
+            makeSharePoint: () => createSharePointClient(),
             makeImages: () => createImageWorker(),
             makeClient: () => dimoClient(db, secretStore),
             makeClassifier: () => codexRoomClassifier(db),
@@ -669,6 +703,38 @@ async function run() {
         } else if (action === 'pause' || action === 'resume') {
           confirmed();
           out(setOfferPublishingPaused(db, action === 'pause'));
+        } else if (action === 'places') {
+          out(offerPlacesReport(db, { limit: options.limit === undefined ? 30 : limited() }));
+        } else if (action === 'place-lookup') {
+          confirmed();
+          out(savePlaceLookup(db, { hotel: options.hotel, place: options.place ?? null, sources: options.source ?? [],
+            ref: options.ref ?? null, unsure: options.unsure ?? null }));
+        } else if (action === 'sharpen-images') {
+          const dryRun = Boolean(options['dry-run']);
+          if (!dryRun) confirmed();
+          const minutes = options.minutes === undefined ? 10 : z.coerce.number().int().min(1).max(120).parse(options.minutes);
+          const client = dryRun ? {} : await dimoClient(db, createDimoSecretStore(dirs));
+          const web = new WebCollector(dirs, loadWebSelectors(dirs), setting(db, 'account_id'));
+          const message = db.prepare('SELECT source_key,group_id FROM messages WHERE id=?');
+          const approved = db.prepare("SELECT * FROM groups WHERE id=? AND state='active' AND open_approved=1");
+          const fetchImage = async ({ attachment }) => {
+            const row = message.get(attachment.message_id);
+            const group = row && approved.get(row.group_id);
+            if (!group || !row.source_key.startsWith('id:')) return { reason: 'GROUP_NOT_APPROVED' };
+            try { return await web.saveImage(group, row.source_key.slice(3), attachment.slot); }
+            catch (error) {
+              web.openGroupId = null;
+              return { reason: /^[A-Z][A-Z0-9_]{2,70}$/u.test(error.message) ? error.message : 'VIEWER_ERROR' };
+            }
+          };
+          try {
+            out(await sharpenOfferImages(db, dirs, { client, fetchImage, dryRun, deadline: Date.now() + minutes * 60_000 }));
+          } finally { await web.close().catch(() => {}); }
+        } else if (action === 'resend-places') {
+          const dryRun = Boolean(options['dry-run']);
+          if (!dryRun) confirmed();
+          const client = dryRun ? {} : await dimoClient(db, createDimoSecretStore(dirs));
+          out(await resendOfferPostsWithPlaces(db, dirs, { client, dryRun }));
         } else if (action === 'sync') {
           confirmed();
           const client = await dimoClient(db, createDimoSecretStore(dirs));

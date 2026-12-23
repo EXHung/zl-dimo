@@ -98,6 +98,9 @@ export function createDimoClient({
         if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
           if (typeof detail.error === 'string' && detail.error) code = detail.error;
           if (typeof detail.message === 'string' && detail.message) dimoMessage = detail.message;
+        } else if (typeof detail === 'string' && detail.trim()) {
+          // Older DIMO decision errors gave a plain sentence as "detail" (409 "Document version đã được gắn với entity").
+          dimoMessage = detail.trim().slice(0, 500);
         } else if (response.status === 422 && Array.isArray(detail)) {
           code = 'INVALID_REQUEST';
           dimoMessage = 'Dữ liệu gửi lên DIMO chưa đúng định dạng kỹ thuật.';
@@ -148,8 +151,12 @@ export function createDimoClient({
   return {
     baseUrl: root,
     getMe: options => request('GET', '/me', options),
-    searchHotels: ({ search = '', province = '', page = 1, per_page = 20 } = {}, options) =>
-      request('GET', '/hotels', { ...options, query: { search, province, page, per_page } }),
+    // price_status: comma-separated DIMO statuses; next_year_ready: true/false. Both are optional additive filters.
+    searchHotels: ({ search = '', province = '', page = 1, per_page = 20, price_status = null, next_year_ready = null } = {}, options) =>
+      request('GET', '/hotels', { ...options, query: {
+        search, province, page, per_page, price_status,
+        next_year_ready: typeof next_year_ready === 'boolean' ? String(next_year_ready) : null,
+      } }),
     pushSync: (payload, options) => {
       const size = Buffer.byteLength(JSON.stringify(payload), 'utf8');
       if (size > MAX_PUSH_PAYLOAD_BYTES) {
@@ -166,6 +173,8 @@ export function createDimoClient({
       request('POST', '/sync/pending/' + encodeURIComponent(pendingId) + '/decision', { ...options, body: payload }),
     decidePendingBatch: (decisions, options) =>
       request('POST', '/sync/pending/decisions', { ...options, body: { decisions } }),
+    // Contract CSV v3 (contract 3.16): { filename, csv, verification: 'verified'|'unverified', dry_run }.
+    pushContractV3: (payload, options) => request('POST', '/sync/contracts-v3', { ...options, body: payload }),
     uploadContract: (uploadId, bytes, options) =>
       request('PUT', '/sync/contracts/' + encodeURIComponent(uploadId), { ...options, body: bytes, binary: true }),
     listPromotions: ({ updated_since = null, namespace = null } = {}, options) =>
@@ -176,7 +185,7 @@ export function createDimoClient({
     uploadRoomPhoto: (hotelId, fields, options) => {
       const form = new FormData();
       form.append('file', new Blob([fields.bytes], { type: fields.mime }), fields.filename);
-      for (const key of ['room_name', 'ref', 'source_sha256', 'source_url', 'note']) {
+      for (const key of ['room_name', 'ref', 'source_sha256', 'source_url', 'note', 'verification']) {
         if (fields[key] !== undefined && fields[key] !== null && fields[key] !== '') form.append(key, String(fields[key]));
       }
       return request('POST', '/hotels/' + encodeURIComponent(hotelId) + '/room-photos', { ...options, form, photo: true });

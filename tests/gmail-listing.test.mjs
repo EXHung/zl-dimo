@@ -24,6 +24,16 @@ test('price-request threads are recognised and partner replies with prices count
   assert.equal(reply('Giá 2tr/khách cho đoàn trên 20 khách.').category, 'quote_reply');
   assert.equal(reply('Dạ em gửi giá trong hôm nay ạ.').category, 'price_request_reply_no_price');
   assert.equal(reply('Em gửi bảng giá', { attachments: [{ name: 'Bảng giá đoàn.pdf' }] }).category, 'rate_sheet_or_promo');
+  // A rate sheet sent as a Google Drive folder link, with no attachment and no figure in the text.
+  const drive = [{ href: 'https://drive.google.com/drive/u/0/folders/sample-folder' }];
+  assert.equal(reply('Kính gửi Quý Công ty, chúng tôi xin gửi chính sách giá dành cho đại lý.\nBảng giá:', { links: drive }).category,
+    'rate_sheet_or_promo');
+  assert.equal(reply('Hình ảnh phòng nghỉ của khách sạn.', { links: drive }).category, 'price_request_reply_no_price');
+  // Hotel newsletters whose offers are pictures: the English promotion wording in the subject is enough.
+  const newsletter = classifyEmailMessage({ senderEmail: 'news@mailer.example', senderName: 'Khách sạn Mẫu',
+    subject: 'Greetings from Sample Hotel | December Special Promotions', bodyText: 'View email in browser', attachments: [], links: [] });
+  assert.equal(newsletter.relevant, true);
+  assert.equal(newsletter.category, 'quote_or_policy');
   // Cruise and group-rate wording is now a travel signal outside price-request threads too.
   assert.equal(classifyEmailMessage({ senderEmail: 'sales@cruise.example', subject: 'Giá đoàn du thuyền 2027',
     bodyText: 'Giá đoàn 1.200.000 VND/khách', attachments: [], links: [] }).relevant, true);
@@ -45,9 +55,12 @@ function fakeGmail({ threads, slowRows = true }) {
 <div role="button" aria-label="Cũ hơn" aria-disabled="true"></div>
 <script>
 const rows = ${JSON.stringify(rows)}; const views = ${JSON.stringify(views)};
+const drafts = ${JSON.stringify(threads.filter(thread => thread.draft).map(thread => thread.id))};
 const view = document.getElementById('view');
 const render = () => {
   const hash = decodeURIComponent(location.hash);
+  // Like Gmail, a thread with only an unsent draft opens the compose window instead of the thread.
+  if (drafts.includes(hash.slice(5))) { location.replace('#all?compose=draft1'); return; }
   if (hash.startsWith('#all/')) { view.innerHTML = views[hash.slice(5)] ?? ''; return; }
   if (!hash.startsWith('#search/')) { view.innerHTML = ''; return; }
   if (hash.includes('in:spam')) { setTimeout(() => { view.innerHTML = '<table><tr><td class="TC">Không có thư</td></tr></table>'; }, 200); return; }
@@ -107,6 +120,8 @@ test('Gmail listing waits for the real results and a scan reads DIMO price reque
     { id: 'chat', subject: 'Hẹn gặp tuần sau', from: 'friend@example.com', messages: [
       { id: 'm-chat', from: 'friend@example.com', date: gmailDate(5), body: 'Hẹn cà phê nhé.' },
       { id: 'm-chat-undated', from: 'friend@example.com', date: 'không rõ', body: 'Hẹn lúc khác.' }] },
+    { id: 'draft-only', subject: 'Dimo Travel _ Xin giá lữ hành', from: mailbox, draft: true, messages: [
+      { id: 'm-draft', from: mailbox, date: gmailDate(2), body: '' }] },
   ];
   const context = await browser.newContext();
   const images = { 'rate.png': png(600, 400), 'banner.png': png(1297, 160) };
@@ -119,7 +134,7 @@ test('Gmail listing waits for the real results and a scan reads DIMO price reque
 
   // Listing returns every visible result once the list has settled, never the hidden rows of another view.
   const listed = await listThreadsInSearch(page, 'after:2026/11/01', 0, { referenceNow: new Date() });
-  assert.deepEqual(listed.map(thread => thread.threadId), ['request-only', 'request-answered', 'request-with-rates', 'promo', 'chat']);
+  assert.deepEqual(listed.map(thread => thread.threadId), ['request-only', 'request-answered', 'request-with-rates', 'promo', 'chat', 'draft-only']);
 
   const workBrowser = { withHeadless: async task => task(context) };
   const result = await runGmailScan(db, dirs, workBrowser, { mode: 'custom', unit: 'days', value: 3, indexSheets: false });
@@ -152,7 +167,9 @@ test('Gmail listing waits for the real results and a scan reads DIMO price reque
     .all('m-promo').map(row => ({ ...row }));
   assert.deepEqual(files, [{ name: 'Ảnh trong thư 1.png', mime: 'image/png', bytes: images['rate.png'].length }]);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM supplier_mail_records').get().count, 0);
+  // The user's own unsent draft is skipped, not reported as a thread that failed to open.
   assert.deepEqual(result.failedReads, []);
+  assert.equal(result.draftThreads, 1);
 });
 
 test('photos of rate tables are accepted only when the bytes are really JPEG or PNG', t => {

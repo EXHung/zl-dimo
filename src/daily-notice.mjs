@@ -1,10 +1,11 @@
 import { setting } from './database.mjs';
-import { queryPromotions } from './extraction.mjs';
+import { OFFER_MIN_CONFIDENCE } from './offer-posts.mjs';
+import { hasTable } from './properties.mjs';
 import { dateWindow, localDate, parse, timeZone } from './runtime.mjs';
 import { hasColumn, hasMailTables, mailProgramKey, mailScanSnapshot, mailValidity } from './supplier-mail.mjs';
 
 // Daily "new offers" notice for the team chat. It covers offers DIMO first stored on the given Vietnam day,
-// from Zalo (promotion created) and supplier email (promotion record stored), and says whether each source was scanned.
+// from Zalo (verbatim offer post stored) and supplier email (promotion record stored), and says whether each source was scanned.
 
 const maxEntries = 40;
 const day = value => value ? value.split('-').reverse().join('/') : null;
@@ -48,30 +49,24 @@ function gmailScan(db, start, until) {
   return { configured: true, lastAt, today: Boolean(lastAt) && lastAt >= start && lastAt < until };
 }
 
+// Zalo offers are the verbatim posts first stored that day: hotel names from the analysis, the opening line as the partner
+// wrote it, and the deadline. A post held as an agent rate or for low confidence, stopped or withdrawn is not news.
 function zaloOffers(db, date, start, until) {
-  const names = new Map(db.prepare("SELECT id,name FROM groups WHERE state='active'").all().map(row => [row.id, row.name]));
-  const created = db.prepare(`SELECT v.promotion_id AS id,MIN(v.recorded_at) AS at FROM promotion_versions v
-    JOIN promotions p ON p.id=v.promotion_id JOIN groups g ON g.id=p.group_id
-    WHERE v.change_type='created' AND v.recorded_at>=? AND v.recorded_at<? AND g.state='active'
-    GROUP BY v.promotion_id ORDER BY at,id`).all(start, until);
-  const offers = [];
-  for (const { id, at } of created) {
-    const [item] = queryPromotions(db, { id, limit: 1, asOf: date });
-    if (!item || !['active', 'unknown'].includes(item.status)) continue;
-    const rules = item.conditions ?? {};
-    const stays = [...new Set(item.rates.map(rate => rangeText(rate.stay_start, rate.stay_end)))];
-    const units = [...new Set(item.rates.map(rate => rate.unit).filter(Boolean))];
-    offers.push({
-      source: 'zalo', at, property: item.property ?? 'Chưa rõ khách sạn', title: item.title ?? null,
-      amount: rules.discount_percent != null ? 'Giảm ' + rules.discount_percent + '%'
-        : priceText(item.rates, units.length === 1 ? units[0] : null) ?? 'Chưa nêu giá',
-      booking: item.booking_end ? 'Đặt đến ' + day(item.booking_end)
-        : rules.offer_valid_through ? 'Áp dụng đến ' + day(rules.offer_valid_through) : null,
-      stay: stays.length === 1 && stays[0] ? 'Ở ' + stays[0] : null,
-      origin: item.supplier || names.get(item.group_id) || 'Zalo',
-    });
-  }
-  return offers;
+  if (!hasTable(db, 'offer_posts')) return [];
+  const rows = db.prepare(`SELECT p.*,g.name AS group_name,g.supplier AS group_supplier FROM offer_posts p JOIN groups g ON g.id=p.group_id
+    WHERE g.state='active' AND p.ai_label='offer_post' AND p.ai_confidence>=? AND p.state NOT IN ('stopped','retracting','retracted')
+      AND (p.block_reason IS NULL OR p.block_reason='NOT_ENABLED') AND p.created_at>=? AND p.created_at<?
+    ORDER BY p.created_at,p.id`).all(OFFER_MIN_CONFIDENCE, start, until);
+  return rows.filter(row => !row.booking_to || row.booking_to >= date).map(row => {
+    const hotels = [...new Set(parse(row.hotel_hints ?? '[]').map(hint => hint.name))];
+    const opening = String(row.text_verbatim ?? '').split('\n').map(line => line.trim()).find(Boolean) ?? null;
+    return {
+      source: 'zalo', at: row.created_at, property: hotels.join(', ') || 'Chưa rõ khách sạn',
+      title: opening && opening.length > 120 ? opening.slice(0, 119).trimEnd() + '…' : opening, amount: null,
+      booking: row.booking_to ? 'Đặt đến ' + day(row.booking_to) : null, stay: row.stay_to ? 'Ở đến ' + day(row.stay_to) : null,
+      origin: row.group_supplier || row.group_name || 'Zalo',
+    };
+  });
 }
 
 function emailOffers(db, date, start, until) {
@@ -143,7 +138,8 @@ export function buildDailyNotice(db, { date = localDate() } = {}) {
   const heading = '🔔 DIMO TRAVEL · ƯU ĐÃI MỚI ' + day(date);
   info.total = 'Tổng cộng ' + offers.length + ' ưu đãi mới (Zalo ' + counts.zalo + ' · Email ' + counts.email + ').';
   const text = [heading, ...shown.flatMap(item => [
-    '', '🏨 ' + item.number + '. ' + item.property + (item.title ? ' — ' + item.title : ''), '💰 ' + item.amount,
+    '', '🏨 ' + item.number + '. ' + item.property + (item.title ? ' — ' + item.title : ''),
+    ...(item.amount ? ['💰 ' + item.amount] : []),
     ...(item.dates ? ['📅 ' + item.dates] : []),
   ]), ...(more ? ['', '… và ' + more + ' ưu đãi khác.'] : [])].join('\n');
   return { date, state: 'new', scans, pending, offers: shown, counts, reminder: null, heading, more, info, text };

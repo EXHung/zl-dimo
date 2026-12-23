@@ -4,6 +4,7 @@ import { chromium } from 'playwright';
 import { z } from 'zod';
 import { fault, formatMessage, identifier, timestamp } from './collector.mjs';
 import { dateWindow, isContact, maxAttachment, parse, privateDirectory, sha256 } from './runtime.mjs';
+import { sniffImage } from './photo-images.mjs';
 
 export const zaloUrl = 'https://chat.zalo.me/';
 const origin = new URL(zaloUrl).origin;
@@ -49,16 +50,27 @@ export const webSelectors = z.strictObject({
   documentSize: css.optional(),
   documentDownload: css.optional(),
   caption: css.optional(),
+  // Zalo's photo viewer (its close button shows it is open) and the label of its "Lưu về máy" button: a photo is saved
+  // from there at full size. Without them the preview shown in the chat is kept, as before.
+  imageViewer: css.optional(),
+  imageViewerSave: z.string().min(2).max(60).optional(),
   attachmentOrigins: z.array(cdnOrigin).max(8).default([]),
 }).refine(s => s.zaloMessageIds ? !!s.activeGroup && !!s.panelTitle && s.messageIdAttribute === 'data-qid'
   : !!s.panelGroupIdAttribute, 'Group identity selectors are required');
 
 export function loadWebSelectors(dirs) {
+  let config;
   try {
-    return webSelectors.parse(parse(readFileSync(dirs.config, 'utf8')));
+    config = webSelectors.parse(parse(readFileSync(dirs.config, 'utf8')));
   } catch {
     throw fault('WEB_SELECTORS_REQUIRED');
   }
+  // A saved Zalo selector file from before the photo viewer was used takes the viewer selectors from the defaults.
+  if (config.zaloMessageIds && !config.imageViewer && !config.imageViewerSave) {
+    const { imageViewer, imageViewerSave } = defaultWebSelectors();
+    return { ...config, imageViewer, imageViewerSave };
+  }
+  return config;
 }
 
 // 1–1 chats share the conversation list with groups. Older saved selector files have no contactRow: the default below
@@ -80,6 +92,14 @@ export async function launchProfile(dirs, headless, { acceptDownloads = false, v
     // The code stays generic; the shared Chrome of the Mac dashboard reads the cause to say why.
     throw Object.assign(fault('BROWSER_UNAVAILABLE'), { cause: error });
   }
+}
+
+// The page is not on Zalo Web. Chrome shows its own error page (chrome-error://chromewebdata/) when a load fails for lack
+// of network or an unreachable server: that is OFFLINE, retried by the next round, not a foreign page that stops the scan.
+export function offZaloFault(url) {
+  if (url.protocol === 'chrome-error:') return 'OFFLINE';
+  if (url.protocol === 'https:' && ['id.zalo.me', 'account.zalo.me'].includes(url.hostname)) return 'LOGIN_REQUIRED';
+  return 'WEB_ORIGIN_UNEXPECTED';
 }
 
 async function loadHome(page) {
@@ -148,7 +168,8 @@ export class WebCollector {
       return;
     }
     // Downloads are accepted only for the "Lưu về máy" button of a file in an approved group (see readAttachment).
-    this.context = await launchProfile(this.dirs, true, { acceptDownloads: Boolean(this.config.documentDownload) });
+    this.context = await launchProfile(this.dirs, true,
+      { acceptDownloads: Boolean(this.config.documentDownload || this.config.imageViewerSave) });
     this.page = this.context.pages()[0] ?? await this.context.newPage();
     await loadHome(this.page);
   }
@@ -156,12 +177,7 @@ export class WebCollector {
   async ensureSession() {
     await this.connect();
     let url = new URL(this.page.url());
-    if (url.origin !== origin) {
-      if (url.protocol === 'https:' && ['id.zalo.me','account.zalo.me'].includes(url.hostname)) {
-        throw fault('LOGIN_REQUIRED');
-      }
-      throw fault('WEB_ORIGIN_UNEXPECTED');
-    }
+    if (url.origin !== origin) throw fault(offZaloFault(url));
     const s = this.config;
     const located = key => this.page.locator(s[key]).first();
     const visible = key => s[key] ? located(key).isVisible() : false;
@@ -170,12 +186,7 @@ export class WebCollector {
         .some(selector => document.querySelector(selector)?.getClientRects().length);
     }, s, { timeout: 25000 }).catch(() => {});
     url = new URL(this.page.url());
-    if (url.origin !== origin) {
-      if (url.protocol === 'https:' && ['id.zalo.me','account.zalo.me'].includes(url.hostname)) {
-        throw fault('LOGIN_REQUIRED');
-      }
-      throw fault('WEB_ORIGIN_UNEXPECTED');
-    }
+    if (url.origin !== origin) throw fault(offZaloFault(url));
     if (await visible('restricted')) throw fault('ACCOUNT_RESTRICTED');
     if (await visible('login')) throw fault('LOGIN_REQUIRED');
     if (await visible('disconnected') || !(await this.page.evaluate(() => navigator.onLine))) throw fault('OFFLINE');
@@ -403,7 +414,48 @@ export class WebCollector {
     return webHistory ? { rows, webHistory } : { rows };
   }
 
+  // The full-size copy of one photo already stored: opens the approved group, scrolls back to the message (Zalo
+  // message id) and saves the photo from Zalo's viewer. Returns { bytes, mime } or { reason }.
+  async saveImage(group, sourceId, index = 0) {
+    const s = this.config;
+    if (!s.imageViewer || !s.imageViewerSave || !s.zaloMessageIds) return { reason: 'VIEWER_NOT_CONFIGURED' };
+    if (!ownMessage(sourceId, group.id, isContact(group))) return { reason: 'OTHER_CHAT' };
+    if (this.openGroupId !== group.id) {
+      await this.snapshot(group);
+      this.openGroupId = group.id;
+    }
+    const row = this.page.locator(s.messagePanel).locator('[' + s.messageIdAttribute + '="' + sourceId + '"]');
+    const container = this.page.locator('#messageViewContainer');
+    const sentAt = Number(/@(\d{13})_/u.exec(sourceId)?.[1]);
+    // Back through the history with the mouse wheel, as a person would: Zalo loads older messages only on a wheel at
+    // the top. Stops when the message shows up, when older messages than it are on screen, or when nothing more loads.
+    const oldest = () => this.page.evaluate(([panel, attribute]) => {
+      const times = [...document.querySelectorAll(panel + ' [' + attribute + ']')]
+        .map(node => Number(/@(\d{13})_/u.exec(node.getAttribute(attribute))?.[1])).filter(Number.isFinite);
+      return times.length ? Math.min(...times) + ':' + times.length : 'none';
+    }, [s.messagePanel, s.messageIdAttribute]);
+    // Already scrolled past it (an earlier photo was older): start again from the latest messages.
+    if (!await row.count() && Number(String(await oldest()).split(':')[0]) < sentAt) await this.snapshot(group);
+    let previous = null;
+    let still = 0;
+    for (let pass = 0; pass < 600 && !await row.count(); pass++) {
+      const box = await container.boundingBox();
+      if (!box) break;
+      await this.page.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
+      await this.page.mouse.wheel(0, -600);
+      await this.page.waitForTimeout(500);
+      const shape = await oldest();
+      if (Number.isFinite(sentAt) && Number(shape.split(':')[0]) < sentAt - 60_000 && !await row.count()) break;
+      still = shape === previous ? still + 1 : 0;
+      if (still >= 40) break;
+      previous = shape;
+    }
+    if (!await row.count()) return { reason: 'MESSAGE_NOT_FOUND' };
+    return saveImageFromViewer(this.page, s, sourceId, index);
+  }
+
   async close() {
+    this.openGroupId = null;
     const context = this.context;
     this.page = null;
     this.context = null;
@@ -473,8 +525,8 @@ function browserSnapshot({ s, id, origin, checkOnly, expectedTitle, contact }) {
       const ownBubble = bubble && bubble.querySelectorAll(s.messageRow).length === 1 ? bubble : row;
       const caption = !text && s.caption && !recalled ? [...ownBubble.querySelectorAll(s.caption)]
         .map(element => element.innerText?.trim()).filter(Boolean).join('\n') || null : null;
-      const images = s.image && !recalled ? [...row.querySelectorAll(s.image)].slice(0, 8).map(element => ({
-        kind: 'image', url: element.currentSrc || element.src || null, elementId: element.id || null,
+      const images = s.image && !recalled ? [...row.querySelectorAll(s.image)].slice(0, 8).map((element, elementIndex) => ({
+        kind: 'image', url: element.currentSrc || element.src || null, elementId: element.id || null, elementIndex,
       })) : [];
       if (s.zaloMessageIds && !recalled && !images.length &&
         (row.matches('.card--group-photo__row__item') || ownBubble.querySelector('.img-msg-v2, .photo-message-v2'))) {
@@ -510,7 +562,7 @@ export async function readVisible(page, s, id, expectedTitle, contact = false) {
       : hasDocument ? 'document' : hasImage ? 'image' : row.text ? 'text' : 'other';
     const parsed = formatMessage.safeParse({ ...row, kind, sentAt: time.success ? time.data : null });
     if (!parsed.success) throw fault('MESSAGE_ID_UNAVAILABLE');
-    const attachmentVersion = attachments.length ? sha256(JSON.stringify(attachments.map(({ url, ...item }) =>
+    const attachmentVersion = attachments.length ? sha256(JSON.stringify(attachments.map(({ url, elementIndex: _index, ...item }) =>
       ({ ...item, url: url?.startsWith('blob:') ? 'blob' : url?.split('?')[0], edited: row.edited })))) : undefined;
     return { ...parsed.data, attachmentVersion, attachmentCount: attachments.length,
       loadAttachments: (limit = 8) => Promise.all(attachments.map((item, index) => index < limit
@@ -569,6 +621,83 @@ async function readAttachment(page, config, item, groupId, sourceId, contact) {
   if (item.kind !== 'image' || (!item.url && !config.zaloMessageIds) || item.url?.length > 4000) {
     return { kind: item.kind, name: item.name };
   }
+  // Full size first: the photo as Zalo keeps it, saved from its viewer. Any failure falls back to the chat preview
+  // and says why, so the post still goes out.
+  let note = null;
+  if (config.imageViewer && config.imageViewerSave && config.zaloMessageIds && ownMessage(sourceId, groupId, contact)) {
+    // Two saves in a row that never arrive (downloads blocked in this browser): the rest of this page keeps previews.
+    if ((slowSaves.get(page) ?? 0) >= 2) note = 'VIEWER_SKIPPED_AFTER_TIMEOUTS';
+    else {
+      const saved = await saveImageFromViewer(page, config, sourceId, item.elementIndex ?? 0);
+      slowSaves.set(page, saved.reason === 'NOT_SAVED_IN_30_SECONDS' ? (slowSaves.get(page) ?? 0) + 1 : 0);
+      if (saved.bytes) return { kind: 'image', mime: saved.mime, bytes: saved.bytes, imageSource: 'viewer' };
+      if (saved.stop) throw fault(saved.stop);
+      note = saved.reason;
+    }
+  }
+  const preview = await readPreview(page, config, item, groupId, sourceId, contact);
+  return note ? { ...preview, imageSource: 'preview', imageNote: note } : preview;
+}
+
+const slowSaves = new WeakMap();
+const viewerTypes = { jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' };
+
+// Opens Zalo's viewer on one photo of one message (the album item itself for an album), presses its "Lưu về máy" button
+// and closes the viewer with Escape. Nothing else is clicked. The saved file must be an image no larger than the local
+// limit and shaped like the photo in the chat (so the viewer showed that photo). Returns { bytes, mime } or { reason }.
+export async function saveImageFromViewer(page, config, sourceId, index = 0, { timeout = 30000 } = {}) {
+  const row = page.locator(config.messagePanel).locator('[' + config.messageIdAttribute + '="' + sourceId + '"]').first();
+  const picture = row.locator(config.image).nth(index);
+  const viewer = page.locator(config.imageViewer).first();
+  const started = Date.now();
+  let download = null;
+  try {
+    // Zalo draws a photo only once its message is on screen: bring the message up and give the photo time to load.
+    await row.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
+    await picture.waitFor({ state: 'visible', timeout: 6000 }).catch(() => {});
+    if (!await picture.count()) return { reason: 'PHOTO_NOT_ON_SCREEN' };
+    await picture.scrollIntoViewIfNeeded({ timeout: 3000 });
+    await picture.evaluate(img => img.complete || new Promise(done => { img.addEventListener('load', done, { once: true }); setTimeout(done, 4000); }));
+    const shown = await picture.evaluate(img => ({ w: img.naturalWidth, h: img.naturalHeight }));
+    await picture.click({ timeout: 4000 });
+    try { await viewer.waitFor({ state: 'visible', timeout: 6000 }); }
+    catch { return { reason: 'VIEWER_NOT_OPENED' }; }
+    if (await page.locator(config.login).first().isVisible().catch(() => false)) return { reason: 'LOGIN_REQUIRED', stop: 'LOGIN_REQUIRED' };
+    // The button is found by its own label, nothing else: index among the viewer's buttons.
+    const at = await page.evaluate(label => [...document.querySelectorAll('.z--btn--v2')].findIndex(node => node.getClientRects().length &&
+      ['title', 'aria-label', 'data-tooltip', 'data-translate-title'].some(name => node.getAttribute(name)?.trim() === label)), config.imageViewerSave);
+    if (at < 0) return { reason: 'SAVE_BUTTON_NOT_FOUND' };
+    const left = Math.max(1000, timeout - (Date.now() - started));
+    [download] = await Promise.all([page.waitForEvent('download', { timeout: left }),
+      page.locator('.z--btn--v2').nth(at).click({ timeout: 4000 })]);
+    const path = await download.path();
+    const bytes = path ? readFileSync(path) : null;
+    if (!bytes?.length) return { reason: 'DOWNLOAD_EMPTY' };
+    if (bytes.length > maxAttachment) return { reason: 'OVER_8_MB' };
+    const sniff = sniffImage(bytes);
+    if (!viewerTypes[sniff.format] || !sniff.width || !sniff.height) return { reason: 'NOT_AN_IMAGE' };
+    if (shown.w && shown.h && Math.abs(sniff.width / sniff.height - shown.w / shown.h) > 0.03 * (shown.w / shown.h)) {
+      return { reason: 'OTHER_PHOTO_SAVED' };
+    }
+    return { bytes, mime: viewerTypes[sniff.format] };
+  } catch (error) {
+    return { reason: /timeout/iu.test(error?.message ?? '') ? 'NOT_SAVED_IN_30_SECONDS' : 'VIEWER_ERROR' };
+  } finally {
+    await download?.delete().catch(() => {});
+    if (await viewer.isVisible().catch(() => false)) {
+      await page.keyboard.press('Escape').catch(() => {});
+      await viewer.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+      if (await viewer.isVisible().catch(() => false)) {
+        await page.keyboard.press('Escape').catch(() => {});
+        await viewer.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+      }
+    }
+    // A viewer that stays open would hide the chat: the round ends and the next one starts on a fresh page.
+    if (await viewer.isVisible().catch(() => false)) throw fault('WEB_APP_NOT_READY');
+  }
+}
+
+async function readPreview(page, config, item, groupId, sourceId, contact) {
   const image = await page.evaluate(async ({ url, origins, max, s, groupId, sourceId, owned }) => {
     const panel = document.querySelector(s.messagePanel);
     if (location.origin !== origins[0] || !panel) return null;
